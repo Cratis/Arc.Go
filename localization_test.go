@@ -86,29 +86,34 @@ func TestLocalizationRejectsInvalidPolicy(t *testing.T) {
 }
 
 func TestCatalogRendersForTwoRecipientsOutsideARequest(t *testing.T) {
-	b, err := arc.NewBuilder(arc.Options{Localization: &arc.LocalizationOptions{Languages: []string{"en", "fr"}, Default: "en"}})
+	b, err := arc.NewBuilder(arc.Options{Localization: &arc.LocalizationOptions{
+		Languages: []string{"en", "fr", "fr-CA"}, Default: "en", Aliases: map[string]string{"no": "fr"},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	catalog := arc.MessageCatalog{"en": {"notice": "Saved"}, "fr": {"notice": "Enregistré"}}
-	if err := arc.WithCatalog(b, catalog); err != nil {
+	catalog := arc.MessageCatalog{"en": {"notice": "Saved", "default-only": "Default"}, "fr": {"notice": "Enregistré"}, "fr-CA": {"other": "Autre"}}
+	if err := b.AddCatalog(catalog); err != nil {
 		t.Fatal(err)
 	}
 	catalog["en"]["notice"] = "mutated"
-	if err := arc.WithCatalog(b, arc.MessageCatalog{"FR": {"notice": "duplicate"}, "en": {"new": "not registered"}}); !errors.Is(err, arc.ErrInvalidOptions) {
+	if err := b.AddCatalog(arc.MessageCatalog{"FR": {"notice": "duplicate"}, "en": {"new": "not registered"}}); !errors.Is(err, arc.ErrInvalidOptions) {
 		t.Fatalf("duplicate registration: %v", err)
 	}
 	a, err := b.Build()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := arc.WithCatalog(b, nil); !errors.Is(err, arc.ErrFrozen) {
+	if err := b.AddCatalog(nil); !errors.Is(err, arc.ErrFrozen) {
 		t.Fatalf("after Build: %v", err)
 	}
 	parent := t.Context()
-	for _, tc := range []struct{ tag, want string }{{"en", "Saved"}, {"fr", "Enregistré"}, {"", "Saved"}} {
+	for _, tc := range []struct{ tag, id, want string }{
+		{"en", "notice", "Saved"}, {"fr", "notice", "Enregistré"}, {"fr-CA", "notice", "Enregistré"},
+		{"fr-CA", "other", "Autre"}, {"fr-CA", "default-only", "Default"}, {"no", "notice", "Enregistré"}, {"", "notice", "Saved"},
+	} {
 		ctx := arc.WithUILanguage(parent, tc.tag)
-		if got, ok := a.Message(ctx, "notice"); !ok || got != tc.want || arc.UILanguage(parent) != "" {
+		if got, ok := a.Message(ctx, tc.id); !ok || got != tc.want || arc.UILanguage(parent) != "" {
 			t.Fatalf("recipient %q: %q (found %t), parent %q", tc.tag, got, ok, arc.UILanguage(parent))
 		}
 	}

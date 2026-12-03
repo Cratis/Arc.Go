@@ -47,7 +47,12 @@ func New(languages []string, fallback string, entries map[string]string) (*Polic
 
 // Match returns the supported spelling of an explicit choice, or empty if unmatched.
 func (p *Policy) Match(tag string) string {
-	return p.matchBase(Base(tag), func(string) bool { return true })
+	return p.MatchAvailable(tag, func(string) bool { return true })
+}
+
+// MatchAvailable applies the policy using only eligible lower-case base tags.
+func (p *Policy) MatchAvailable(tag string, eligible func(string) bool) string {
+	return p.matchBase(Base(tag), eligible)
 }
 
 func (p *Policy) matchBase(base string, eligible func(string) bool) string {

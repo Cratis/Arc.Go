@@ -15,9 +15,9 @@ import (
 // Arc does not interpret template syntax or supply language packs.
 type MessageCatalog map[string]map[string]string
 
-// WithCatalog registers an app or pack catalog before Build. Registration
+// AddCatalog registers an app or pack catalog before Build. Registration
 // copies all entries and rejects overlapping language/ID pairs atomically.
-func WithCatalog(b *Builder, catalog MessageCatalog) error {
+func (b *Builder) AddCatalog(catalog MessageCatalog) error {
 	if b.attempted {
 		return ErrFrozen
 	}
@@ -55,16 +55,21 @@ func WithCatalog(b *Builder, catalog MessageCatalog) error {
 	return nil
 }
 
-// Message looks up a registered ID in ctx's UI language, then in the configured
-// default if present. It returns false when neither catalog contains the ID.
+// Message looks up a registered ID using the configured language policy, then
+// the default. Without a policy, it looks up the context tag directly.
 // Concurrent lookups are safe; Arc never mutates the catalog after Build.
 func (a *Application) Message(ctx context.Context, id string) (string, bool) {
-	if text, ok := a.messageCatalog[strings.ToLower(UILanguage(ctx))][id]; ok {
-		return text, true
-	}
+	tag := UILanguage(ctx)
 	if a.localization != nil {
-		text, ok := a.messageCatalog[strings.ToLower(a.localization.policy.Default)][id]
-		return text, ok
+		policy := a.localization.policy
+		tag = policy.MatchAvailable(tag, func(base string) bool {
+			_, found := a.messageCatalog[base][id]
+			return found
+		})
+		if tag == "" {
+			tag = policy.Default
+		}
 	}
-	return "", false
+	text, found := a.messageCatalog[strings.ToLower(tag)][id]
+	return text, found
 }

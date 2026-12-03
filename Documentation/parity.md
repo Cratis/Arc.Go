@@ -74,7 +74,7 @@ The authority for this slice is [Arc `4518ac434`](https://github.com/Cratis/Arc/
 | --- | --- | --- |
 | `Options.Localization`, `UILanguage`, request and stream negotiation | Implemented | `TestLocalizationV1Vectors` runs all five pinned vector files; direct SSE, hub SSE, and WebSocket specs exercise live transports. Set options explicitly; Go validates BCP 47 syntax and applies canonical casing without a platform locale registry; it does not install culture formatters or automatically discover configuration files. |
 | Framework descriptors and scalar `messageArguments` | Implemented for the covered Go producers | `TestFrameworkCommandFindingsCarryLocalizationDescriptors` and `TestMessageArgumentsCarryOnlySafeScalars`. Localized HTTP and streams add the descriptors; unconfigured hosts retain their prior framework error envelopes, including the older paired-snapshot profile. |
-| `WithUILanguage`, `WithCatalog`, `Application.Message` | Go-specific | `TestCatalogRendersForTwoRecipientsOutsideARequest`. Pass a recipient's tag in a derived context and register catalogs explicitly before `Build`. Arc does not interpret catalog templates or ship Go packs. |
+| `WithUILanguage`, `Builder.AddCatalog`, `Application.Message` | Go-specific | `TestCatalogRendersForTwoRecipientsOutsideARequest`. Pass a recipient's tag in a derived context and register catalogs explicitly before `Build`. Arc does not interpret catalog templates or ship Go packs. |
 
 See [UI language localization](backend/go/core/localization.md) for setup and examples.
 
