@@ -15,6 +15,9 @@
           href: backend/go/core/lifecycle.md
         - name: Middleware
           href: backend/go/core/middleware.md
+        - name: UI language localization
+          href: backend/go/core/localization.md
+
         - name: Operation diagnostics
           href: backend/go/core/diagnostics.md
         - name: Hosting options

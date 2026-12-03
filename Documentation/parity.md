@@ -64,6 +64,20 @@ caches or binaries. Commands, authentication, HEAD, CSV, renderer failures,
 provider databases, streams and browser clients remain outside this paired profile (the Chromium lane is Go-only, not paired with C#).
 It does not establish the full CI matrix or whole-product parity.
 
+## UI language localization v1
+
+The authority for this slice is [Arc `4518ac434`](https://github.com/Cratis/Arc/tree/4518ac434):
+`Specifications/localization/v1`, `Source/DotNET/Arc.Core/Localization`,
+`Source/DotNET/Arc/Localization`, and `Source/DotNET/Arc.Core/Validation`.
+
+| Go surface | Status | Evidence and caller impact |
+| --- | --- | --- |
+| `Options.Localization`, `UILanguage`, request and stream negotiation | Implemented | `TestLocalizationV1Vectors` runs all five pinned vector files; direct SSE, hub SSE, and WebSocket specs exercise live transports. Set options explicitly; Go validates BCP 47 syntax and applies canonical casing without a platform locale registry; it does not install culture formatters or automatically discover configuration files. |
+| Framework descriptors and scalar `messageArguments` | Implemented for the covered Go producers | `TestFrameworkCommandFindingsCarryLocalizationDescriptors` and `TestMessageArgumentsCarryOnlySafeScalars`. Localized HTTP and streams add the descriptors; unconfigured hosts retain their prior framework error envelopes, including the older paired-snapshot profile. |
+| `WithUILanguage`, `WithCatalog`, `Application.Message` | Go-specific | `TestCatalogRendersForTwoRecipientsOutsideARequest`. Pass a recipient's tag in a derived context and register catalogs explicitly before `Build`. Arc does not interpret catalog templates or ship Go packs. |
+
+See [UI language localization](backend/go/core/localization.md) for setup and examples.
+
 ## TypeScript proxy implementation boundaries
 
 Work is tracked by [Arc.Go issue 20](https://github.com/Cratis/Arc.Go/issues/20).
