@@ -84,6 +84,13 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		a.publish(w, r, 400, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 		return
 	}
+	if a.localization != nil && localizationHandshake(r) {
+		for key := range values {
+			if strings.EqualFold(key, uiLanguageHint) {
+				delete(values, key)
+			}
+		}
+	}
 	input.Query = values
 	if method != "GET" {
 		body, status, err := httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)

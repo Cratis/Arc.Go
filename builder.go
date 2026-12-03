@@ -36,6 +36,8 @@ type Builder struct {
 	hooks              []lifecycleEntry
 	middleware         []Middleware
 	generatedContracts []generatedContract
+	localization       *requestLocalization
+	messageCatalog     MessageCatalog
 }
 
 // NewBuilder validates and copies configuration without activation or I/O.
@@ -44,6 +46,12 @@ func NewBuilder(options Options) (*Builder, error) {
 	if err != nil {
 		return nil, &ConfigurationError{Component: "options", Cause: err}
 	}
+	localization, err := newRequestLocalization(o.Localization)
+	if err != nil {
+		return nil, &ConfigurationError{Component: "localization", Cause: err}
+	}
+	// Keep only the immutable compiled policy, not caller-owned containers.
+	o.Localization = nil
 	o.Logger = logging.Sanitize(o.Logger)
 	c, err := commands.NewRegistry(commands.RegistryOptions{Namespace: o.Namespace})
 	if err != nil {
@@ -53,7 +61,7 @@ func NewBuilder(options Options) (*Builder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Builder{options: o, commands: c, queries: q}, nil
+	return &Builder{options: o, commands: c, queries: q, localization: localization}, nil
 }
 
 // RegisterCommand implements the generated/manual command registrar seam.
@@ -158,7 +166,7 @@ func (b *Builder) build() (*Application, error) {
 			return nil, err
 		}
 	}
-	a := &Application{schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp}
+	a := &Application{schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp, localization: b.localization, messageCatalog: b.messageCatalog}
 	if err := a.initHubs(); err != nil {
 		return nil, err
 	}

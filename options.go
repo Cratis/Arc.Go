@@ -28,6 +28,8 @@ import (
 type Options struct {
 	// Diagnostics is borrowed, bounded backend recording; nil disables it.
 	Diagnostics *observability.Recorder
+	// Localization enables request UI negotiation. Nil leaves hosting unchanged.
+	Localization *LocalizationOptions
 	// QueryHealth enables protected aggregate health; nil leaves it absent in every environment.
 	QueryHealth            *QueryHealthOptions
 	Namespace              string

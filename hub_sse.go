@@ -163,7 +163,7 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		w.WriteHeader(hubControlStatus(err))
 		return
 	}
-	ctx := hubSubscriptionContext(operation.Context(), r.Context())
+	ctx := hubSubscriptionContext(operation.Context(), r.Context(), UILanguage(c.ctx))
 	admitted := make(chan int, 1)
 	// The GET connection retains and joins the worker. POST cancellation affects
 	// only waiting for admission; it never lends its resources to the worker.
