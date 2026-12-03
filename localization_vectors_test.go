@@ -28,6 +28,8 @@ type localizationVector struct {
 }
 
 func TestLocalizationV1Vectors(t *testing.T) {
+	const expectedCases = 95
+	executed := 0
 	for _, file := range []string{"01-concrete-tags.json", "02-accept-language.json", "03-stream-hints.json", "04-cookies.json", "05-response-headers.json"} {
 		t.Run(file, func(t *testing.T) {
 			body, err := os.ReadFile(filepath.Join("testdata", "localization", "v1", file))
@@ -44,18 +46,28 @@ func TestLocalizationV1Vectors(t *testing.T) {
 				t.Fatal("no localization vectors ran")
 			}
 			for _, vector := range vectors {
-				t.Run(vector.ID, func(t *testing.T) { runLocalizationVector(t, vector) })
+				t.Run(vector.ID, func(t *testing.T) {
+					executed++
+					runLocalizationVector(t, vector)
+				})
 			}
 		})
+	}
+	if executed != expectedCases {
+		t.Errorf("executed %d localization vectors; want %d", executed, expectedCases)
 	}
 }
 
 func localizationVectorRequest(t *testing.T, v localizationVector) *http.Request {
 	t.Helper()
 	path, method := "/localized", http.MethodGet
-	if v.Category == "tag" {
+	switch v.Category {
+	case "tag":
 		v.Transport = "sse"
 		v.Hints = []string{v.Tag}
+	case "accept-language", "stream", "cookie", "response-headers":
+	default:
+		t.Fatalf("unknown vector category %q", v.Category)
 	}
 	switch v.Transport {
 	case "sse-hub":

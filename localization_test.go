@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	arc "github.com/cratis/arc.go"
 )
@@ -136,5 +137,48 @@ func TestWebSocketUpgradeSendsLocalizedHeaders(t *testing.T) {
 		!slices.Contains(vary, "Accept-Language") || !slices.Contains(vary, "Cookie") ||
 		response.Header.Get("Cache-Control") != "no-store, private" {
 		t.Fatalf("upgrade: %d %v", response.StatusCode, response.Header)
+	}
+}
+
+func TestLocalizationIsolatesOverlappingRequests(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	app := localizedHandler(t, &arc.LocalizationOptions{Languages: []string{"en", "fr"}, Default: "en"}, func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("X-Observed-Language", arc.UILanguage(r.Context()))
+		w.WriteHeader(http.StatusOK)
+	})
+	results := make(chan [3]string, 2)
+	for _, tag := range []string{"en", "fr"} {
+		go func() {
+			r := httptest.NewRequest(http.MethodGet, "/localized", nil)
+			r.Header.Set("Accept-Language", tag)
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, r)
+			result := w.Result()
+			results <- [3]string{tag, result.Header.Get("Content-Language"), result.Header.Get("X-Observed-Language")}
+		}()
+	}
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-timeout.C:
+			close(release)
+			t.Fatal("requests did not reach their handlers concurrently")
+		}
+	}
+	close(release)
+	for range 2 {
+		select {
+		case got := <-results:
+			if got[1] != got[0] || got[2] != got[0] {
+				t.Errorf("request, response header, and context tags differ: %v", got)
+			}
+		case <-timeout.C:
+			t.Fatal("requests did not complete")
+		}
 	}
 }
