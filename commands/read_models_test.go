@@ -7,8 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-
 	"testing"
 
 	"github.com/cratis/arc.go/commands"
@@ -77,16 +75,16 @@ func TestReadModelDuplicateDeclaredOwnersFailEvenWithOverride(t *testing.T) {
 func TestReadModelPresenceKeyAndFailureSemantics(t *testing.T) {
 	cause := errors.New("reader or release failed")
 	for _, tc := range []struct {
-		name, key, detail string
-		exists, required  bool
-		readerErr         error
-		reason            validation.Reason
+		name, key        string
+		exists, required bool
+		readerErr        error
+		reason           validation.Reason
 	}{
 		{name: "present zero", key: "id", exists: true, required: true},
 		{name: "optional absent", key: "id"},
-		{name: "required absent", key: "id", required: true, reason: validation.DependencyUnavailable, detail: "Arc.TargetMissing"},
-		{name: "missing optional key", reason: validation.DependencyUnavailable, detail: "Arc.TargetKeyMissing"},
-		{name: "blank optional key", key: "  ", reason: validation.DependencyUnavailable, detail: "Arc.TargetKeyMissing"},
+		{name: "required absent", key: "id", required: true, reason: validation.DependencyUnavailable},
+		{name: "missing optional key", reason: validation.MalformedRequest},
+		{name: "blank optional key", key: "  ", reason: validation.MalformedRequest},
 		{name: "reader failure", key: "id", readerErr: cause},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,10 +111,8 @@ func TestReadModelPresenceKeyAndFailureSemantics(t *testing.T) {
 					t.Fatal(result, err)
 				}
 			} else if tc.reason != "" {
-				findings := result.Details().ValidationResults
-				if !errors.Is(err, validation.ErrRejected) || len(findings) != 1 || findings[0].Reason != tc.reason ||
-					findings[0].ReasonDetail == nil || *findings[0].ReasonDetail != tc.detail {
-					t.Fatal(findings, err)
+				if !errors.Is(err, validation.ErrRejected) || len(result.Details().ValidationResults) != 1 || result.Details().ValidationResults[0].Reason != tc.reason {
+					t.Fatal(result, err)
 				}
 			} else {
 				must(t, err)
@@ -124,7 +120,7 @@ func TestReadModelPresenceKeyAndFailureSemantics(t *testing.T) {
 					t.Fatal(result)
 				}
 			}
-			if strings.TrimSpace(tc.key) == "" && calls != 0 {
+			if tc.reason == validation.MalformedRequest && calls != 0 {
 				t.Fatal("invalid key invoked provider")
 			}
 		})

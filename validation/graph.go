@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cratis/arc.go/execution"
+	"github.com/cratis/arc.go/internal/localization"
 	"github.com/cratis/arc.go/internal/modelshape"
 	fconcepts "github.com/cratis/fundamentals.go/concepts"
 	di "github.com/cratis/fundamentals.go/dependencyinjection"
@@ -79,7 +80,7 @@ func (g *Graph) Validate(ctx context.Context, scope *execution.Scope, model any)
 		if walkErr := w.walk(reflect.ValueOf(model), "", false, 0); walkErr != nil {
 			return errors.Join(append(w.errors, walkErr)...)
 		}
-		tags, tagErr := ValidateTags(model)
+		tags, tagErr := validateTags(model, localization.DescriptorsEnabled(ctx))
 		results = append(w.results, tags...)
 		return errors.Join(append(w.errors, tagErr)...)
 	}

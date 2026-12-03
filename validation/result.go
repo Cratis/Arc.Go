@@ -65,8 +65,6 @@ type Result struct {
 	// Only strings, booleans, and finite numbers (safe integers if integral)
 	// are encoded. Do not put raw input, secrets, or diagnostics here.
 	MessageArguments map[string]any `json:"messageArguments,omitempty"`
-
-	previousDescriptor *messageDescriptor
 }
 
 // MarshalJSON implements the Arc validation envelope.

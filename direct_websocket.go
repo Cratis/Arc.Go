@@ -87,9 +87,6 @@ func (a *Application) directWebSocket(w http.ResponseWriter, r *http.Request, na
 		_ = a.readWebSocket(c, socket, false)
 	}()
 	err = o.Run(c.ctx, queries.ObservationOptions{TransferMode: queries.Full, SkipEnumerableNull: true}, func(result queries.Result[any]) error {
-		if a.localization == nil {
-			result = withoutQueryFrameworkMessages(result)
-		}
 		body, encodeErr := encode(c.ctx, struct {
 			Type string              `json:"type"`
 			Data queries.Result[any] `json:"data"`

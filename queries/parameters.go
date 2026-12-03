@@ -37,17 +37,31 @@ func (p Paging) Skip() int32 {
 
 // Validate checks only active requests, preserving C# concept messages/member names.
 func (p Paging) Validate() []validation.Result {
+	return p.validate(false)
+}
+
+func (p Paging) validate(localized bool) []validation.Result {
 	if !p.IsPaged {
 		return nil
 	}
 	var findings []validation.Result
 	if p.Page < 0 {
 		finding := validation.Result{Severity: validation.Error, Message: "Page number must be greater than or equal to 0", Members: []string{"Page"}}
-		findings = append(findings, finding.WithFrameworkMessage(validation.Rule, "Arc.PageMin", map[string]any{"min": 0}))
+		if localized {
+			finding.Reason = validation.Rule
+			finding.ReasonDetail = new("Arc.PageMin")
+			finding.MessageArguments = map[string]any{"min": 0}
+		}
+		findings = append(findings, finding)
 	}
 	if p.Size <= 0 {
 		finding := validation.Result{Severity: validation.Error, Message: "Page size must be greater than 0", Members: []string{"Size"}}
-		findings = append(findings, finding.WithFrameworkMessage(validation.Rule, "Arc.PageSizeMin", map[string]any{"min": 0}))
+		if localized {
+			finding.Reason = validation.Rule
+			finding.ReasonDetail = new("Arc.PageSizeMin")
+			finding.MessageArguments = map[string]any{"min": 0}
+		}
+		findings = append(findings, finding)
 	}
 	return findings
 }

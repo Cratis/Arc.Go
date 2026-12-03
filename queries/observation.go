@@ -18,6 +18,7 @@ import (
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/internal/localization"
 	"github.com/cratis/arc.go/internal/logging"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/observability"
@@ -272,12 +273,13 @@ func (p *queryPipeline) admitObservation(ctx context.Context, name FullyQualifie
 		return failure(err)
 	}
 	result = NewResult(Details{CorrelationID: id, Ready: true, Authorized: true}, serialization.Optional[any]{})
-	if findings := request.parameters.Paging.Validate(); len(findings) > 0 {
+	localized := localization.DescriptorsEnabled(ctx)
+	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
 		result = Merge(result, WithValidationResults[any](id, findings...))
 		return failure(nil)
 	}
 	var a any
-	if err := boundary.Call(ctx, func(context.Context) error { var err error; a, err = q.bind(request); return err }); err != nil {
+	if err := boundary.Call(ctx, func(context.Context) error { var err error; a, err = q.bind(request, localized); return err }); err != nil {
 		return failure(err)
 	}
 	prepared, err := p.options.Authorization.Prepare(ctx, authorization.Target{Kind: authorization.Query, Identity: string(name)})

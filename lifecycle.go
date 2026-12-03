@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/cratis/arc.go/internal/localization"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/queries"
 )
@@ -169,7 +170,7 @@ func (a *Application) admit(ctx context.Context) (context.Context, func(), error
 	}
 	l.next++
 	key := l.next
-	work, cancel := context.WithCancel(ctx)
+	work, cancel := context.WithCancel(localization.WithDescriptors(ctx, a.localization != nil))
 	l.active[key] = cancel
 	release := func() {
 		cancel()

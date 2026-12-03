@@ -17,6 +17,7 @@ import (
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/internal/localization"
 	"github.com/cratis/arc.go/internal/logging"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/metadata"
@@ -338,12 +339,13 @@ func (p *queryPipeline) perform(ctx context.Context, scope *execution.Scope, nam
 	d := result.Details()
 	d.CorrelationID = id
 	result = NewResult(d, serialization.Optional[any]{})
-	if findings := request.parameters.Paging.Validate(); len(findings) > 0 {
+	localized := localization.DescriptorsEnabled(ctx)
+	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
 		result = Merge(result, WithValidationResults[any](id, findings...))
 		return finish(nil)
 	}
 	var arguments any
-	if err := boundary.Call(ctx, func(context.Context) error { var err error; arguments, err = q.bind(request); return err }); err != nil {
+	if err := boundary.Call(ctx, func(context.Context) error { var err error; arguments, err = q.bind(request, localized); return err }); err != nil {
 		return finish(err)
 	}
 	prepared, err := p.options.Authorization.Prepare(ctx, authorization.Target{Kind: authorization.Query, Identity: string(name)})

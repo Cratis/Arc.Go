@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -112,5 +113,99 @@ func TestSSEHubUsesConnectionLanguageForSubscriptions(t *testing.T) {
 	message := readSSEResult(t, c.reader)
 	if message["type"] != "QueryResult" || message["payload"].(map[string]any)["data"].(map[string]any)["name"] != "fr" {
 		t.Fatalf("subscription result: %v", message)
+	}
+}
+
+func TestLocalizationDescriptorsRespectHostAcrossTransports(t *testing.T) {
+	for _, localized := range []bool{false, true} {
+		name := "unconfigured"
+		var options arc.Options
+		if localized {
+			name = "localized"
+			options.Localization = &arc.LocalizationOptions{Languages: []string{"en"}, Default: "en"}
+		}
+		t.Run(name, func(t *testing.T) {
+			a, server := startSSEServer(t, descriptorTestBuilder(t, options), false)
+			t.Run("HTTP required", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				a.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/descriptor-command", strings.NewReader(`{}`)))
+				assertFindingDescriptor(t, w.Code, w.Body, "rule", "Required", localized)
+			})
+			t.Run("SSE argument admission", func(t *testing.T) {
+				response := openSSE(t, server, http.MethodGet, "/descriptor-query?number=wrong", "")
+				assertFindingDescriptor(t, response.StatusCode, response.Body, "malformedRequest", "Arc.ArgumentType", localized)
+			})
+			t.Run("WebSocket paging admission", func(t *testing.T) {
+				_, response := openWireWS(t, server, "/descriptor-query?page=-1&pageSize=2", nil)
+				defer func() { _ = response.Body.Close() }()
+				assertFindingDescriptor(t, response.StatusCode, response.Body, "rule", "Arc.PageMin", localized)
+			})
+			t.Run("in-process paging", func(t *testing.T) {
+				var query queries.FullyQualifiedQueryName
+				for _, e := range a.Endpoints() {
+					if e.Path == "/descriptor-query" {
+						query = queries.FullyQualifiedQueryName(e.Identity)
+					}
+				}
+				request := queries.NewRequest(queries.Arguments{}, queries.Parameters{Paging: queries.Paging{Page: -1, Size: 2, IsPaged: true}})
+				// An explicit language is not a substitute for host opt-in.
+				result, err := a.Queries().Perform(arc.WithUILanguage(t.Context(), "en"), query, request)
+				findings := result.Details().ValidationResults
+				if err != nil || len(findings) != 1 {
+					t.Fatalf("paging: %v, %v", findings, err)
+				}
+				finding := findings[0]
+				if !localized && (finding.Reason != "" || finding.ReasonDetail != nil || finding.MessageArguments != nil) {
+					t.Fatalf("unconfigured paging finding changed: %+v", finding)
+				}
+				if localized && (finding.Reason != validation.Rule || finding.ReasonDetail == nil || *finding.ReasonDetail != "Arc.PageMin") {
+					t.Fatalf("localized paging finding: %+v", finding)
+				}
+			})
+		})
+	}
+}
+
+func descriptorTestBuilder(t *testing.T, options arc.Options) *arc.Builder {
+	t.Helper()
+	b, err := arc.NewBuilder(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.Register[httpCommand](b, commands.Invoke(func(context.Context, *commands.Invocation, httpCommand) (int, error) {
+		return 1, nil
+	}), commands.WithPath[httpCommand]("/descriptor-command")); err != nil {
+		t.Fatal(err)
+	}
+	type input struct{ Number int }
+	if err := queries.RegisterObservable[builderModel](b, "ObserveDescriptorTests",
+		queries.Function(func(context.Context, input) (observable.Source[[]builderModel], error) {
+			return observable.NewState([]builderModel{}, observable.SubjectOptions[[]builderModel]{})
+		}),
+		queries.WithArguments(queries.BindArgument("number", func(in *input, value int) { in.Number = value }, queries.ArgumentOptions[int]{})),
+		queries.WithPath[input]("/descriptor-query"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func assertFindingDescriptor(t *testing.T, status int, body io.Reader, reason, detail string, localized bool) {
+	t.Helper()
+	var envelope struct{ ValidationResults []map[string]any }
+	if err := json.NewDecoder(body).Decode(&envelope); err != nil {
+		t.Fatalf("status %d: %v", status, err)
+	}
+	if status != http.StatusBadRequest || len(envelope.ValidationResults) != 1 {
+		t.Fatalf("status %d, findings %v", status, envelope.ValidationResults)
+	}
+	finding := envelope.ValidationResults[0]
+	if finding["reason"] != reason {
+		t.Fatalf("finding reason: %v", finding)
+	}
+	gotDetail, hasDetail := finding["reasonDetail"]
+	_, hasArgs := finding["messageArguments"]
+	if hasDetail != localized || hasArgs != localized || localized && gotDetail != detail {
+		t.Fatalf("finding descriptor: %v, want %q when localized=%t", finding, detail, localized)
 	}
 }

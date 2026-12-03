@@ -57,3 +57,24 @@ func Classify(err error) Failure {
 	visit(err)
 	return result
 }
+
+// WithFindings attaches framework findings without exposing the underlying
+// diagnostic cause as a separate pipeline failure.
+func WithFindings(err error, findings []validation.Result) error {
+	return &describedFailure{err: err, findings: findings}
+}
+
+type describedFailure struct {
+	err      error
+	findings []validation.Result
+}
+
+func (e *describedFailure) Error() string { return e.err.Error() }
+func (e *describedFailure) Unwrap() error { return e.err }
+func (e *describedFailure) ValidationResults() []validation.Result {
+	findings := make([]validation.Result, len(e.findings))
+	for i, finding := range e.findings {
+		findings[i] = finding.Clone()
+	}
+	return findings
+}

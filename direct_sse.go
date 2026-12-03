@@ -54,9 +54,6 @@ func (a *Application) directSSE(w http.ResponseWriter, r *http.Request, name que
 		return // Start may already have committed headers; never write unary JSON behind it.
 	}
 	err = o.Run(r.Context(), queries.ObservationOptions{TransferMode: queries.Full, SkipEnumerableNull: true}, func(result queries.Result[any]) error {
-		if a.localization == nil {
-			result = withoutQueryFrameworkMessages(result)
-		}
 		body, encodeErr := encode(r.Context(), result)
 		if encodeErr != nil || int64(len(body))+8 > a.options.HTTP.MaxResponseBytes {
 			if encodeErr == nil {

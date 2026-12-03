@@ -4,10 +4,13 @@
 package queries
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
 
+	"github.com/cratis/arc.go/internal/localization"
+	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/validation"
 )
 
@@ -56,12 +59,11 @@ func (e *ArgumentError) Unwrap() error { return e.Cause }
 
 // ValidationResults returns safe transport-independent findings.
 func (e *ArgumentError) ValidationResults() []validation.Result {
-	reason, message, detail := validation.MalformedRequest, "The query argument is malformed.", "Arc.ArgumentType"
+	reason, message := "malformedRequest", "The query argument is malformed."
 	if e.Missing {
-		reason, message, detail = validation.Rule, "The query argument is required.", "Required"
+		reason, message = "rule", "The query argument is required."
 	}
-	finding := validation.Result{Severity: validation.Error, Message: message, Members: []string{e.Name}, Reason: reason}
-	return []validation.Result{finding.WithFrameworkMessage(reason, detail, map[string]any{"field": e.Name})}
+	return []validation.Result{{Severity: validation.Error, Message: message, Members: []string{e.Name}, Reason: validation.Reason(reason)}}
 }
 
 // SortingError identifies a bad direction or unregistered sort field.
@@ -75,12 +77,11 @@ func (e *SortingError) Unwrap() error { return errors.Join(ErrInvalidSorting, e.
 
 // ValidationResults reports a safe sorting finding.
 func (e *SortingError) ValidationResults() []validation.Result {
-	finding := validation.Result{Severity: validation.Error, Message: "The query sorting is invalid.", Members: []string{e.Field}, Reason: validation.MalformedRequest}
-	if e.Cause == ErrInvalidSorting && (e.Field == "sortDirection" || e.Field == "sorting.direction") {
-		finding.Message = "The sort direction is not a recognized value."
-		finding = finding.WithFrameworkMessage(validation.MalformedRequest, "Arc.SortDirection", nil)
+	message := "The query sorting is invalid."
+	if e.invalidDirection() {
+		message = "The sort direction is not a recognized value."
 	}
-	return []validation.Result{finding}
+	return []validation.Result{{Severity: validation.Error, Message: message, Members: []string{e.Field}, Reason: "malformedRequest"}}
 }
 
 // ReadError distinguishes syntax errors (Malformed) from semantic reader findings.
@@ -95,3 +96,31 @@ func (e *ReadError) Unwrap() error { return e.Cause }
 
 // Is exposes the malformed category without adding it to the diagnostic causes.
 func (e *ReadError) Is(target error) bool { return e.Malformed && target == ErrMalformedRequest }
+
+func argumentFailure(err *ArgumentError, localized bool) error {
+	if !localized {
+		return err
+	}
+	findings := err.ValidationResults()
+	detail := "Arc.ArgumentType"
+	if err.Missing {
+		detail = "Required"
+	}
+	findings[0].ReasonDetail = &detail
+	findings[0].MessageArguments = map[string]any{"field": err.Name}
+	return boundary.WithFindings(err, findings)
+}
+
+func sortingRequestFailure(ctx context.Context, err error) error {
+	var sorting *SortingError
+	if !localization.DescriptorsEnabled(ctx) || !errors.As(err, &sorting) || !sorting.invalidDirection() {
+		return err
+	}
+	findings := sorting.ValidationResults()
+	findings[0].ReasonDetail = new("Arc.SortDirection")
+	return boundary.WithFindings(err, findings)
+}
+
+func (e *SortingError) invalidDirection() bool {
+	return e.Cause == ErrInvalidSorting && (e.Field == "sortDirection" || e.Field == "sorting.direction")
+}

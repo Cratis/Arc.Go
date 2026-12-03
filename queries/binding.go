@@ -181,7 +181,7 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 	}
 	return bindings, parameters, nil
 }
-func bindArguments[A any](request Request, bindings []Argument[A]) (any, error) {
+func bindArguments[A any](request Request, bindings []Argument[A], localized bool) (any, error) {
 	if request.hasTyped {
 		value, ok := request.typed.(A)
 		if !ok {
@@ -207,24 +207,24 @@ func bindArguments[A any](request Request, bindings []Argument[A]) (any, error) 
 					err = serialization.Unmarshal(data, value.Interface())
 				}
 				if err != nil {
-					failures = append(failures, &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err})
+					failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}, localized))
 					continue
 				}
 				a.set(&target, value.Elem())
 				continue
 			}
 			if a.parameter.Required {
-				failures = append(failures, &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true})
+				failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}, localized))
 			}
 			continue
 		}
 		value, err := a.decode(raw, request.arguments.source)
 		if err != nil {
-			failures = append(failures, &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err})
+			failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}, localized))
 			continue
 		}
 		if a.parameter.Required && nullRaw(raw) {
-			failures = append(failures, &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true})
+			failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}, localized))
 			continue
 		}
 		a.set(&target, value)
