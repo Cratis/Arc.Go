@@ -219,6 +219,9 @@ func (e *ingressReadError) ValidationResults() []validation.Result {
 
 func (a *Application) publish(w http.ResponseWriter, r *http.Request, status int, value any) {
 	httpDiagnosticResult(r.Context(), value)
+	if a.localization == nil {
+		value = withoutFrameworkMessages(value)
+	}
 	body, err := encode(r.Context(), value)
 	if err != nil || int64(len(body)) > a.options.HTTP.MaxResponseBytes {
 		value, status = publicationFailure(value)

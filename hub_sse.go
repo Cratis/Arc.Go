@@ -296,6 +296,9 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 		if result.HasExceptions() {
 			return a.sendHub(c, operation, streaming.Message{Type: "Error", Payload: "Unable to deliver observable query result."}, true)
 		}
+		if a.localization == nil {
+			result = withoutQueryFrameworkMessages(result)
+		}
 		return a.sendHub(c, operation, streaming.Message{Type: "QueryResult", Payload: result}, false)
 	})
 	if err != nil && ctx.Err() == nil && !errors.Is(err, streaming.ErrObsolete) && !errors.Is(err, streaming.ErrWriterClosed) {

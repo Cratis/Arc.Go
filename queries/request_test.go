@@ -134,7 +134,7 @@ func TestReaderDirectionFindingsAndGenericSortingRejections(t *testing.T) {
 		if !errors.Is(err, queries.ErrInvalidSorting) || !errors.As(err, &sorting) || !errors.As(err, &read) || read.Malformed {
 			t.Fatalf("%s sorting identities: %v", method, err)
 		}
-		want := []validation.Result{{Severity: validation.Error, Message: "The sort direction is not a recognized value.", Members: []string{member}, Reason: validation.MalformedRequest}}
+		want := []validation.Result{(validation.Result{Severity: validation.Error, Message: "The sort direction is not a recognized value.", Members: []string{member}, Reason: validation.MalformedRequest}).WithFrameworkMessage(validation.MalformedRequest, "Arc.SortDirection", nil)}
 		if !reflect.DeepEqual(sorting.ValidationResults(), want) {
 			t.Fatalf("%s: %+v", method, sorting.ValidationResults())
 		}

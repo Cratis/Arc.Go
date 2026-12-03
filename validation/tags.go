@@ -68,7 +68,8 @@ func ValidateTags(model any) ([]Result, error) {
 			return nil, err
 		}
 		if tags.Required && missing(modelshape.Value(v, field.Index)) {
-			results = append(results, Result{Severity: Error, Message: "The " + field.Name + " field is required.", Members: []string{field.Name}, Reason: Rule})
+			finding := Result{Severity: Error, Message: "The " + field.Name + " field is required.", Members: []string{field.Name}, Reason: Rule}
+			results = append(results, finding.WithFrameworkMessage(Rule, "Required", map[string]any{"field": field.Name}))
 		}
 	}
 	return results, nil

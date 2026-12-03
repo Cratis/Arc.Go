@@ -56,11 +56,12 @@ func (e *ArgumentError) Unwrap() error { return e.Cause }
 
 // ValidationResults returns safe transport-independent findings.
 func (e *ArgumentError) ValidationResults() []validation.Result {
-	reason, message := "malformedRequest", "The query argument is malformed."
+	reason, message, detail := validation.MalformedRequest, "The query argument is malformed.", "Arc.ArgumentType"
 	if e.Missing {
-		reason, message = "rule", "The query argument is required."
+		reason, message, detail = validation.Rule, "The query argument is required.", "Required"
 	}
-	return []validation.Result{{Severity: validation.Error, Message: message, Members: []string{e.Name}, Reason: validation.Reason(reason)}}
+	finding := validation.Result{Severity: validation.Error, Message: message, Members: []string{e.Name}, Reason: reason}
+	return []validation.Result{finding.WithFrameworkMessage(reason, detail, map[string]any{"field": e.Name})}
 }
 
 // SortingError identifies a bad direction or unregistered sort field.
@@ -74,11 +75,12 @@ func (e *SortingError) Unwrap() error { return errors.Join(ErrInvalidSorting, e.
 
 // ValidationResults reports a safe sorting finding.
 func (e *SortingError) ValidationResults() []validation.Result {
-	message := "The query sorting is invalid."
+	finding := validation.Result{Severity: validation.Error, Message: "The query sorting is invalid.", Members: []string{e.Field}, Reason: validation.MalformedRequest}
 	if e.Cause == ErrInvalidSorting && (e.Field == "sortDirection" || e.Field == "sorting.direction") {
-		message = "The sort direction is not a recognized value."
+		finding.Message = "The sort direction is not a recognized value."
+		finding = finding.WithFrameworkMessage(validation.MalformedRequest, "Arc.SortDirection", nil)
 	}
-	return []validation.Result{{Severity: validation.Error, Message: message, Members: []string{e.Field}, Reason: "malformedRequest"}}
+	return []validation.Result{finding}
 }
 
 // ReadError distinguishes syntax errors (Malformed) from semantic reader findings.

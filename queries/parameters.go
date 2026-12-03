@@ -42,10 +42,12 @@ func (p Paging) Validate() []validation.Result {
 	}
 	var findings []validation.Result
 	if p.Page < 0 {
-		findings = append(findings, validation.Result{Severity: validation.Error, Message: "Page number must be greater than or equal to 0", Members: []string{"Page"}})
+		finding := validation.Result{Severity: validation.Error, Message: "Page number must be greater than or equal to 0", Members: []string{"Page"}}
+		findings = append(findings, finding.WithFrameworkMessage(validation.Rule, "Arc.PageMin", map[string]any{"min": 0}))
 	}
 	if p.Size <= 0 {
-		findings = append(findings, validation.Result{Severity: validation.Error, Message: "Page size must be greater than 0", Members: []string{"Size"}})
+		finding := validation.Result{Severity: validation.Error, Message: "Page size must be greater than 0", Members: []string{"Size"}}
+		findings = append(findings, finding.WithFrameworkMessage(validation.Rule, "Arc.PageSizeMin", map[string]any{"min": 0}))
 	}
 	return findings
 }
