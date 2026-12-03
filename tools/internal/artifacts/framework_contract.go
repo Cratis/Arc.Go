@@ -39,6 +39,7 @@ func frameworkContracts(graph *Graph, validationState *WireType) ([]FrameworkCon
 	validation := FrameworkContract{Key: "Cratis.ValidationResult", Source: "validation/result.go", Fields: []FieldDescriptor{
 		outputField("severity", WireType{Kind: "number", Contract: &WireContract{Scalar: &ScalarContract{GoKind: "int32", Representation: "integer", Bits: 32, Minimum: "-2147483648", Maximum: "2147483647"}}}, true, false),
 		outputField("message", stringWire, true, false), outputField("members", stringsWire, true, false), outputField("reason", stringWire, true, false), outputField("reasonDetail", stringWire, false, false),
+		outputField("messageArguments", WireType{Kind: "record", Element: &WireType{Kind: "validationMessageArgument"}}, false, false),
 	}}
 	state, exists := graph.Profile.ResponseFields["Cratis.ValidationResult"]["state"]
 	if !exists {

@@ -276,3 +276,21 @@ func TestOpenAPIIntegerAdmissionHasNoFloatRoundTrip(t *testing.T) {
 		t.Fatal("local ref changed")
 	}
 }
+
+func TestOpenAPIValidationMessageArgumentsAreOptionalScalars(t *testing.T) {
+	document, err := renderOpenAPI(openAPIFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := openAPIDecode(t, document.bytes())
+	components := decoded["components"].(map[string]any)["schemas"].(map[string]any)
+	finding := components["Cratis.ValidationResult"].(map[string]any)
+	if slices.Contains(finding["required"].([]any), any("messageArguments")) {
+		t.Fatal("messageArguments must be optional for unlocalized hosts")
+	}
+	args := finding["properties"].(map[string]any)["messageArguments"].(map[string]any)
+	want := map[string]any{"type": "object", "additionalProperties": map[string]any{"type": []any{"string", "number", "boolean"}}}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("message argument schema = %v, want %v", args, want)
+	}
+}

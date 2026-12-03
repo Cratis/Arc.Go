@@ -144,6 +144,11 @@ func (r *openAPIRenderer) wire(wire WireType, direction string, nullable bool, f
 				return nil, fmt.Errorf("wire kind disagrees with scalar representation")
 			}
 		}
+	case "validationMessageArgument":
+		if !framework || direction != "Output" {
+			return nil, fmt.Errorf("validation message arguments are framework outputs only")
+		}
+		schema = openAPIObject{"type": []string{"string", "number", "boolean"}}
 	case "Guid":
 		// Framework correlation IDs are canonical UUIDs; application UUID codec
 		// input spellings require their own witness and are not admitted here.
