@@ -47,6 +47,10 @@ func ParseTags(text string) (Tags, error) {
 // ValidateTags runs only the root's portable required annotations. It neither
 // invokes model validators nor descends nested models. Nil roots are skipped.
 func ValidateTags(model any) ([]Result, error) {
+	return validateTags(model, false)
+}
+
+func validateTags(model any, localized bool) ([]Result, error) {
 	v := reflect.ValueOf(model)
 	for v.IsValid() && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) {
 		if v.IsNil() {
@@ -68,7 +72,12 @@ func ValidateTags(model any) ([]Result, error) {
 			return nil, err
 		}
 		if tags.Required && missing(modelshape.Value(v, field.Index)) {
-			results = append(results, Result{Severity: Error, Message: "The " + field.Name + " field is required.", Members: []string{field.Name}, Reason: Rule})
+			finding := Result{Severity: Error, Message: "The " + field.Name + " field is required.", Members: []string{field.Name}, Reason: Rule}
+			if localized {
+				finding.ReasonDetail = new("Required")
+				finding.MessageArguments = map[string]any{"field": field.Name}
+			}
+			results = append(results, finding)
 		}
 	}
 	return results, nil

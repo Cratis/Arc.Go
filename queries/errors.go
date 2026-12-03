@@ -4,10 +4,13 @@
 package queries
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
 
+	"github.com/cratis/arc.go/internal/localization"
+	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/validation"
 )
 
@@ -75,7 +78,7 @@ func (e *SortingError) Unwrap() error { return errors.Join(ErrInvalidSorting, e.
 // ValidationResults reports a safe sorting finding.
 func (e *SortingError) ValidationResults() []validation.Result {
 	message := "The query sorting is invalid."
-	if e.Cause == ErrInvalidSorting && (e.Field == "sortDirection" || e.Field == "sorting.direction") {
+	if e.invalidDirection() {
 		message = "The sort direction is not a recognized value."
 	}
 	return []validation.Result{{Severity: validation.Error, Message: message, Members: []string{e.Field}, Reason: "malformedRequest"}}
@@ -93,3 +96,31 @@ func (e *ReadError) Unwrap() error { return e.Cause }
 
 // Is exposes the malformed category without adding it to the diagnostic causes.
 func (e *ReadError) Is(target error) bool { return e.Malformed && target == ErrMalformedRequest }
+
+func argumentFailure(err *ArgumentError, localized bool) error {
+	if !localized {
+		return err
+	}
+	findings := err.ValidationResults()
+	detail := "Arc.ArgumentType"
+	if err.Missing {
+		detail = "Required"
+	}
+	findings[0].ReasonDetail = &detail
+	findings[0].MessageArguments = map[string]any{"field": err.Name}
+	return boundary.WithFindings(err, findings)
+}
+
+func sortingRequestFailure(ctx context.Context, err error) error {
+	var sorting *SortingError
+	if !localization.DescriptorsEnabled(ctx) || !errors.As(err, &sorting) || !sorting.invalidDirection() {
+		return err
+	}
+	findings := sorting.ValidationResults()
+	findings[0].ReasonDetail = new("Arc.SortDirection")
+	return boundary.WithFindings(err, findings)
+}
+
+func (e *SortingError) invalidDirection() bool {
+	return e.Cause == ErrInvalidSorting && (e.Field == "sortDirection" || e.Field == "sorting.direction")
+}

@@ -239,16 +239,21 @@ func (a *Application) publish(w http.ResponseWriter, r *http.Request, status int
 }
 func privateCache(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store, private")
-	tokens := strings.Join(w.Header().Values("Vary"), ",")
-	for _, token := range strings.Split(tokens, ",") {
-		if strings.EqualFold(strings.TrimSpace(token), "Cookie") || strings.TrimSpace(token) == "*" {
+	mergeVary(w.Header(), "Cookie")
+}
+
+func mergeVary(headers http.Header, name string) {
+	tokens := strings.Join(headers.Values("Vary"), ",")
+	for token := range strings.SplitSeq(tokens, ",") {
+		trimmed := strings.TrimSpace(token)
+		if strings.EqualFold(trimmed, name) || trimmed == "*" {
 			return
 		}
 	}
 	if tokens != "" {
 		tokens += ", "
 	}
-	w.Header().Set("Vary", tokens+"Cookie")
+	headers.Set("Vary", tokens+name)
 }
 
 // plainHTTPLocalhost is the explicit development-only exception to Secure

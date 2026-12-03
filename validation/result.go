@@ -61,6 +61,10 @@ type Result struct {
 	Reason Reason `json:"reason"`
 	// ReasonDetail optionally identifies a specific constraint or other cause.
 	ReasonDetail *string `json:"reasonDetail,omitempty"`
+	// MessageArguments provides client-safe named scalars for ReasonDetail.
+	// Only strings, booleans, and finite numbers (safe integers if integral)
+	// are encoded. Do not put raw input, secrets, or diagnostics here.
+	MessageArguments map[string]any `json:"messageArguments,omitempty"`
 }
 
 // MarshalJSON implements the Arc validation envelope.
@@ -87,21 +91,32 @@ func (r Result) MarshalJSONWith(encode func(any) ([]byte, error)) ([]byte, error
 		state = nil
 	}
 	return json.Marshal(struct {
-		Severity     Severity        `json:"severity"`
-		Message      string          `json:"message"`
-		Members      []string        `json:"members"`
-		State        json.RawMessage `json:"state,omitempty"`
-		Reason       Reason          `json:"reason"`
-		ReasonDetail *string         `json:"reasonDetail,omitempty"`
-	}{r.Severity, r.Message, members, state, reason, r.ReasonDetail})
+		Severity         Severity        `json:"severity"`
+		Message          string          `json:"message"`
+		Members          []string        `json:"members"`
+		State            json.RawMessage `json:"state,omitempty"`
+		Reason           Reason          `json:"reason"`
+		ReasonDetail     *string         `json:"reasonDetail,omitempty"`
+		MessageArguments *map[string]any `json:"messageArguments,omitempty"`
+	}{r.Severity, r.Message, members, state, reason, r.ReasonDetail, wireArguments(r.MessageArguments)})
 }
 
-// Clone copies a finding's members and reason detail. Application State is borrowed.
+// Clone copies a finding's members, reason detail, and wire-safe message arguments.
+// Application State is borrowed.
 func (r Result) Clone() Result {
 	r.Members = append([]string(nil), r.Members...)
 	if r.ReasonDetail != nil {
 		detail := *r.ReasonDetail
 		r.ReasonDetail = &detail
 	}
+	r.MessageArguments = scalarArguments(r.MessageArguments)
 	return r
+}
+
+func wireArguments(source map[string]any) *map[string]any {
+	if source == nil {
+		return nil
+	}
+	arguments := scalarArguments(source)
+	return &arguments
 }

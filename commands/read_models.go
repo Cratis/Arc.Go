@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/cratis/arc.go/internal/localization"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/validation"
 )
@@ -90,7 +91,7 @@ func (r *Registry) readModelProviders() map[reflect.Type]readModelProvider {
 }
 
 // ResolveReadModel reads M through its selected owner with presence intact.
-// Missing/blank keys are malformedRequest, even for optional reads. A missing
+// Missing/blank keys are malformedRequest unless localized, even for optional reads. A missing
 // provider is ErrReadModelProvider, not absence. Reader/release errors remain
 // inspectable and are never cached or converted into a missing instance.
 func ResolveReadModel[M any](ctx context.Context, inv *Invocation) (ReadModelInstance[M], error) {
@@ -109,7 +110,12 @@ func ResolveReadModel[M any](ctx context.Context, inv *Invocation) (ReadModelIns
 	}
 	key, present := inv.CommandContext().ResolvedKey()
 	if !present || strings.TrimSpace(key) == "" {
-		return result, validation.Reject(validation.Result{Severity: validation.Error, Reason: validation.MalformedRequest, Message: "A read-model key is required."})
+		finding := validation.Result{Severity: validation.Error, Reason: validation.MalformedRequest, Message: "A read-model key is required."}
+		if localization.DescriptorsEnabled(ctx) {
+			finding.Reason = validation.DependencyUnavailable
+			finding.ReasonDetail = new("Arc.TargetKeyMissing")
+		}
+		return result, validation.Reject(finding)
 	}
 	err = boundary.Call(ctx, func(ctx context.Context) error {
 		value, err := provider.resolve(ctx, inv, key)
@@ -132,7 +138,11 @@ func ResolveReadModel[M any](ctx context.Context, inv *Invocation) (ReadModelIns
 func RequireReadModel[M any](ctx context.Context, inv *Invocation) (M, error) {
 	instance, err := ResolveReadModel[M](ctx, inv)
 	if err == nil && !instance.Exists {
-		err = validation.Reject(validation.Result{Severity: validation.Error, Reason: validation.DependencyUnavailable, Message: "The required read model is unavailable."})
+		finding := validation.Result{Severity: validation.Error, Reason: validation.DependencyUnavailable, Message: "The required read model is unavailable."}
+		if localization.DescriptorsEnabled(ctx) {
+			finding.ReasonDetail = new("Arc.TargetMissing")
+		}
+		err = validation.Reject(finding)
 	}
 	return instance.Value, err
 }

@@ -227,8 +227,11 @@ func (a *Application) closeHubs(ctx context.Context) error {
 type hubLifetimeContext struct{ context.Context }
 
 func (hubLifetimeContext) Value(any) any { return nil }
-func hubSubscriptionContext(ctx context.Context, request context.Context) context.Context {
+func hubSubscriptionContext(ctx context.Context, request context.Context, uiLanguage string) context.Context {
 	ctx = hubLifetimeContext{ctx}
+	if uiLanguage != "" {
+		ctx = WithUILanguage(ctx, uiLanguage)
+	}
 	if principal, present := identity.PrincipalFrom(request); present {
 		ctx = identity.WithPrincipal(ctx, principal)
 	}

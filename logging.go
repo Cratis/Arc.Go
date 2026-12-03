@@ -15,8 +15,9 @@ import (
 
 type responseWriter struct {
 	http.ResponseWriter
-	status   int
-	hijacked bool
+	status       int
+	hijacked     bool
+	beforeCommit func()
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -26,6 +27,9 @@ func (w *responseWriter) WriteHeader(status int) {
 		return
 	}
 	if w.status == 0 {
+		if w.beforeCommit != nil {
+			w.beforeCommit()
+		}
 		w.status = status
 		w.ResponseWriter.WriteHeader(status)
 	}
@@ -126,7 +130,17 @@ func observingWriter(base *responseWriter) http.ResponseWriter {
 func (a *Application) serveObserved(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	base := &responseWriter{ResponseWriter: w}
+	if l := a.localization; l != nil {
+		tag := l.selectLanguage(r, a.options.HTTP.MaxQueryBytes)
+		r = r.WithContext(WithUILanguage(r.Context(), tag))
+		// Apply at commit to include downstream Vary tokens and keep
+		// even reader-controlled and raw responses private in cookie mode.
+		base.beforeCommit = func() { l.applyHeaders(w, tag) }
+	}
 	a.serveIngress(observingWriter(base), r, base)
+	if base.beforeCommit != nil && base.status == 0 && !base.hijacked {
+		base.beforeCommit()
+	}
 	if a.options.Logger == nil {
 		return
 	}

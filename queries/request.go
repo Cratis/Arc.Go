@@ -82,7 +82,8 @@ func (QueryStringRequestReader) Read(ctx context.Context, in ReaderInput) (Reque
 	if err := ctx.Err(); err != nil {
 		return Request{}, err
 	}
-	return ReadGET(in.Query)
+	request, err := ReadGET(in.Query)
+	return request, sortingRequestFailure(ctx, err)
 }
 
 // BodyRequestReader reads QUERY; hosts must apply no-store on success and failure.
@@ -104,7 +105,7 @@ func (BodyRequestReader) Read(ctx context.Context, in ReaderInput) (Request, err
 	}
 	request, err := ReadQUERY(in.Body)
 	if err != nil {
-		return Request{}, err
+		return Request{}, sortingRequestFailure(ctx, err)
 	}
 	controls, err := readWaitControls(in.Query)
 	if err != nil {

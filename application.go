@@ -38,6 +38,8 @@ type Application struct {
 	rawMux         *http.ServeMux
 	requestHandler http.Handler
 	authentication *authentication.Chain
+	localization   *requestLocalization
+	messageCatalog MessageCatalog
 }
 
 // Catalog returns copied declarations, including artifacts excluded from discovery.

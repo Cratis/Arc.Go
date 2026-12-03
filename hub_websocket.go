@@ -191,7 +191,7 @@ func (a *Application) readWebSocket(c *hubConnection, socket *websockettransport
 			if operation == nil {
 				continue
 			}
-			ctx := hubSubscriptionContext(operation.Context(), c.ctx)
+			ctx := hubSubscriptionContext(operation.Context(), c.ctx, UILanguage(c.ctx))
 			// The reader never waits for a performer or source startup. The shared
 			// reservation counts both opening and retired-but-unjoined workers.
 			go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, make(chan int, 1))

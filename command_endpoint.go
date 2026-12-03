@@ -11,6 +11,7 @@ import (
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/internal/httptransport"
+	"github.com/cratis/arc.go/internal/localization"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/validation"
@@ -20,7 +21,7 @@ func (a *Application) commandEndpoint(w http.ResponseWriter, r *http.Request, e 
 	id := correlation.FromContext(r.Context())
 	body, status, err := httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
 	if err != nil {
-		a.publish(w, r, status, commands.InvalidBody(id))
+		a.publish(w, r, status, invalidCommandBody(r.Context(), id))
 		return
 	}
 	registration, ok := a.commands.Lookup(e.Identity)
@@ -33,7 +34,7 @@ func (a *Application) commandEndpoint(w http.ResponseWriter, r *http.Request, e 
 	if err != nil {
 		var decode *commands.DecodeError
 		if errors.As(err, &decode) {
-			a.publish(w, r, 400, commands.InvalidBody(id))
+			a.publish(w, r, 400, invalidCommandBody(r.Context(), id))
 		} else {
 			a.publish(w, r, 500, commands.FromError[any](id, err))
 		}
@@ -50,4 +51,14 @@ func (a *Application) commandEndpoint(w http.ResponseWriter, r *http.Request, e 
 	}
 	result, _ := a.commands.Execute(httpPipelineContext(r.Context()), value, options...)
 	a.publish(w, r, result.StatusCode(), result)
+}
+
+func invalidCommandBody(ctx context.Context, id correlation.ID) commands.Result[commands.NoResponse] {
+	result := commands.InvalidBody(id)
+	if !localization.DescriptorsEnabled(ctx) {
+		return result
+	}
+	findings := result.Details().ValidationResults
+	findings[0].ReasonDetail = new("Arc.CommandBody")
+	return commands.WithValidationResults(id, findings...)
 }
