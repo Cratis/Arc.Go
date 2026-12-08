@@ -125,6 +125,10 @@ func (b *Builder) build() (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
+	service, err := b.registerAvailability()
+	if err != nil {
+		return nil, err
+	}
 	catalog := b.Catalog()
 	endpoints, err := metadata.Resolve(catalog, *b.options.Routes)
 	if err != nil {
@@ -166,7 +170,7 @@ func (b *Builder) build() (*Application, error) {
 			return nil, err
 		}
 	}
-	a := &Application{schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp, localization: b.localization, messageCatalog: b.messageCatalog}
+	a := &Application{availability: service, schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp, localization: b.localization, messageCatalog: b.messageCatalog}
 	if err := a.initHubs(); err != nil {
 		return nil, err
 	}

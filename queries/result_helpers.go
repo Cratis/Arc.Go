@@ -10,10 +10,22 @@ import (
 	"github.com/cratis/arc.go/validation"
 )
 
-// Unauthorized creates a ready denied snapshot. Reason is not serialized because
-// Arc's query envelope, unlike commands, has no denial-reason field.
+// Unauthorized creates a ready denied snapshot. Reason is not serialized: authorization reasons
+// are free text, so the query envelope keeps them out. Availability says why with [UnavailableDenial].
 func Unauthorized[R any](id correlation.ID, _ string) Result[R] {
 	return NewResult(Details{CorrelationID: id, Ready: true}, serialization.Optional[R]{})
+}
+
+// UnavailableDenial denies the query and says why on the wire: NotAvailable or Suspended. Only
+// availability uses it. Authorization denials stay silent, because their reasons are free text.
+func UnavailableDenial[R any](id correlation.ID, reason string) Result[R] {
+	return NewResult(Details{CorrelationID: id, Ready: true, AuthorizationFailureReason: reason}, serialization.Optional[R]{})
+}
+
+// Retryable reports a failure that can succeed when the same request is repeated. The message
+// must be safe to show a client. It is an error and never a denial.
+func Retryable[R any](id correlation.ID, message string) Result[R] {
+	return NewResult(Details{CorrelationID: id, Ready: true, Authorized: true, ExceptionMessages: []string{message}, Retryable: true}, serialization.Optional[R]{})
 }
 
 // WithValidationResults creates a ready, authorized validation failure.
@@ -39,6 +51,10 @@ func Merge[R any](outer Result[R], fragments ...Result[any]) Result[R] {
 	for _, fragment := range fragments {
 		f := fragment.Details()
 		d.Authorized = d.Authorized && f.Authorized
+		d.Retryable = d.Retryable || f.Retryable
+		if d.AuthorizationFailureReason == "" {
+			d.AuthorizationFailureReason = f.AuthorizationFailureReason
+		}
 		d.ValidationResults = append(d.ValidationResults, f.ValidationResults...)
 		d.ExceptionMessages = append(d.ExceptionMessages, f.ExceptionMessages...)
 		if d.ExceptionStackTrace == "" {

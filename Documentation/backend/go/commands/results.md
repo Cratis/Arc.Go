@@ -31,8 +31,10 @@ framework-owned slices, not mutable access to the stored ones.
 
 The envelope always includes `correlationId`, `isSuccess`, `isAuthorized`,
 `isValid`, `hasExceptions`, `validationResults`, `exceptionMessages`,
-`exceptionStackTrace` and `authorizationFailureReason`.
-Required arrays are `[]` and empty strings remain present. `response` is omitted
+`exceptionStackTrace` and `authorizationFailureReason`; `isRetryable` is added only
+when true (`commands.Retryable`: the server could not decide something, so the same
+request can succeed, and the status is 503). Required arrays are `[]` and empty
+strings remain present. `response` is omitted
 when absent or nil, but `0`, `false` and `""` remain present on success.
 
 - `IsValid()` means the retained validation list is empty, regardless of severity.

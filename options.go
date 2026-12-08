@@ -13,6 +13,7 @@ import (
 
 	"github.com/cratis/arc.go/authentication"
 	"github.com/cratis/arc.go/authorization"
+	"github.com/cratis/arc.go/availability"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/execution"
@@ -31,7 +32,10 @@ type Options struct {
 	// Localization enables request UI negotiation. Nil leaves hosting unchanged.
 	Localization *LocalizationOptions
 	// QueryHealth enables protected aggregate health; nil leaves it absent in every environment.
-	QueryHealth            *QueryHealthOptions
+	QueryHealth *QueryHealthOptions
+	// Availability turns on deciding which commands and read models are offered to a caller,
+	// before authorization, and serves /.cratis/availability. Nil leaves everything available.
+	Availability           *availability.Options
 	Namespace              string
 	Environment            string
 	Routes                 *metadata.Options

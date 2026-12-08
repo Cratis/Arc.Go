@@ -5,6 +5,7 @@ package arc
 
 import (
 	"fmt"
+	"github.com/cratis/arc.go/availability"
 	"net/http"
 	"net/url"
 	"slices"
@@ -85,7 +86,8 @@ func (a *Application) compileRoutes(raw []rawHandler) error {
 	}
 	for _, e := range endpoints {
 		healthEndpoint := a.options.QueryHealth != nil && e.Path == queryHealthPath && e.Identity == string(QueryHealthName)
-		if !strings.HasPrefix(e.Identity, "/.cratis/") && reservedPath(e.Path) && !healthEndpoint {
+		availabilityEndpoint := a.availability != nil && e.Path == availability.Path
+		if !strings.HasPrefix(e.Identity, "/.cratis/") && reservedPath(e.Path) && !healthEndpoint && !availabilityEndpoint {
 			return ErrRouteConflict
 		}
 		for path := range a.routeTable {

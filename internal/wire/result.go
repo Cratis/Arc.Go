@@ -35,8 +35,9 @@ func Payload(value any, encode func(any) ([]byte, error)) (json.RawMessage, erro
 	return data, nil
 }
 
-// StatusCode implements EndpointRouteHelper precedence, not ingress exceptions.
-func StatusCode(success, authorized, valid, ready bool) int {
+// StatusCode implements EndpointRouteHelper precedence, not ingress exceptions. A retryable
+// failure is a service-unavailable answer: the request can succeed when it is repeated.
+func StatusCode(success, authorized, valid, ready, retryable bool) int {
 	switch {
 	case success:
 		return http.StatusOK
@@ -46,6 +47,8 @@ func StatusCode(success, authorized, valid, ready bool) int {
 		return http.StatusBadRequest
 	case !ready:
 		return http.StatusAccepted
+	case retryable:
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
