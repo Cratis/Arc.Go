@@ -17,18 +17,18 @@ memory := availability.NewInMemory()
 memory.GrantToTenant("acme", "Plus")
 
 builder, err := arc.NewBuilder(arc.Options{
-	Namespace: "Fleet.Vessels",
-	Availability: &availability.Options{
-		Definition: availability.Definition{
-			Blocks: map[string]availability.Expression{"Paid": availability.AvailableFor("Plus", "Admin")},
-			Scopes: map[string]availability.Expression{"Fleet.Billing": availability.AvailableWith("Paid")},
-			Parts: map[string][]availability.Expression{
-				"Fleet.Vessels.DockVessel": {availability.AvailableFor("Plus")},
-			},
-		},
-		AudienceSource:   memory,
-		SuspensionSource: memory,
-	},
+    Namespace: "Fleet.Vessels",
+    Availability: &availability.Options{
+        Definition: availability.Definition{
+            Blocks: map[string]availability.Expression{"Paid": availability.AvailableFor("Plus", "Admin")},
+            Scopes: map[string]availability.Expression{"Fleet.Billing": availability.AvailableWith("Paid")},
+            Parts: map[string][]availability.Expression{
+                "Fleet.Vessels.DockVessel": {availability.AvailableFor("Plus")},
+            },
+        },
+        AudienceSource:   memory,
+        SuspensionSource: memory,
+    },
 })
 ```
 
@@ -56,7 +56,7 @@ Clients also navigate the structure as a tree: a module, feature, sub-feature or
 ```go
 tree, err := app.Availability().Tree()
 if err == nil {
-	err = os.WriteFile("frontend/src/generated/availability.ts", []byte(tree), 0o644)
+    err = os.WriteFile("frontend/src/generated/availability.ts", []byte(tree), 0o644)
 }
 ```
 
