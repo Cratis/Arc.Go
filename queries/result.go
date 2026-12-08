@@ -37,6 +37,12 @@ type Details struct {
 	Paging PagingInfo
 	// ChangeSet optionally carries an observable delta; nil is omitted.
 	ChangeSet *ChangeSet
+	// AuthorizationFailureReason is the reason an availability denial gives, NotAvailable or
+	// Suspended. It is on the wire only when set, and authorization denials never set it.
+	AuthorizationFailureReason string
+	// Retryable states that the same request can succeed when repeated: the server could not
+	// decide something, which is an error and never a denial. It is on the wire only when true.
+	Retryable bool
 }
 
 // Result is an output-only query envelope. Use NewResult, Success or NotReady.
@@ -94,15 +100,15 @@ func (r Result[T]) IsSuccess() bool {
 	return r.IsReady() && r.IsAuthorized() && r.IsValid() && !r.HasExceptions()
 }
 
-// StatusCode selects 200, 403, 400, 202 or 500 in Arc precedence order.
+// StatusCode selects 200, 403, 400, 202, 503 (retryable) or 500 in Arc precedence order.
 // Ingress failures (401), malformed QUERY readers (400) and waits (408) override this
 // selection at the future transport boundary; they are not ordinary outcomes.
 func (r Result[T]) StatusCode() int {
-	return wire.StatusCode(r.IsSuccess(), r.IsAuthorized(), r.IsValid(), r.IsReady())
+	return wire.StatusCode(r.IsSuccess(), r.IsAuthorized(), r.IsValid(), r.IsReady(), r.details.Retryable)
 }
 
-// MarshalJSON emits the Arc QueryResult envelope. It never emits an authorization
-// failure reason; that property belongs only to commands.
+// MarshalJSON emits the Arc QueryResult envelope. The authorization failure reason and the
+// retryable flag are on the wire only when set.
 func (r Result[T]) MarshalJSON() ([]byte, error) {
 	return serialization.Marshal(r)
 }
@@ -139,5 +145,7 @@ func (r Result[T]) MarshalJSONWith(encode func(any) ([]byte, error)) ([]byte, er
 		ExceptionMessages   []string        `json:"exceptionMessages"`
 		ExceptionStackTrace string          `json:"exceptionStackTrace"`
 		ChangeSet           json.RawMessage `json:"changeSet,omitempty"`
-	}{r.details.Paging, r.details.CorrelationID, data, r.IsSuccess(), r.IsReady(), r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, changes})
+		Reason              string          `json:"authorizationFailureReason,omitempty"`
+		IsRetryable         bool            `json:"isRetryable,omitempty"`
+	}{r.details.Paging, r.details.CorrelationID, data, r.IsSuccess(), r.IsReady(), r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, changes, r.details.AuthorizationFailureReason, r.details.Retryable})
 }

@@ -12,6 +12,12 @@ import (
 	"github.com/cratis/arc.go/validation"
 )
 
+// Retryable reports a failure that can succeed when the same request is repeated. The message
+// must be safe to show a client. It is an error and never a denial.
+func Retryable(id correlation.ID, message string) Result[NoResponse] {
+	return NewResult(Details{CorrelationID: id, Authorized: true, ExceptionMessages: []string{message}, Retryable: true}, serialization.Optional[NoResponse]{})
+}
+
 // Unauthorized produces a denied fragment with caller-authored safe feedback.
 func Unauthorized(id correlation.ID, reason string) Result[NoResponse] {
 	return NewResult(Details{CorrelationID: id, AuthorizationFailureReason: reason}, serialization.Optional[NoResponse]{})
@@ -58,6 +64,7 @@ func Merge[R any](result Result[R], fragments ...Result[NoResponse]) Result[R] {
 		f := fragment.Details()
 		d.Completion = mergeCompletion(d.Completion, f.Completion)
 		d.Authorized = d.Authorized && f.Authorized
+		d.Retryable = d.Retryable || f.Retryable
 		d.ValidationResults = append(d.ValidationResults, f.ValidationResults...)
 		d.ExceptionMessages = append(d.ExceptionMessages, f.ExceptionMessages...)
 		if d.AuthorizationFailureReason == "" {

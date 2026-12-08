@@ -6,6 +6,7 @@ package arc
 import (
 	"context"
 	"errors"
+	"github.com/cratis/arc.go/availability"
 	"log/slog"
 	"net"
 	"net/http"
@@ -114,7 +115,7 @@ func (a *Application) prepareHeaders(w http.ResponseWriter, r *http.Request) {
 	if matched && r.Method == "QUERY" {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	if matched && (strings.HasPrefix(e.Identity, "/.cratis/") || e.Path == queryHealthPath) {
+	if matched && (strings.HasPrefix(e.Identity, "/.cratis/") || e.Path == queryHealthPath || (a.availability != nil && e.Path == availability.Path)) {
 		privateCache(w)
 		if e.Path == "/.cratis/me" {
 			expireLegacyCookie(w, r)

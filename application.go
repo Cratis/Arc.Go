@@ -5,6 +5,7 @@ package arc
 
 import (
 	"encoding/json"
+	"github.com/cratis/arc.go/availability"
 	"net/http"
 	"reflect"
 	"slices"
@@ -40,7 +41,12 @@ type Application struct {
 	authentication *authentication.Chain
 	localization   *requestLocalization
 	messageCatalog MessageCatalog
+	availability   *availability.Service
 }
+
+// Availability returns the service that decides what is offered to a caller, or nil when
+// the application does not use availability.
+func (a *Application) Availability() *availability.Service { return a.availability }
 
 // Catalog returns copied declarations, including artifacts excluded from discovery.
 func (a *Application) Catalog() metadata.Catalog { return cloneCatalog(a.catalog) }

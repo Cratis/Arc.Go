@@ -38,6 +38,9 @@ type Details struct {
 	ExceptionStackTrace string
 	// AuthorizationFailureReason is safe client-visible denial feedback.
 	AuthorizationFailureReason string
+	// Retryable states that the same request can succeed when repeated: the server could not
+	// decide something, which is an error and never a denial. It is on the wire only when true.
+	Retryable bool
 }
 
 // Result is a finalized command outcome with computed flags and explicit response
@@ -103,9 +106,9 @@ func (r Result[R]) HasExceptions() bool { return len(r.details.ExceptionMessages
 // IsSuccess combines authorization, validity and absence of exceptions.
 func (r Result[R]) IsSuccess() bool { return r.IsAuthorized() && r.IsValid() && !r.HasExceptions() }
 
-// StatusCode selects 200, 403, 400 or 500 in Arc precedence order.
+// StatusCode selects 200, 403, 400, 503 (retryable) or 500 in Arc precedence order.
 func (r Result[R]) StatusCode() int {
-	return wire.StatusCode(r.IsSuccess(), r.IsAuthorized(), r.IsValid(), true)
+	return wire.StatusCode(r.IsSuccess(), r.IsAuthorized(), r.IsValid(), true, r.details.Retryable)
 }
 
 // MarshalJSON emits the Arc CommandResult envelope with required arrays and strings.
@@ -139,6 +142,7 @@ func (r Result[R]) MarshalJSONWith(encode func(any) ([]byte, error)) (body []byt
 		ExceptionMessages          []string        `json:"exceptionMessages"`
 		ExceptionStackTrace        string          `json:"exceptionStackTrace"`
 		AuthorizationFailureReason string          `json:"authorizationFailureReason"`
+		IsRetryable                bool            `json:"isRetryable,omitempty"`
 		Response                   json.RawMessage `json:"response,omitempty"`
-	}{r.details.CorrelationID, r.IsSuccess(), r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, r.details.AuthorizationFailureReason, response})
+	}{r.details.CorrelationID, r.IsSuccess(), r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, r.details.AuthorizationFailureReason, r.details.Retryable, response})
 }

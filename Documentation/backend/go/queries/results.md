@@ -46,9 +46,12 @@ maintain a baseline or implement SSE/WebSocket framing.
 ## Serialization and ownership
 
 Query envelopes always include correlation, flags, required validation/exception
-arrays, stack string and paging. Unlike commands, they never include
-`authorizationFailureReason`. Null `data` and `changeSet` are omitted; scalar zeros
-and empty non-nil collections are preserved.
+arrays, stack string and paging. Unlike commands, they include
+`authorizationFailureReason` only for an availability denial (`NotAvailable` or
+`Suspended`, see `queries.UnavailableDenial`); authorization denials stay silent
+because their reasons are free text. `isRetryable` is included only when true. Null
+`data` and `changeSet` are omitted; scalar zeros and empty non-nil collections are
+preserved.
 
 Constructors and `Details()` copy framework-owned arrays and change-set slices.
 Application data, change-set items and validation state are borrowed; do not mutate
