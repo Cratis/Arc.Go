@@ -32,7 +32,10 @@ func (f HandlerFunc) Authenticate(ctx context.Context, request *http.Request) (R
 
 // Chain is immutable and concurrent-safe when its borrowed handlers are. Zero is
 // an empty chain. No callback is run after a terminal success or failure.
-type Chain struct{ handlers []Handler }
+type Chain struct {
+	handlers   []Handler
+	enrichment Enrichment
+}
 
 // New copies the registration slice, rejecting nil and typed-nil handlers.
 func New(handlers ...Handler) (*Chain, error) {
@@ -67,7 +70,13 @@ func (c *Chain) Authenticate(ctx context.Context, request *http.Request) (Result
 		if err != nil {
 			return Result{}, err
 		}
-		if _, ok := result.Principal(); ok || result.Failure() != nil {
+		if principal, ok := result.Principal(); ok {
+			if c.enrichment.empty() {
+				return result, nil
+			}
+			return c.enrich(ctx, request, principal)
+		}
+		if result.Failure() != nil {
 			return result, nil
 		}
 	}

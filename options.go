@@ -35,11 +35,15 @@ type Options struct {
 	QueryHealth *QueryHealthOptions
 	// Availability turns on deciding which commands and read models are offered to a caller,
 	// before authorization, and serves /.cratis/availability. Nil leaves everything available.
-	Availability           *availability.Options
-	Namespace              string
-	Environment            string
-	Routes                 *metadata.Options
-	Authentication         []authentication.Handler
+	Availability   *availability.Options
+	Namespace      string
+	Environment    string
+	Routes         *metadata.Options
+	Authentication []authentication.Handler
+	// ClaimsTransformations run in order on the principal a handler authenticated, never for an anonymous caller.
+	ClaimsTransformations []authentication.ClaimsTransformation
+	// RolesProviders run after the transformations; their roles are added to the principal's, without duplicates.
+	RolesProviders         []authentication.RolesProvider
 	Tenancy                tenancy.Options
 	TenantResolver         tenancy.Resolver
 	Membership             tenancy.Membership
@@ -151,6 +155,8 @@ func normalizeOptions(o Options) (Options, error) {
 		o.Routes = &routes
 	}
 	o.Authentication = slices.Clone(o.Authentication)
+	o.ClaimsTransformations = slices.Clone(o.ClaimsTransformations)
+	o.RolesProviders = slices.Clone(o.RolesProviders)
 	o.HTTP.QueryReaders = slices.Clone(o.HTTP.QueryReaders)
 	o.Observable.AllowedOrigins = slices.Clone(o.Observable.AllowedOrigins)
 	for i, origin := range o.Observable.AllowedOrigins {
@@ -293,7 +299,11 @@ func normalizeOptions(o Options) (Options, error) {
 	if nilValue(o.TenantResolver) || o.Membership != nil && nilValue(o.Membership) || o.DependencyCatalog != nil && nilValue(o.DependencyCatalog) {
 		return Options{}, ErrInvalidOptions
 	}
-	if _, err := authentication.New(o.Authentication...); err != nil {
+	chain, err := authentication.New(o.Authentication...)
+	if err != nil {
+		return Options{}, err
+	}
+	if _, err := chain.WithEnrichment(authentication.Enrichment{Transformations: o.ClaimsTransformations, RolesProviders: o.RolesProviders}); err != nil {
 		return Options{}, err
 	}
 	return o, nil

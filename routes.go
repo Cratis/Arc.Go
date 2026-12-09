@@ -4,8 +4,11 @@
 package arc
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"github.com/cratis/arc.go/availability"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -42,7 +45,17 @@ func (a *Application) compileRoutes(raw []rawHandler) error {
 		return err
 	}
 	a.discovery = access
-	a.authentication, err = authentication.New(a.options.Authentication...)
+	chain, err := authentication.New(a.options.Authentication...)
+	if err != nil {
+		return err
+	}
+	a.authentication, err = chain.WithEnrichment(authentication.Enrichment{
+		Transformations: a.options.ClaimsTransformations,
+		RolesProviders:  a.options.RolesProviders,
+		Report: func(ctx context.Context, reason string) {
+			a.hostFailure(ctx, "Claims enrichment refused the request", errors.New(reason), slog.LevelWarn)
+		},
+	})
 	if err != nil {
 		return err
 	}

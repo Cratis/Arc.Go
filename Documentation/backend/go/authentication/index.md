@@ -59,6 +59,52 @@ only for the call.
 
 Cancellation is checked before and after callbacks; callbacks must cooperate.
 
+## Add what the application knows
+
+Handlers do not combine: the first one that recognizes the request decides who the
+caller is. The roles your application grants usually come from its own store, not
+from the credential, so they are added afterwards, whichever handler authenticated
+the caller. Both steps run once per request, never for an anonymous caller.
+
+A `RolesProvider` returns role names. They are added to the roles the principal
+already has, without duplicates, so nothing the credential carried is removed.
+
+```go
+rolesFromMembership := authentication.RolesProviderFunc(
+    func(ctx context.Context, _ *http.Request, principal identity.Principal) ([]string, error) {
+        roles, ok := memberships.RolesOf(ctx, principal.ID())
+        if !ok {
+            return nil, authentication.Refuse("membership store unavailable")
+        }
+        return roles, nil
+    })
+```
+
+A `ClaimsTransformation` returns the whole principal, for anything that is more than
+roles. It is the counterpart of ASP.NET Core's `IClaimsTransformation`.
+
+Register both in `arc.Options`:
+
+```go
+b, err := arc.NewBuilder(arc.Options{
+    Authentication:        []authentication.Handler{bearer},
+    ClaimsTransformations: []authentication.ClaimsTransformation{withDepartment},
+    RolesProviders:        []authentication.RolesProvider{rolesFromMembership},
+})
+```
+
+Transformations run first, in order, each receiving what the one before returned.
+Providers run after them, each seeing the roles the ones before added. The identity
+endpoint, role requirements and policies all read the result.
+
+Return `authentication.Refuse(reason)` when a step cannot complete the principal.
+The request is refused as not authenticated (401) and the reason is logged, never
+sent to the caller, so a caller never continues with fewer roles than they have. A
+principal that is not authenticated is refused the same way. Any other error is a
+host failure (500). Arc caches nothing a step returns; read from a source that is
+cheap to ask and let it decide how fresh its answer is. To use the steps on a
+standalone chain, call `chain.WithEnrichment`.
+
 ## Handle failures at ingress
 
 `Result.Principal()` returns the trusted snapshot and presence;
