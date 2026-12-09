@@ -71,13 +71,13 @@ already has, without duplicates, so nothing the credential carried is removed.
 
 ```go
 rolesFromMembership := authentication.RolesProviderFunc(
-	func(ctx context.Context, _ *http.Request, principal identity.Principal) ([]string, error) {
-		roles, ok := memberships.RolesOf(ctx, principal.ID())
-		if !ok {
-			return nil, authentication.Refuse("membership store unavailable")
-		}
-		return roles, nil
-	})
+    func(ctx context.Context, _ *http.Request, principal identity.Principal) ([]string, error) {
+        roles, ok := memberships.RolesOf(ctx, principal.ID())
+        if !ok {
+            return nil, authentication.Refuse("membership store unavailable")
+        }
+        return roles, nil
+    })
 ```
 
 A `ClaimsTransformation` returns the whole principal, for anything that is more than
@@ -87,9 +87,9 @@ Register both in `arc.Options`:
 
 ```go
 b, err := arc.NewBuilder(arc.Options{
-	Authentication:        []authentication.Handler{bearer},
-	ClaimsTransformations: []authentication.ClaimsTransformation{withDepartment},
-	RolesProviders:        []authentication.RolesProvider{rolesFromMembership},
+    Authentication:        []authentication.Handler{bearer},
+    ClaimsTransformations: []authentication.ClaimsTransformation{withDepartment},
+    RolesProviders:        []authentication.RolesProvider{rolesFromMembership},
 })
 ```
 
