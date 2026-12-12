@@ -28,9 +28,12 @@ empty 403. Explicit credential failure remains 401 on public discovery.
 ## Routes and output
 
 GET and HEAD map `/.cratis/commands`, `/.cratis/queries`,
-`/.cratis/identity-details/schema`, `/.cratis/users` and `/.cratis/tenants` when
-exposure is available. `Introspection.Enabled` disables only the two catalogs.
+`/.cratis/identity-details/schema`, `/.cratis/users`, `/.cratis/tenants` and
+`/.cratis/rehearsals` when exposure is available, and `/.cratis/availability/model`
+when availability is also on. `Introspection.Enabled` disables only the two catalogs.
 `/.cratis/me` is always mapped independently and requires an authenticated caller.
+See [rehearsals](../rehearsals/index.md) for the rehearsal routes and the
+`rehearsal` and `switching` fields of `/.cratis/me`.
 
 Lists and schemas are unwrapped JSON, not QueryResult. Catalog routes come from
 the compiled table; `/validate` is not another command. Excluded artifacts remain

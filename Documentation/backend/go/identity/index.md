@@ -65,6 +65,8 @@ One custom provider is selected automatically; multiple providers require
 empty 403 for provider denial. Provider/cleanup failures suppress success with
 empty 500. Legacy `.cratis-identity` cookies are expired, never decoded or issued.
 Responses use `no-store, private` and merged `Vary: Cookie`.
+The identity also carries `rehearsal`, the current [rehearsal](../rehearsals/index.md)
+or `null`, and `switching`, what the caller may switch.
 
 See [schemas](../introspection/schemas.md) and [parity](../../../parity.md) for
 bounded schema support and current-source cookie behavior.

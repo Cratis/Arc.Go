@@ -70,6 +70,28 @@ export const availability = {
 
 The levels are the namespace after `Routes.SegmentsToSkip`. `isAvailable` and `reason` are members of every node on the client, so a level or part cannot be named like that; `Tree` returns an error wrapping `availability.ErrTree` and says which. React clients pass the tree to `useAvailability`.
 
+## Rehearsal presets and overrides
+
+Each request is decided in layers: the gates and the real grants, then the preset of the [rehearsal](../rehearsals/index.md) the request runs in, then the caller's own overrides. Suspensions come first and are never overridable, whether an operator or a preset suspends the part.
+
+- A preset grants only audiences `Definition.Audiences` declares, and suspends part paths as an operator would.
+- `Subject.Rehearsal` lets an audience source grant per rehearsal; `InMemory.GrantToRehearsal` does. A suspension source can implement `RehearsalSuspensionSource` to suspend for one rehearsal; `InMemory.SuspendIn` does.
+- Overrides arrive in `x-cratis-availability-overrides` and apply to that request only; nothing is kept on the server. A part switched off fails with `NotAvailable`.
+
+The permission limits the overrides: `none` drops them, `narrow` keeps only what switches audiences and parts off, and `widen` keeps everything. A Development host gives `widen`; elsewhere `Options.Switching` and the switching policy decide.
+
+`GET /.cratis/availability/model` gives tooling what it needs to encode overrides: the declared `audiences`, the `entries` and their `manifestVersion`, and the `overrides` of the current request as far as the caller may apply them. It follows [discovery exposure](../introspection/index.md).
+
+### The v1 encoding
+
+- **Entries**: the declared audiences sorted ordinal and prefixed `audience:`, then every module, feature and slice path of the commands and queries (segments joined with `/`) sorted ordinal and prefixed `part:`.
+- **Manifest version**: the first 16 lowercase hex characters of SHA-256 over the entries joined with `\n`, in UTF-8.
+- **Value**: `v1.<manifestVersion>.<base64url without padding>`. Each entry gets two bits in entry order, least significant bit first: `00` none, `01` on, `10` off, `11` reserved. Trailing zero bytes may be left out.
+
+Decoding is strict: canonical base64url only, no bits beyond the entries, and at most 16384 characters. A value that is malformed, uses another version or manifest version, or uses `11` is dropped and logged; it never fails the request. Off wins over on, and a path covers everything beneath it.
+
+`availability.EncodeOverrides` and `availability.DecodeOverrides` implement the encoding. The shared vector: the entries `audience:Plus`, `audience:Preview`, `part:Fleet` and `part:Fleet/Billing` have the version `69cd5d8b63aa83f5`, and Plus on with Fleet/Billing off is `v1.69cd5d8b63aa83f5.gQ`.
+
 ## The manifest
 
 `availability.DecodeManifest(document)` and `Manifest.Decide` decide a part of the shared `cratis-availability-manifest` (version 1), which is what the shared vectors of Cratis/Arc run in `availability/vectors_test.go`.
