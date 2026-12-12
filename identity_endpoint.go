@@ -5,6 +5,7 @@ package arc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -36,7 +37,16 @@ func (a *Application) identityEndpoint(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	a.publish(w, r, 200, value)
+	body, err := encode(r.Context(), value)
+	if err == nil {
+		body, err = a.identityWithSwitching(r.Context(), body)
+	}
+	if err != nil {
+		a.hostFailure(r.Context(), "Identity provider failed", err)
+		w.WriteHeader(500)
+		return
+	}
+	a.publish(w, r, 200, json.RawMessage(body))
 }
 func (a *Application) withResources(ctx context.Context, call func(context.Context, *execution.Scope) (any, error)) (any, error) {
 	scope, err := execution.OpenScope(ctx, a.options.OpenResources)

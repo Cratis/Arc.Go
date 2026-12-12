@@ -5,10 +5,14 @@ package availability
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
 
+	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/metadata"
+	"github.com/cratis/arc.go/rehearsals"
+	"github.com/cratis/arc.go/tenancy"
 )
 
 // Definition is what the application declares about availability, apart from what its sources say.
@@ -37,6 +41,8 @@ type Options struct {
 	SuspensionSource SuspensionSource
 	// SegmentsToSkip leaves leading namespace segments out of the module, feature and slice.
 	SegmentsToSkip int
+	// Logger receives availability overrides that were dropped; nil does not log.
+	Logger *slog.Logger
 }
 
 // UnavailablePart is a command or read model that is not available to the caller, as clients know it.
@@ -59,6 +65,21 @@ type Caller struct {
 	User   string
 	// Ambient holds further values that always come from the server.
 	Ambient map[string]any
+	// Rehearsal is the rehearsal the caller works in; empty is production.
+	Rehearsal string
+	// Layers are what the rehearsal preset and the caller's overrides put on top of production.
+	Layers Layers
+}
+
+// Layers are applied per request on top of the gates and the real grants: first the rehearsal
+// preset, then the caller's overrides. Suspensions are never overridable.
+type Layers struct {
+	// Grants are the declared audiences the rehearsal grants.
+	Grants []string
+	// Suspends are the part paths the rehearsal suspends.
+	Suspends []string
+	// Overrides are what the caller switched, as far as its permission allows.
+	Overrides Overrides
 }
 
 // SliceLocation is the module, feature (dotted for sub-features) and slice of the segments of a namespace.
@@ -77,9 +98,10 @@ func SliceLocation(segments []string) (module, feature, slice string) {
 
 // Service decides every command and query over the caller; one gate, run before everything else.
 type Service struct {
-	options Options
-	parts   []Part
-	byName  map[string]Part
+	options  Options
+	parts    []Part
+	byName   map[string]Part
+	manifest OverrideManifest
 }
 
 // NewService builds the service from the catalog of the application.
@@ -103,7 +125,48 @@ func NewService(options Options, catalog metadata.Catalog) *Service {
 		add(Part{Name: name, Kind: ReadModel, Module: module, Feature: feature, Slice: slice, Gates: append(gates, definition.Parts[name]...), Owner: owner})
 	}
 	slices.SortFunc(service.parts, func(a, b Part) int { return strings.Compare(a.Name, b.Name) })
+	audiences := make([]string, 0, len(definition.Audiences))
+	for name := range definition.Audiences {
+		audiences = append(audiences, name)
+	}
+	service.manifest = NewOverrideManifest(audiences, partPaths(service.parts))
 	return service
+}
+
+// OverrideManifest returns the entries availability overrides are encoded against: the declared
+// audiences, then every module, feature and slice path of the commands and queries.
+func (s *Service) OverrideManifest() OverrideManifest {
+	return OverrideManifest{Entries: slices.Clone(s.manifest.Entries), Version: s.manifest.Version}
+}
+
+// CallerFrom returns who is asking in ctx: the principal, the tenant and the rehearsal, with the
+// rehearsal preset and the overrides the caller may apply. Overrides that cannot be decoded are
+// dropped and logged; they never fail the request.
+func (s *Service) CallerFrom(ctx context.Context) Caller {
+	principal, _ := identity.PrincipalFrom(ctx)
+	tenant, _ := tenancy.TenantFrom(ctx)
+	caller := Caller{Tenant: tenant.String(), User: principal.ID()}
+	rehearsal := rehearsals.FromContext(ctx)
+	if !rehearsal.IsProduction() {
+		caller.Rehearsal = string(rehearsal.Name())
+		for _, audience := range rehearsal.Rehearsal.Grants {
+			if _, declared := s.options.Definition.Audiences[audience]; declared {
+				caller.Layers.Grants = append(caller.Layers.Grants, audience)
+			}
+		}
+		caller.Layers.Suspends = slices.Clone(rehearsal.Rehearsal.Suspends)
+	}
+	if rehearsal.AvailabilityOverrides != "" {
+		overrides, err := DecodeOverrides(rehearsal.AvailabilityOverrides, s.manifest)
+		if err != nil {
+			if s.options.Logger != nil {
+				s.options.Logger.InfoContext(ctx, "Availability overrides were dropped", "reason", err.Error())
+			}
+		} else {
+			caller.Layers.Overrides = overrides.PermittedBy(rehearsal.OverridePermission)
+		}
+	}
+	return caller
 }
 
 func skip(namespace string, count int) []string {
@@ -160,9 +223,10 @@ func (s *Service) Decide(ctx context.Context, caller Caller, part Part, argument
 	if arguments != nil {
 		ambient["arguments"] = arguments
 	}
-	environment := Environment{Ambient: ambient, Values: definition.Values, Blocks: definition.Blocks, Conditions: definition.Conditions}
+	environment := Environment{Ambient: ambient, Values: definition.Values, Blocks: definition.Blocks, Conditions: definition.Conditions,
+		Grants: caller.Layers.Grants, Overrides: caller.Layers.Overrides, Suspended: slices.Clone(caller.Layers.Suspends)}
 	if source := s.options.AudienceSource; source != nil {
-		subject := Subject{Tenant: caller.Tenant, User: caller.User}
+		subject := Subject{Tenant: caller.Tenant, User: caller.User, Rehearsal: caller.Rehearsal}
 		environment.Audiences = func(ctx context.Context) ([]string, error) {
 			names, err := source.Grants(ctx, subject)
 			if err == nil && names == nil {
@@ -176,7 +240,14 @@ func (s *Service) Decide(ctx context.Context, caller Caller, part Part, argument
 		if err != nil {
 			return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
 		}
-		environment.Suspended = suspended
+		environment.Suspended = append(environment.Suspended, suspended...)
+		if rehearsalSource, ok := source.(RehearsalSuspensionSource); ok && caller.Rehearsal != "" {
+			suspended, err := rehearsalSource.SuspendedIn(ctx, caller.Rehearsal)
+			if err != nil {
+				return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
+			}
+			environment.Suspended = append(environment.Suspended, suspended...)
+		}
 	}
 	return Decide(ctx, part, environment)
 }

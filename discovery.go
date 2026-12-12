@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/cratis/arc.go/availability"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/tenancy"
@@ -131,6 +132,14 @@ func (a *Application) discoveryEndpoint(w http.ResponseWriter, r *http.Request) 
 				return tenants, nil
 			})
 		}
+	case rehearsalsPath:
+		value = a.rehearsals.Models()
+	case availability.ModelPath:
+		if a.availability == nil {
+			w.WriteHeader(404)
+			return
+		}
+		value = a.availability.Model(r.Context())
 	default:
 		w.WriteHeader(404)
 		return

@@ -26,6 +26,9 @@ func (b *Builder) registerAvailability() (*availability.Service, error) {
 	if options.SegmentsToSkip == 0 && b.options.Routes != nil {
 		options.SegmentsToSkip = b.options.Routes.SegmentsToSkip
 	}
+	if options.Logger == nil {
+		options.Logger = b.options.Logger
+	}
 	service := availability.NewService(options, b.Catalog())
 	if err := b.commands.AddAuthorizationFilter(availabilityFilterName, serviceCommandFilter(service)); err != nil {
 		return nil, err

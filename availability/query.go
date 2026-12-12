@@ -29,7 +29,7 @@ type Arguments struct {
 // nothing, so clients keep what they last knew.
 func (s *Service) Register(registry queries.Registrar) error {
 	return queries.RegisterObservable[AvailableParts](registry, "Observe", queries.Function(func(ctx context.Context, arguments Arguments) (observable.Source[AvailableParts], error) {
-		return &source{service: s, caller: caller(ctx), part: arguments.Part, arguments: parseArguments(arguments.Arguments)}, nil
+		return &source{service: s, caller: s.CallerFrom(ctx), part: arguments.Part, arguments: parseArguments(arguments.Arguments)}, nil
 	}), queries.WithAuthorization[Arguments](metadata.Authorization{AllowAnonymous: true}), queries.WithExcludeFromDiscovery[Arguments](true), queries.WithPath[Arguments](Path))
 }
 

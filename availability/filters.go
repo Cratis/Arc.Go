@@ -10,20 +10,12 @@ import (
 	"reflect"
 
 	"github.com/cratis/arc.go/commands"
-	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/arc.go/serialization"
-	"github.com/cratis/arc.go/tenancy"
 )
 
 // RetryMessage is what a caller is told when availability could not be decided.
 const RetryMessage = "The availability could not be decided. Try again."
-
-func caller(ctx context.Context) Caller {
-	principal, _ := identity.PrincipalFrom(ctx)
-	tenant, _ := tenancy.TenantFrom(ctx)
-	return Caller{Tenant: tenant.String(), User: principal.ID()}
-}
 
 // commandArguments is the data of a command as a decision reads it: its JSON member names.
 func commandArguments(command any) any {
@@ -59,7 +51,7 @@ func (s *Service) CommandFilter() commands.AuthorizationFilter {
 		if !covered {
 			return commands.Success(id), nil
 		}
-		decision, err := s.Decide(ctx, caller(ctx), part, commandArguments(context.Command()))
+		decision, err := s.Decide(ctx, s.CallerFrom(ctx), part, commandArguments(context.Command()))
 		if err != nil {
 			var failure *Failure
 			if errors.As(err, &failure) {
@@ -85,7 +77,7 @@ func (s *Service) QueryFilter() queries.AuthorizationFilter {
 		if !covered {
 			return allow, nil
 		}
-		decision, err := s.Decide(ctx, caller(ctx), part, queryArguments(context.Arguments()))
+		decision, err := s.Decide(ctx, s.CallerFrom(ctx), part, queryArguments(context.Arguments()))
 		if err != nil {
 			var failure *Failure
 			if errors.As(err, &failure) {
