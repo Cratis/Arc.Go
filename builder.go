@@ -13,6 +13,7 @@ import (
 	"github.com/cratis/arc.go/internal/logging"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/validation"
 )
 
@@ -38,6 +39,8 @@ type Builder struct {
 	generatedContracts []generatedContract
 	localization       *requestLocalization
 	messageCatalog     MessageCatalog
+	rehearsals         []rehearsals.Definition
+	rehearsalSections  []string
 }
 
 // NewBuilder validates and copies configuration without activation or I/O.
@@ -171,6 +174,9 @@ func (b *Builder) build() (*Application, error) {
 		}
 	}
 	a := &Application{availability: service, schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp, localization: b.localization, messageCatalog: b.messageCatalog}
+	if err := b.buildRehearsals(a); err != nil {
+		return nil, err
+	}
 	if err := a.initHubs(); err != nil {
 		return nil, err
 	}

@@ -140,6 +140,8 @@
       href: backend/go/authorization/index.md
     - name: Availability
       href: backend/go/availability/index.md
+    - name: Rehearsals
+      href: backend/go/rehearsals/index.md
     - name: Identity details
       href: backend/go/identity/index.md
     - name: Tenant selection and membership

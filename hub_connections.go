@@ -12,6 +12,7 @@ import (
 	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/internal/streaming"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 )
 
@@ -237,6 +238,9 @@ func hubSubscriptionContext(ctx context.Context, request context.Context, uiLang
 	}
 	if tenant, present := tenancy.TenantFrom(request); present {
 		ctx = tenancy.WithTenant(ctx, tenant)
+	}
+	if rehearsal, present := rehearsals.ContextFrom(request); present {
+		ctx = rehearsals.WithContext(ctx, rehearsal)
 	}
 	return correlation.WithID(ctx, correlation.FromContext(request))
 }

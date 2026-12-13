@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cratis/arc.go/auditing"
 	"github.com/cratis/arc.go/authentication"
 	"github.com/cratis/arc.go/authorization"
 	"github.com/cratis/arc.go/availability"
@@ -20,6 +21,7 @@ import (
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/observability"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 	di "github.com/cratis/fundamentals.go/dependencyinjection"
 )
@@ -35,7 +37,21 @@ type Options struct {
 	QueryHealth *QueryHealthOptions
 	// Availability turns on deciding which commands and read models are offered to a caller,
 	// before authorization, and serves /.cratis/availability. Nil leaves everything available.
-	Availability   *availability.Options
+	Availability *availability.Options
+	// Switching holds the rehearsal and availability override switching settings. Everything is
+	// off by default; a Development host accepts the headers as sent.
+	Switching rehearsals.SwitchingOptions
+	// SwitchingPolicy decides per caller what it may switch outside Development; nil uses
+	// rehearsals.RolesPolicy over Switching. It is borrowed and must support concurrent calls.
+	SwitchingPolicy rehearsals.Policy
+	// RehearsalConfiguration holds configuration with rehearsal overlays at
+	// rehearsals:<Name>:<key>, for PerRehearsal; nil holds nothing.
+	RehearsalConfiguration *rehearsals.Configuration
+	// Audit records switching actions; nil uses auditing.Logging over Logger and Telemetry.
+	Audit auditing.Audit
+	// Telemetry receives request span attributes (cratis.tenant, cratis.rehearsal,
+	// cratis.selection.elevated) and audit span events; nil leaves them out.
+	Telemetry      auditing.Telemetry
 	Namespace      string
 	Environment    string
 	Routes         *metadata.Options
@@ -157,6 +173,11 @@ func normalizeOptions(o Options) (Options, error) {
 	o.Authentication = slices.Clone(o.Authentication)
 	o.ClaimsTransformations = slices.Clone(o.ClaimsTransformations)
 	o.RolesProviders = slices.Clone(o.RolesProviders)
+	o.Switching.RehearsalRoles = slices.Clone(o.Switching.RehearsalRoles)
+	o.Switching.OverrideRoles = slices.Clone(o.Switching.OverrideRoles)
+	if o.Switching.OverridePermission > rehearsals.PermissionWiden {
+		return Options{}, ErrInvalidOptions
+	}
 	o.HTTP.QueryReaders = slices.Clone(o.HTTP.QueryReaders)
 	o.Observable.AllowedOrigins = slices.Clone(o.Observable.AllowedOrigins)
 	for i, origin := range o.Observable.AllowedOrigins {

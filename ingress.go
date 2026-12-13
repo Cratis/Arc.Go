@@ -173,6 +173,14 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ctx = tenancy.WithTenant(ctx, tenant)
+	ctx, admitted, err := a.admitRehearsal(w, r.WithContext(ctx))
+	if err != nil {
+		a.ingressFailure(w, r, e, err, 500)
+		return
+	}
+	if !admitted {
+		return
+	}
 	a.handler.ServeHTTP(w, r.WithContext(ctx))
 }
 func (a *Application) ingressFailure(w http.ResponseWriter, r *http.Request, e metadata.Endpoint, err error, status int) {

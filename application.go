@@ -10,10 +10,12 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/cratis/arc.go/auditing"
 	"github.com/cratis/arc.go/authentication"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 )
 
 // Application is immutable compiled composition with explicit lifecycle. It must
@@ -42,6 +44,9 @@ type Application struct {
 	localization   *requestLocalization
 	messageCatalog MessageCatalog
 	availability   *availability.Service
+	rehearsals     *rehearsals.Set
+	resolver       rehearsals.Resolver
+	audit          auditing.Audit
 }
 
 // Availability returns the service that decides what is offered to a caller, or nil when

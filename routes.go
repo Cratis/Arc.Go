@@ -23,7 +23,7 @@ type rawHandler struct {
 	handler http.Handler
 }
 
-var frameworkPaths = []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/identity-details/schema", "/.cratis/users", "/.cratis/tenants"}
+var frameworkPaths = []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/identity-details/schema", "/.cratis/users", "/.cratis/tenants", rehearsalsPath}
 
 // Handle registers a borrowed raw handler with normal ServeMux pattern syntax.
 // Exact Arc/reserved-path ownership conflicts fail Build. Overlapping subtree
@@ -84,6 +84,18 @@ func (a *Application) compileRoutes(raw []rawHandler) error {
 		if (path == "/.cratis/commands" || path == "/.cratis/queries") && a.options.Introspection.Enabled != nil && !*a.options.Introspection.Enabled {
 			continue
 		}
+		for _, method := range []string{"GET", "HEAD"} {
+			endpoints = append(endpoints, metadata.Endpoint{Identity: path, Method: method, Path: path})
+		}
+	}
+	var optional []string
+	if a.options.Switching.SelectionOffered() {
+		optional = append(optional, selectableRehearsalPath)
+	}
+	if a.availability != nil && access != discoveryUnavailable {
+		optional = append(optional, availability.ModelPath)
+	}
+	for _, path := range optional {
 		for _, method := range []string{"GET", "HEAD"} {
 			endpoints = append(endpoints, metadata.Endpoint{Identity: path, Method: method, Path: path})
 		}
@@ -261,6 +273,10 @@ func (a *Application) dispatch(w http.ResponseWriter, r *http.Request, e metadat
 	}
 	if e.Path == "/.cratis/me" {
 		a.identityEndpoint(w, r)
+		return
+	}
+	if e.Path == selectableRehearsalPath {
+		a.selectableRehearsalsEndpoint(w, r)
 		return
 	}
 	a.discoveryEndpoint(w, r)

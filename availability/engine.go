@@ -119,8 +119,13 @@ type Environment struct {
 	Blocks map[string]Expression
 	// Conditions are the named conditions decided in code.
 	Conditions map[string]NamedCondition
-	// Suspended are the paths an operator suspended.
+	// Suspended are the paths an operator suspended, and those a rehearsal preset suspends.
 	Suspended []string
+	// Grants are audiences held on top of what Audiences returns, such as a rehearsal preset's.
+	Grants []string
+	// Overrides are what the caller switched for its own request: they apply after suspensions
+	// and before the gates, and switch audiences on or off for the gates.
+	Overrides Overrides
 }
 
 // Decision is what was decided, and the causes of a closed gate (for logs, never for the caller).
@@ -150,6 +155,12 @@ func Decide(ctx context.Context, part Part, environment Environment) (Decision, 
 			return Decision{Suspended: true}, nil
 		}
 	}
+	switch overrideOf(part, environment.Overrides) {
+	case SwitchOff:
+		return Decision{Causes: []string{SwitchedOff}}, nil
+	case SwitchOn:
+		return Decision{Available: true}, nil
+	}
 	evaluation := &evaluation{environment: environment, values: map[string]any{}}
 	outcome, causes, err := evaluation.all(ctx, part.Gates, nil)
 	if err != nil {
@@ -172,20 +183,25 @@ type evaluation struct {
 func (e *evaluation) audiences(ctx context.Context) (map[string]bool, error) {
 	if !e.heldRead {
 		e.heldRead = true
-		if e.environment.Audiences == nil {
-			e.held = map[string]bool{}
-		} else {
-			names, err := e.environment.Audiences(ctx)
-			if err != nil {
+		names := []string{}
+		if e.environment.Audiences != nil {
+			var err error
+			if names, err = e.environment.Audiences(ctx); err != nil {
 				return nil, &Failure{Message: "The audiences could not be read", Cause: err}
 			}
-			if names == nil {
-				e.undecided = true
-			} else {
-				e.held = make(map[string]bool, len(names))
-				for _, name := range names {
+		}
+		if names == nil {
+			e.undecided = true
+		} else {
+			// Real grants, then the rehearsal preset, then the caller's overrides: off wins.
+			e.held = make(map[string]bool, len(names))
+			for _, layer := range [][]string{names, e.environment.Grants, e.environment.Overrides.EnabledAudiences} {
+				for _, name := range layer {
 					e.held[name] = true
 				}
+			}
+			for _, name := range e.environment.Overrides.DisabledAudiences {
+				delete(e.held, name)
 			}
 		}
 	}
