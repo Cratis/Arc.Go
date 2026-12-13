@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 
 	"github.com/cratis/arc.go/identity"
@@ -42,7 +43,7 @@ func (a *Application) websocketWriter(c *hubConnection, transport streaming.Writ
 	write := func(ctx context.Context, body []byte) error {
 		bounded, cancel := context.WithTimeout(ctx, a.options.Observable.WriteTimeout)
 		defer cancel()
-		return transport(bounded, body)
+		return connectionWriteOutcome(c.ctx, transport(bounded, body))
 	}
 	o := streaming.WriterOptions{MaxJobs: a.options.Observable.MaxOutboundJobs, MaxFrameBytes: a.options.HTTP.MaxResponseBytes, MaxQueuedBytes: a.options.Observable.MaxQueuedBytes, Application: a.hubs.budget, Owners: c.subscriptions}
 	if keepAlive {
@@ -65,6 +66,24 @@ func (a *Application) websocketWriter(c *hubConnection, transport streaming.Writ
 		}
 	}
 	return streaming.NewWriter(c.ctx, o, write)
+}
+
+// connectionWriteOutcome attributes a write that lost its socket to the end of
+// the connection when that is why the socket closed. The reader reads with the
+// connection context, and the socket closes the network connection as soon as
+// that context ends. A canceled context cancels the contexts derived from it in
+// no particular order, so the socket can close before the writer's own derived
+// context reports the cancellation, and a write racing the closure then fails
+// with net.ErrClosed while the writer still looks live. Without this, Shutdown
+// would report an orderly close as a transport failure.
+func connectionWriteOutcome(connection context.Context, err error) error {
+	if err == nil || !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	if ended := connection.Err(); ended != nil {
+		return errors.Join(err, ended)
+	}
+	return err
 }
 
 func (a *Application) hubWebSocketEndpoint(w http.ResponseWriter, r *http.Request) {

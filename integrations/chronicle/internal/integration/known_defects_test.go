@@ -19,10 +19,6 @@ const runKnownFlakesEnv = "ARC_CHRONICLE_RUN_KNOWN_FLAKES"
 // delivered once more after partition recovery succeeds.
 const chronicle6064 = "known upstream kernel defect https://github.com/Cratis/Chronicle/issues/6064"
 
-// chronicle6811 names the upstream kernel defect where discarding a branch stalls while its
-// observers catch up, fixed in cratis/chronicle 19.242.1.
-const chronicle6811 = "known upstream kernel defect https://github.com/Cratis/Chronicle/pull/6811 (fixed in 19.242.1)"
-
 // redeliveredAfterRecovery quarantines Chronicle#6064 only when the history holds
 // exactly one extra prefix and suffix and the application effect still ran once.
 // Any other shape fails, so an unrelated regression is not hidden.
