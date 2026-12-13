@@ -8,9 +8,9 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,18 +18,17 @@ import (
 	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/auditing"
 	"github.com/cratis/arc.go/commands"
+	"github.com/cratis/arc.go/concepts"
+	"github.com/cratis/arc.go/identity"
 	integration "github.com/cratis/arc.go/integrations/chronicle"
 	"github.com/cratis/arc.go/integrations/chronicle/sdk"
 	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/chronicle.go"
+	"github.com/cratis/chronicle.go/branches"
 	"github.com/cratis/chronicle.go/events"
 	"github.com/cratis/chronicle.go/eventsequences"
+	"github.com/cratis/chronicle.go/reactors"
 )
-
-// chronicleGoScopedNamespace names the upstream client defect: Chronicle.Go v0.30.0 ensures a
-// rehearsal's namespace ({namespace}~{rehearsal}) as a namespace when it opens its event store,
-// and the kernel refuses a namespace name with '~', so no rehearsal event store opens.
-const chronicleGoScopedNamespace = "known upstream Chronicle.Go v0.30.0 defect: opening a rehearsal's event store ensures its scoped namespace, which the kernel refuses"
 
 type TrialBooked struct {
 	Name string `json:"name"`
@@ -37,6 +36,107 @@ type TrialBooked struct {
 type BookTrial struct {
 	ID   integration.EventSourceID `json:"id"`
 	Name string                    `json:"name"`
+}
+
+// TrialConfirmed records the rehearsal the confirming command ran in.
+type TrialConfirmed struct {
+	Rehearsal string `json:"rehearsal"`
+}
+type ConfirmTrial struct {
+	ID integration.EventSourceID `json:"id"`
+}
+
+// ConfirmBookedTrial reacts to a booked trial with an Arc command.
+type ConfirmBookedTrial struct{}
+
+func (ConfirmBookedTrial) Handle(_ TrialBooked, ctx events.Context) ConfirmTrial {
+	return ConfirmTrial{ID: integration.EventSourceID(ctx.SourceID)}
+}
+
+// TestReactorCommandsRunInTheRehearsalOfTheirEvent proves the kernel delivers an event appended
+// in a rehearsal to the reactor in that rehearsal, and that the command the reactor returns runs
+// in the rehearsal and appends to the rehearsal's event store, never to production's.
+func TestReactorCommandsRunInTheRehearsalOfTheirEvent(t *testing.T) {
+	id, err := concepts.NewUUID()
+	require(t, err)
+	// The rehearsal's event store database, {store}+es+Default~staging, must fit MongoDB's 63 bytes.
+	storeName := chronicle.StoreName("arc-rr-" + id.String())
+	principal := identity.System("automation")
+	bridge, err := integration.NewReactorCommands(integration.ReactorCommandOptions{Store: integration.StoreName(storeName), Principal: &principal, Replay: integration.LiveOnly})
+	require(t, err)
+	effects, err := sdk.CommandEffects(bridge, reflect.TypeFor[ConfirmTrial]())
+	require(t, err)
+	client, _, ctx := clientFor(t, func(registry *chronicle.Registry) {
+		_, err := chronicle.RegisterEvent[TrialBooked](registry)
+		require(t, err)
+		_, err = chronicle.RegisterEvent[TrialConfirmed](registry)
+		require(t, err)
+		require(t, chronicle.RegisterReactorSideEffectHandler(registry, effects))
+		require(t, chronicle.RegisterReactor[*ConfirmBookedTrial](registry, func() *ConfirmBookedTrial { return &ConfirmBookedTrial{} }, reactors.WithID("arc-confirm-trial"), reactors.OnceOnly()))
+	}, storeName)
+	config := sdk.Config{Store: storeName, Rehearsals: []sdk.Rehearsal{{Name: "Staging"}}, StartupNamespaces: []chronicle.Namespace{chronicle.DefaultNamespace}}
+	builder, err := arc.NewBuilder(arc.Options{Namespace: "Trials", Environment: "Development", ExposeExceptionDetails: true})
+	require(t, err)
+	require(t, builder.WithRehearsal(rehearsals.Definition{Name: "Staging"}))
+	adapter, err := sdk.New(client, config)
+	require(t, err)
+	require(t, adapter.Install(builder))
+	require(t, commands.Register[BookTrial](builder, commands.Handle(func(c BookTrial, _ context.Context) (TrialBooked, error) {
+		return TrialBooked{Name: c.Name}, nil
+	}), commands.WithPath[BookTrial]("/book"), commands.WithNoResponse[BookTrial]()))
+	require(t, commands.Register[ConfirmTrial](builder, commands.Handle(func(_ ConfirmTrial, ctx context.Context) (TrialConfirmed, error) {
+		return TrialConfirmed{Rehearsal: string(rehearsals.FromContext(ctx).Name())}, nil
+	}), commands.WithNoResponse[ConfirmTrial]()))
+	app, err := builder.Build()
+	require(t, err)
+	require(t, bridge.Bind(app))
+	require(t, app.Start(ctx))
+	require(t, adapter.Start(ctx))
+	t.Cleanup(func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require(t, app.Shutdown(shutdown))
+	})
+	production, err := client.EventStore(ctx, storeName)
+	require(t, err)
+	staging, err := production.Branches().ForRehearsal(ctx, "Staging")
+	require(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require(t, staging.UnregisterReactor(cleanup, "arc-confirm-trial"))
+		require(t, production.UnregisterReactor(cleanup, "arc-confirm-trial"))
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(`{"id":"trial","name":"rehearsed"}`)).WithContext(ctx)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(rehearsals.Header, "Staging")
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatal("the command in the rehearsal is accepted", response.Code, response.Body.String())
+	}
+
+	var confirmed []events.Appended
+	deadline := time.Now().Add(20 * time.Second)
+	for len(confirmed) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reactor's command appends in the rehearsal", len(confirmed))
+		}
+		time.Sleep(100 * time.Millisecond)
+		confirmed, err = staging.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
+		require(t, err)
+	}
+	var trial TrialConfirmed
+	require(t, json.Unmarshal(confirmed[1].Content, &trial))
+	if confirmed[1].Context.EventType.ID != "TrialConfirmed" || trial.Rehearsal != "Staging" || !rehearsals.Name(confirmed[1].Context.Rehearsal).Matches("Staging") || confirmed[1].Context.CausedBy.Subject != "[System]" {
+		t.Fatal("the reactor's command runs in the rehearsal of its event", confirmed[1].Context, trial)
+	}
+	inProduction, err := production.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
+	require(t, err)
+	if len(inProduction) != 0 {
+		t.Fatal("nothing the rehearsal does lands in production", inProduction)
+	}
 }
 
 // TestWorkInARehearsalAppendsToItsEventStore runs a Development host so the rehearsal header is
@@ -89,6 +189,9 @@ func TestWorkInARehearsalAppendsToItsEventStore(t *testing.T) {
 		app.ServeHTTP(response, request)
 		return response
 	}
+	// names lists the booked names in the handle's event log, each followed by the rehearsal
+	// its event context carries, if any: "production" or "rehearsed@staging". The kernel
+	// reports the rehearsal's physical (lowercased) name, so it is compared lowercased.
 	names := func(handle *chronicle.EventStore) []string {
 		t.Helper()
 		appended, err := handle.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
@@ -97,6 +200,9 @@ func TestWorkInARehearsalAppendsToItsEventStore(t *testing.T) {
 		for _, event := range appended {
 			var booked TrialBooked
 			require(t, json.Unmarshal(event.Content, &booked))
+			if event.Context.Rehearsal != "" {
+				booked.Name += "@" + strings.ToLower(string(event.Context.Rehearsal))
+			}
 			values = append(values, booked.Name)
 		}
 		return values
@@ -115,18 +221,37 @@ func TestWorkInARehearsalAppendsToItsEventStore(t *testing.T) {
 		t.Fatal(trail)
 	}
 
-	staging, err := production.Branches().ForRehearsal(ctx, "Staging")
-	var refused *chronicle.EnvelopeError
-	if errors.As(err, &refused) && len(refused.ValidationResults) == 1 && strings.Contains(refused.ValidationResults[0].Message, "must not contain '~'") {
-		if rehearsed.Code == 200 || strings.Join(names(production), ",") != "production" {
-			t.Fatal("work in a rehearsal never lands in production", rehearsed.Code, names(production))
+	if rehearsed.Code != 200 {
+		t.Fatal("the command in the rehearsal is accepted", rehearsed.Code, rehearsed.Body.String())
+	}
+
+	// The rehearsal's event store is its own: production's log does not hold the rehearsed
+	// event, and the rehearsal's event carries the rehearsal in its context. A rehearsal may
+	// also read production's events (it sees production live), but never another rehearsal's.
+	rehearsedIn := func(handle *chronicle.EventStore) string {
+		t.Helper()
+		var rehearsed []string
+		for _, name := range names(handle) {
+			if name != "production" {
+				rehearsed = append(rehearsed, name)
+			}
 		}
-		knownKernelDefectObserved(t, chronicleGoScopedNamespace, err, rehearsed.Body.String())
+		return strings.Join(rehearsed, ",")
 	}
+	staging, err := production.Branches().ForRehearsal(ctx, "Staging")
 	require(t, err)
-	if rehearsed.Code != 200 || strings.Join(names(production), ",") != "production" || strings.Join(names(staging), ",") != "rehearsed" {
-		t.Fatal("the rehearsal appends to its own event store", rehearsed.Code, rehearsed.Body.String(), names(production), names(staging))
+	if got := strings.Join(names(production), ","); got != "production" {
+		t.Fatal("work in a rehearsal never lands in production", got)
 	}
+	if got := rehearsedIn(staging); got != "rehearsed@staging" {
+		t.Fatal("the rehearsal appends to its own event store", names(staging))
+	}
+	trial, err := production.Branches().ForRehearsal(ctx, branches.RehearsalName("Trial"))
+	require(t, err)
+	if got := rehearsedIn(trial); got != "" {
+		t.Fatal("each rehearsal has its own event store", names(trial))
+	}
+
 	require(t, production.Branches().MergeRehearsal(ctx, "Staging"))
 	deadline := time.Now().Add(20 * time.Second)
 	for strings.Join(names(production), ",") != "production,rehearsed" {

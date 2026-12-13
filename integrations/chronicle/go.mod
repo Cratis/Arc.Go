@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/cratis/arc.go v0.5.0
-	github.com/cratis/chronicle.go v0.30.0
+	github.com/cratis/chronicle.go v0.30.1
 	github.com/cratis/fundamentals.go v0.3.3
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
