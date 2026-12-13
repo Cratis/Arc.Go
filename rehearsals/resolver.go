@@ -30,14 +30,19 @@ type Refusal uint8
 const (
 	// Accepted is no refusal.
 	Accepted Refusal = iota
-	// Malformed means the header is not a rehearsal name, or is sent more than once.
+	// Malformed means the header is not a rehearsal name, or is sent more than once. Such a name
+	// cannot be declared, so its wire form is undeclared.
 	Malformed
 	// Undeclared means the application does not declare the rehearsal.
 	Undeclared
 	// SwitchingNotAllowed means the application lock on rehearsal switching is closed.
 	SwitchingNotAllowed
-	// NotPermitted means the switching policy refused the caller.
+	// NotPermitted means the caller does not satisfy the rehearsal's authorization policy, or the
+	// rehearsal declares no gate at all. Its wire form is forbidden: ask the application owner.
 	NotPermitted
+	// NotAvailable means the rehearsal is not available to the caller: it holds none of the
+	// audiences the rehearsal is available for. Ask the operator.
+	NotAvailable
 )
 
 // String returns the name of the refusal.
@@ -51,8 +56,27 @@ func (r Refusal) String() string {
 		return "SwitchingNotAllowed"
 	case NotPermitted:
 		return "NotPermitted"
+	case NotAvailable:
+		return "NotAvailable"
 	default:
 		return "Accepted"
+	}
+}
+
+// Wire returns the wire form of a refusal: not-available, forbidden, switching-not-allowed or
+// undeclared; empty for Accepted.
+func (r Refusal) Wire() string {
+	switch r {
+	case Accepted:
+		return ""
+	case NotAvailable:
+		return WireNotAvailable
+	case SwitchingNotAllowed:
+		return WireSwitchingNotAllowed
+	case Undeclared, Malformed:
+		return WireUndeclared
+	default:
+		return WireForbidden
 	}
 }
 
@@ -75,7 +99,8 @@ type Resolver struct {
 	Rehearsals *Set
 	// Switching are the application's switching settings.
 	Switching SwitchingOptions
-	// Policy decides per caller; nil uses [RolesPolicy] over Switching.
+	// Policy decides per caller; nil uses a [GatesPolicy] without availability and authorization,
+	// which lets nobody in outside Development.
 	Policy Policy
 	// Development accepts the headers as sent, with the widen permission.
 	Development bool
@@ -83,7 +108,7 @@ type Resolver struct {
 
 func (r Resolver) policy() Policy {
 	if r.Policy == nil {
-		return RolesPolicy(r.Switching)
+		return GatesPolicy{Development: r.Development}
 	}
 	return r.Policy
 }
@@ -94,7 +119,9 @@ func (r Resolver) policy() Policy {
 //   - A rehearsal header that is not a rehearsal name, or sent more than once, is Malformed.
 //   - A Development host accepts the headers as sent, with the widen permission.
 //   - Any other host needs the application lock (AllowRehearsalSwitching) and the policy for a
-//     rehearsal; the overrides permission comes from the policy.
+//     rehearsal: its availability first (NotAvailable), then its authorization (NotPermitted).
+//     Overrides are only applied inside a rehearsal that allows them for the caller; production
+//     runs as declared.
 //
 // A refused rehearsal is never turned into production. Overrides the caller may not apply are
 // dropped and reported. An error is the policy's and fails the request.
@@ -107,18 +134,8 @@ func (r Resolver) Resolve(ctx context.Context, header http.Header, principal ide
 	if r.Development {
 		return r.accept(requested, overrides, PermissionWiden, TrustDevelopment, overridesMalformed), nil
 	}
-	if requested == "" && overrides == "" {
-		return Resolution{OverridesDropped: overridesMalformed}, nil
-	}
-	permission := PermissionNone
-	if overrides != "" {
-		var err error
-		if permission, err = r.policy().OverridePermissionFor(ctx, principal); err != nil {
-			return Resolution{}, err
-		}
-	}
 	if requested == "" {
-		return r.accept("", overrides, permission, TrustPolicy, overridesMalformed), nil
+		return Resolution{OverridesDropped: overrides != "" || overridesMalformed}, nil
 	}
 	definition, ok := r.Rehearsals.Lookup(requested)
 	if !ok {
@@ -127,12 +144,17 @@ func (r Resolver) Resolve(ctx context.Context, header http.Header, principal ide
 	if !r.Switching.AllowRehearsalSwitching {
 		return Resolution{Refusal: SwitchingNotAllowed, Requested: requested}, nil
 	}
-	allowed, err := r.policy().CanSelectRehearsal(ctx, principal, definition)
+	policy := r.policy()
+	access, err := policy.AccessTo(ctx, principal, definition)
 	if err != nil {
 		return Resolution{}, err
 	}
-	if !allowed {
-		return Resolution{Refusal: NotPermitted, Requested: requested}, nil
+	if refusal := access.Refusal(); refusal != Accepted {
+		return Resolution{Refusal: refusal, Requested: requested}, nil
+	}
+	permission, err := policy.OverridePermissionFor(ctx, principal, definition)
+	if err != nil {
+		return Resolution{}, err
 	}
 	return r.accept(requested, overrides, permission, TrustPolicy, overridesMalformed), nil
 }
@@ -176,26 +198,80 @@ func read(header http.Header, name string) (string, bool) {
 	}
 }
 
-// Selectable returns the rehearsals the caller may select and how far it may override
-// availability, as AuthProxy confirms a selection. An anonymous caller may select nothing.
-func (r Resolver) Selectable(ctx context.Context, principal identity.Principal) (SelectableRehearsals, error) {
-	selectable := SelectableRehearsals{Rehearsals: []string{}, OverridePermission: PermissionNone.String()}
-	if !principal.IsAuthenticated() {
-		return selectable, nil
+// RefusalFor decides why the caller may not select the declared rehearsal, or Accepted when it
+// may. The application lock is checked first, except on a Development host, which is always open.
+func (r Resolver) RefusalFor(ctx context.Context, principal identity.Principal, rehearsal Definition) (Refusal, error) {
+	if !r.Development && !r.Switching.AllowRehearsalSwitching {
+		return SwitchingNotAllowed, nil
 	}
-	policy := r.policy()
-	if r.Switching.AllowRehearsalSwitching {
-		for _, definition := range r.Rehearsals.All() {
-			allowed, err := policy.CanSelectRehearsal(ctx, principal, definition)
-			if err != nil {
-				return SelectableRehearsals{}, err
-			}
-			if allowed {
-				selectable.Rehearsals = append(selectable.Rehearsals, string(definition.Name))
-			}
+	access, err := r.policy().AccessTo(ctx, principal, rehearsal)
+	if err != nil {
+		return Accepted, err
+	}
+	return access.Refusal(), nil
+}
+
+// AccessTo decides whether the caller may select the declared rehearsal and, when not, who to
+// ask. A closed application lock is forbidden: the application owner opens it.
+func (r Resolver) AccessTo(ctx context.Context, principal identity.Principal, rehearsal Definition) (Access, error) {
+	refusal, err := r.RefusalFor(ctx, principal, rehearsal)
+	switch {
+	case err != nil:
+		return AccessForbidden, err
+	case refusal == Accepted:
+		return AccessSelectable, nil
+	case refusal == NotAvailable:
+		return AccessNotAvailable, nil
+	default:
+		return AccessForbidden, nil
+	}
+}
+
+// Models returns the declared rehearsals as GET /.cratis/rehearsals lists them, each with the
+// caller's access.
+func (r Resolver) Models(ctx context.Context, principal identity.Principal) ([]Model, error) {
+	models := []Model{}
+	for _, definition := range r.Rehearsals.All() {
+		access, err := r.AccessTo(ctx, principal, definition)
+		if err != nil {
+			return nil, err
+		}
+		models = append(models, definition.Model(access))
+	}
+	return models, nil
+}
+
+// Selectable returns the rehearsals the caller may select, as AuthProxy confirms a selection. For
+// the requested rehearsal, if any, it carries how far the caller may override availability inside
+// it, or why the caller may not select it.
+func (r Resolver) Selectable(ctx context.Context, principal identity.Principal, requested string) (SelectableRehearsals, error) {
+	selectable := SelectableRehearsals{Rehearsals: []string{}, OverridePermission: PermissionNone.String()}
+	refusals := map[string]Refusal{}
+	for _, definition := range r.Rehearsals.All() {
+		refusal, err := r.RefusalFor(ctx, principal, definition)
+		if err != nil {
+			return SelectableRehearsals{}, err
+		}
+		if refusal == Accepted {
+			selectable.Rehearsals = append(selectable.Rehearsals, string(definition.Name))
+		} else {
+			refusals[strings.ToLower(string(definition.Name))] = refusal
 		}
 	}
-	permission, err := policy.OverridePermissionFor(ctx, principal)
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return selectable, nil
+	}
+	definition, ok := r.Rehearsals.Lookup(requested)
+	if !ValidName(requested) || !ok {
+		selectable.Refusal = Undeclared.Wire()
+		return selectable, nil
+	}
+	if refusal, refused := refusals[strings.ToLower(string(definition.Name))]; refused {
+		selectable.Refusal = refusal.Wire()
+		return selectable, nil
+	}
+	permission, err := r.policy().OverridePermissionFor(ctx, principal, definition)
 	if err != nil {
 		return SelectableRehearsals{}, err
 	}
@@ -203,9 +279,11 @@ func (r Resolver) Selectable(ctx context.Context, principal identity.Principal) 
 	return selectable, nil
 }
 
-// Describe returns what the caller may switch, as GET /.cratis/me reports it. User switching is
-// selectable only in Development; it is never possible in production.
-func (r Resolver) Describe(ctx context.Context, principal identity.Principal) (SwitchingStatus, error) {
+// Describe returns what the caller may switch, as GET /.cratis/me reports it, for a request
+// running in current. User switching is selectable only in Development; it is never possible in
+// production. Outside Development, overrides are only possible inside a rehearsal, with the
+// permission the request runs with.
+func (r Resolver) Describe(ctx context.Context, principal identity.Principal, current Context) (SwitchingStatus, error) {
 	status := SwitchingStatus{Tenant: StateFixed, Rehearsal: StateFixed, User: StateFixed, Overrides: PermissionNone.String()}
 	if r.Development || r.Switching.AllowTenantSwitching {
 		status.Tenant = StateSelectable
@@ -218,16 +296,18 @@ func (r Resolver) Describe(ctx context.Context, principal identity.Principal) (S
 		}
 		return status, nil
 	}
-	selectable, err := r.Selectable(ctx, principal)
-	if err != nil {
-		return SwitchingStatus{}, err
-	}
 	if r.Rehearsals.Len() > 0 {
+		selectable, err := r.Selectable(ctx, principal, "")
+		if err != nil {
+			return SwitchingStatus{}, err
+		}
 		status.Rehearsal = StateNotAllowed
 		if len(selectable.Rehearsals) > 0 {
 			status.Rehearsal = StateSelectable
 		}
 	}
-	status.Overrides = selectable.OverridePermission
+	if !current.IsProduction() {
+		status.Overrides = current.OverridePermission.String()
+	}
 	return status, nil
 }

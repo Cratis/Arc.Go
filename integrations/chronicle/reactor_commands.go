@@ -11,6 +11,7 @@ import (
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 )
 
@@ -39,7 +40,9 @@ type ReactorCommandOptions struct {
 	Store     StoreName
 	Principal *identity.Principal
 	Replay    ReplayPolicy
-	Tenant    func(Namespace) (tenancy.ID, error)
+	// Tenant maps a production namespace to its tenant; a delivery in a rehearsal is mapped
+	// by the namespace it belongs to. Nil parses the namespace as the tenant.
+	Tenant func(Namespace) (tenancy.ID, error)
 }
 
 // ReactorCommands is concurrent-safe. Construct before client compilation, then
@@ -50,6 +53,7 @@ type ReactorCommands struct {
 	options   ReactorCommandOptions
 	principal identity.Principal
 	pipeline  commands.Pipeline
+	declared  *rehearsals.Set
 }
 
 func NewReactorCommands(options ReactorCommandOptions) (*ReactorCommands, error) {
@@ -70,6 +74,7 @@ func (r *ReactorCommands) Bind(app *arc.Application) error {
 		return commands.ErrFrozen
 	}
 	r.pipeline = app.Commands()
+	r.declared = app.Rehearsals()
 	return nil
 }
 
@@ -86,6 +91,11 @@ func (e *CommandFailure) Unwrap() error { return e.Cause }
 // Execute preflights command registration, then executes in order before observer
 // acknowledgement. It stops on the first failed error OR envelope; earlier
 // commits remain committed and may repeat if the kernel redelivers. No local retry.
+//
+// A delivery in a rehearsal's namespace runs its commands in that rehearsal, for the tenant
+// of the production namespace, so they resolve the rehearsal's configuration and append to its
+// event store. Commands from a delivery in a branch are refused with ErrMismatch: they would
+// otherwise append outside the branch.
 func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values ...any) error {
 	if r == nil || ctx == nil || delivery.Coordinates.Store != r.options.Store || delivery.Coordinates.Namespace == "" || delivery.Correlation == (correlation.ID{}) || delivery.ID == "" {
 		return ErrMismatch
@@ -96,18 +106,20 @@ func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values
 	if delivery.Replay && r.options.Replay == LiveOnly {
 		return nil
 	}
-	tenant, err := tenancy.ParseID(string(delivery.Coordinates.Namespace))
+	production := ProductionNamespaceOf(delivery.Coordinates.Namespace)
+	tenant, err := tenancy.ParseID(string(production))
 	if err != nil {
 		return err
 	}
 	if r.options.Tenant != nil {
-		tenant, err = r.options.Tenant(delivery.Coordinates.Namespace)
+		tenant, err = r.options.Tenant(production)
 		if err != nil {
 			return err
 		}
 	}
 	r.mu.RLock()
 	pipeline := r.pipeline
+	declared := r.declared
 	r.mu.RUnlock()
 	if pipeline == nil {
 		return commands.ErrNoContext
@@ -117,6 +129,7 @@ func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values
 			return err
 		}
 	}
+	ctx = EnterRehearsalOf(ctx, declared, delivery.Coordinates.Namespace)
 	ctx = identity.WithPrincipal(ctx, r.principal)
 	ctx = tenancy.WithTenant(ctx, tenant)
 	ctx = correlation.WithID(ctx, delivery.Correlation)

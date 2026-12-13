@@ -10,6 +10,7 @@ import (
 	"github.com/cratis/arc.go/availability"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
+	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/tenancy"
 	di "github.com/cratis/fundamentals.go/dependencyinjection"
 )
@@ -133,7 +134,12 @@ func (a *Application) discoveryEndpoint(w http.ResponseWriter, r *http.Request) 
 			})
 		}
 	case rehearsalsPath:
-		value = a.rehearsals.Models()
+		principal, _ := identity.PrincipalFrom(r.Context())
+		err = boundary.Call(r.Context(), func(ctx context.Context) error {
+			models, err := a.resolver.Models(ctx, principal)
+			value = models
+			return err
+		})
 	case availability.ModelPath:
 		if a.availability == nil {
 			w.WriteHeader(404)

@@ -48,6 +48,19 @@ func TestTheLoggingAuditWritesAStableEventAndASpanEvent(t *testing.T) {
 	}
 }
 
+func TestTheLoggingAuditCarriesTheRefusal(t *testing.T) {
+	var logs bytes.Buffer
+	span := &events{}
+	audit := auditing.Logging(slog.New(slog.NewJSONHandler(&logs, nil)), span)
+	if err := audit.Record(t.Context(), auditing.Record{Action: auditing.RehearsalSelectionRefused, Subject: "ada", Rehearsal: "Staging", Refusal: "not-available"}); err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || entry["refusal"] != "not-available" || span.attributes[auditing.AttributeRefusal] != "not-available" {
+		t.Fatal(entry, span, err)
+	}
+}
+
 func TestActionsKeepTheirSharedEventIds(t *testing.T) {
 	for action, id := range map[auditing.Action]int{
 		auditing.RehearsalSelectionConfirmed: 9100, auditing.RehearsalSelectionRefused: 9101, auditing.RehearsalRevalidationRefused: 9102,

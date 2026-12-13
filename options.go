@@ -41,8 +41,10 @@ type Options struct {
 	// Switching holds the rehearsal and availability override switching settings. Everything is
 	// off by default; a Development host accepts the headers as sent.
 	Switching rehearsals.SwitchingOptions
-	// SwitchingPolicy decides per caller what it may switch outside Development; nil uses
-	// rehearsals.RolesPolicy over Switching. It is borrowed and must support concurrent calls.
+	// SwitchingPolicy decides per caller which rehearsal it may select and how far it may override
+	// availability inside it; nil evaluates the gates each rehearsal declares (Access and
+	// Overrides) with availability and the registered policies, and opens everything in
+	// Development. It is borrowed and must support concurrent calls.
 	SwitchingPolicy rehearsals.Policy
 	// RehearsalConfiguration holds configuration with rehearsal overlays at
 	// rehearsals:<Name>:<key>, for PerRehearsal; nil holds nothing.
@@ -173,11 +175,6 @@ func normalizeOptions(o Options) (Options, error) {
 	o.Authentication = slices.Clone(o.Authentication)
 	o.ClaimsTransformations = slices.Clone(o.ClaimsTransformations)
 	o.RolesProviders = slices.Clone(o.RolesProviders)
-	o.Switching.RehearsalRoles = slices.Clone(o.Switching.RehearsalRoles)
-	o.Switching.OverrideRoles = slices.Clone(o.Switching.OverrideRoles)
-	if o.Switching.OverridePermission > rehearsals.PermissionWiden {
-		return Options{}, ErrInvalidOptions
-	}
 	o.HTTP.QueryReaders = slices.Clone(o.HTTP.QueryReaders)
 	o.Observable.AllowedOrigins = slices.Clone(o.Observable.AllowedOrigins)
 	for i, origin := range o.Observable.AllowedOrigins {

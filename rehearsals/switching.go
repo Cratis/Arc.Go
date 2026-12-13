@@ -5,88 +5,36 @@ package rehearsals
 
 import (
 	"context"
-	"slices"
-	"strings"
 
 	"github.com/cratis/arc.go/identity"
 )
 
 // SwitchingOptions are the application's switching settings. Everything is off by default:
-// nothing is switchable until the application opens it.
+// nothing is switchable until the application opens it. Who may select a rehearsal and override
+// availability inside it is declared on the rehearsal ([Definition.Access] and
+// [Definition.Overrides]).
 type SwitchingOptions struct {
 	// AllowTenantSwitching reports tenant selection as selectable outside Development.
 	AllowTenantSwitching bool
 	// AllowRehearsalSwitching is the application lock on rehearsal selection outside Development.
 	AllowRehearsalSwitching bool
-	// RehearsalRoles are the roles of which a caller needs one to select a rehearsal; none
-	// means any authenticated caller.
-	RehearsalRoles []string
-	// OverridePermission is how far callers in OverrideRoles may override availability.
-	OverridePermission Permission
-	// OverrideRoles are the roles of which a caller needs one to override availability; none
-	// means any authenticated caller.
-	OverrideRoles []string
 }
 
-// SelectionOffered reports whether GET /.cratis/rehearsals/selectable is mapped: rehearsal
-// switching or an override permission is configured.
-func (o SwitchingOptions) SelectionOffered() bool {
-	return o.AllowRehearsalSwitching || o.OverridePermission != PermissionNone
-}
+// SelectionOffered reports whether GET /.cratis/rehearsals/selectable is mapped: when rehearsal
+// switching is allowed. Overrides are only possible inside a rehearsal, so they are confirmed with
+// it.
+func (o SwitchingOptions) SelectionOffered() bool { return o.AllowRehearsalSwitching }
 
-// Policy decides per caller what it may switch, outside Development. Implementations must be
-// safe for concurrent use. An error fails the request; it is never a refusal.
+// Policy decides per caller which rehearsal it may select and how far it may override
+// availability inside it. The application lock (AllowRehearsalSwitching) is checked before the
+// policy is asked. Implementations must be safe for concurrent use. An error fails the request;
+// it is never a refusal.
 type Policy interface {
-	// CanSelectRehearsal reports whether the caller may work in the rehearsal.
-	CanSelectRehearsal(ctx context.Context, principal identity.Principal, rehearsal Definition) (bool, error)
-	// OverridePermissionFor says how far the caller may override availability.
-	OverridePermissionFor(ctx context.Context, principal identity.Principal) (Permission, error)
-}
-
-// RolesPolicy is the default [Policy]: it admits authenticated callers in the configured roles.
-func RolesPolicy(options SwitchingOptions) Policy {
-	return rolesPolicy{
-		allowRehearsals: options.AllowRehearsalSwitching,
-		rehearsalRoles:  slices.Clone(options.RehearsalRoles),
-		permission:      options.OverridePermission,
-		overrideRoles:   slices.Clone(options.OverrideRoles),
-	}
-}
-
-type rolesPolicy struct {
-	allowRehearsals bool
-	rehearsalRoles  []string
-	permission      Permission
-	overrideRoles   []string
-}
-
-func (p rolesPolicy) CanSelectRehearsal(_ context.Context, principal identity.Principal, _ Definition) (bool, error) {
-	return p.allowRehearsals && inAnyRole(principal, p.rehearsalRoles), nil
-}
-
-func (p rolesPolicy) OverridePermissionFor(_ context.Context, principal identity.Principal) (Permission, error) {
-	if inAnyRole(principal, p.overrideRoles) {
-		return p.permission, nil
-	}
-	return PermissionNone, nil
-}
-
-func inAnyRole(principal identity.Principal, roles []string) bool {
-	if !principal.IsAuthenticated() {
-		return false
-	}
-	required := false
-	for _, role := range roles {
-		role = strings.TrimSpace(role)
-		if role == "" {
-			continue
-		}
-		required = true
-		if principal.HasRole(role) {
-			return true
-		}
-	}
-	return !required
+	// AccessTo decides whether the caller may select the declared rehearsal.
+	AccessTo(ctx context.Context, principal identity.Principal, rehearsal Definition) (Access, error)
+	// OverridePermissionFor decides how far the caller may override availability inside the
+	// rehearsal it works in.
+	OverridePermissionFor(ctx context.Context, principal identity.Principal, rehearsal Definition) (Permission, error)
 }
 
 // The states GET /.cratis/me reports for tenant, rehearsal and user switching.
@@ -104,14 +52,27 @@ type SwitchingStatus struct {
 	Tenant    string `json:"tenant"`
 	Rehearsal string `json:"rehearsal"`
 	User      string `json:"user"`
-	// Overrides is the caller's availability override permission: none, narrow or widen.
+	// Overrides is the override permission the request runs with: none, narrow or widen. Outside
+	// Development it is none in production.
 	Overrides string `json:"overrides"`
 }
 
 // SelectableRehearsals is what GET /.cratis/rehearsals/selectable returns.
 type SelectableRehearsals struct {
-	Rehearsals         []string `json:"rehearsals"`
-	OverridePermission string   `json:"overridePermission"`
+	// Rehearsals are the names of the rehearsals the caller may select.
+	Rehearsals []string `json:"rehearsals"`
+	// OverridePermission is how far the caller may override availability inside the asked
+	// rehearsal: none, narrow or widen. Production has none.
+	OverridePermission string `json:"overridePermission"`
+	// Refusal is why the caller may not select the asked rehearsal: not-available, forbidden,
+	// switching-not-allowed or undeclared; empty when it may, or when none was asked.
+	Refusal string `json:"refusal,omitempty"`
+}
+
+// RefusalResponse is the body of a request refused for its rehearsal, answered with 403.
+type RefusalResponse struct {
+	// Refusal is not-available, forbidden, switching-not-allowed or undeclared.
+	Refusal string `json:"refusal"`
 }
 
 // Purpose is why AuthProxy confirms a selection, so only real changes are audited.

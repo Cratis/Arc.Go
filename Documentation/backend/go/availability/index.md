@@ -78,7 +78,9 @@ Each request is decided in layers: the gates and the real grants, then the prese
 - `Subject.Rehearsal` lets an audience source grant per rehearsal; `InMemory.GrantToRehearsal` does. A suspension source can implement `RehearsalSuspensionSource` to suspend for one rehearsal; `InMemory.SuspendIn` does.
 - Overrides arrive in `x-cratis-availability-overrides` and apply to that request only; nothing is kept on the server. A part switched off fails with `NotAvailable`.
 
-The permission limits the overrides: `none` drops them, `narrow` keeps only what switches audiences and parts off, and `widen` keeps everything. A Development host gives `widen`; elsewhere `Options.Switching` and the switching policy decide.
+The permission limits the overrides: `none` drops them, `narrow` keeps only what switches audiences and parts off, and `widen` keeps everything. A Development host gives `widen` to everyone. Elsewhere, overrides are only possible inside a rehearsal that declares `Overrides`, for callers who pass its gates; production always runs as declared. See [who may select a rehearsal](../rehearsals/index.md#who-may-select-a-rehearsal).
+
+A rehearsal's own availability gates (`Definition.Access.Available`) are decided with `Service.AvailableTo`: the caller's tenant, user and system grants only, without any rehearsal preset, rehearsal-level grant or override, so a rehearsal cannot make itself available.
 
 `GET /.cratis/availability/model` gives tooling what it needs to encode overrides: the declared `audiences`, the `entries` and their `manifestVersion`, and the `overrides` of the current request as far as the caller may apply them. It follows [discovery exposure](../introspection/index.md).
 

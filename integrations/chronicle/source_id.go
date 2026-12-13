@@ -124,6 +124,9 @@ func (i *Integration) Provide(ctx context.Context, inv *commands.Invocation) (co
 	if err != nil {
 		return commands.ContextValues{}, err
 	}
+	if coordinates, err = withRehearsal(ctx, coordinates); err != nil {
+		return commands.ContextValues{}, err
+	}
 	if options.Sequence != "" {
 		coordinates.Sequence = options.Sequence
 	}

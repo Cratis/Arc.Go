@@ -193,6 +193,22 @@ does not repeat that failed driver effect. See the
 [observation ownership reference](https://github.com/Cratis/Arc.Go/blob/develop/integrations/mongodb/README.md#database-invalidation-sources)
 for all bounds and C# differences.
 
+## Read in a rehearsal
+
+A query that runs in a [rehearsal](../rehearsals/index.md) reads the collection as the rehearsal sees it, without any change to the query. Chronicle writes what a rehearsal changes beside production's documents, and the renderer overlays it:
+
+| What | Where Chronicle keeps it |
+| --- | --- |
+| Production's documents | `{collection}` in the tenant's read-model database |
+| The rehearsal's own documents | `{collection}~{rehearsal}` beside it, such as `Authors~staging` |
+| The instances the rehearsal removed | `branch-tombstones` in the rehearsal's event store database, `{database}+es+{namespace}~{rehearsal}`, keyed by suffix, container and key |
+
+The rows are production's, less those the rehearsal removed, with the rehearsal's documents shadowing production's for the same `_id`. The query's filter, row filter, sort, paging and total apply to the overlaid collection in one aggregation, so a document the rehearsal changed is filtered on what the rehearsal has. A removed key matches the `_id` both as text and as the identifier type it parses into, such as an integer or a `concepts.UUID`. A rehearsal that has changed nothing reads production.
+
+An observation in a rehearsal also refetches when the rehearsal's own collection changes. A removal recorded only as a tombstone, of a document that exists only in production, reaches an open observation with the next change to either collection: the watcher does not watch the rehearsal's event store database.
+
+`mongodb.RehearsalCollectionName` and `mongodb.TombstoneDatabaseName` return the physical names. The base database must be the Chronicle event store name for the tombstones to be found.
+
 ## Chronicle-owned boundaries
 
 `ChronicleOwned` requires `Release`. The callback receives complete copied raw

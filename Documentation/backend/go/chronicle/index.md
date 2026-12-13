@@ -5,7 +5,7 @@ description: Integrate Arc Go commands with Chronicle to return events, inject k
 
 An Arc command can return a registered event instead of calling the event store. The optional `github.com/cratis/arc.go/integrations/chronicle` module stages those events and commits them only after the command and its nested commands succeed. Arc's root module still works without Chronicle.
 
-The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.32.3-development`. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
+The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.240.0-development`. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
 
 Arc's [observable sources](../queries/observable-queries.md) can consume an
 application-owned feed, but this module does not provide Chronicle read-model
@@ -19,7 +19,7 @@ From a repository checkout, start a development kernel and run the example in th
 
 ```bash
 docker run -d --rm --name arc-go-chronicle \
-  -p 127.0.0.1:35000:35000 cratis/chronicle:19.32.3-development
+  -p 127.0.0.1:35000:35000 cratis/chronicle:19.240.0-development
 cd integrations/chronicle
 export GOWORK=off GOTOOLCHAIN=local
 export CHRONICLE_INTEGRATION_CONNECTION_STRING=chronicle://localhost:35000
@@ -316,11 +316,36 @@ failure retains the original error and a `Committed` completion, with persisted
 kernel readback; it cannot be rolled back by the later failure.
 
 This bounded consumer uses Chronicle SDK
-`v0.9.1`, Arc `v0.0.0-20261005222852-3e2a69270f46`, Fundamentals `v0.3.3`
+`v0.30.1`, Arc `v0.5.0`, Fundamentals `v0.3.3`
 and Go 1.26 minimum. The SDK baseline includes fail-closed profile changes beyond
 two-phase construction and admits classified models to protected decision reads. It does not establish general compliance,
 watch or replay safety. Legacy watch/window/local-reducer release ownership is
 still tracked by [Chronicle.Go #35](https://github.com/Cratis/Chronicle.Go/issues/35).
+
+## Work in a rehearsal
+
+A [rehearsal](../rehearsals/index.md) has an event store of its own. Chronicle addresses it as the production namespace followed by `~` and the lowercased rehearsal: the rehearsal `Staging` of the default tenant is `Default~staging`. A rehearsal starts empty and reads production's history beneath its own, so production is never changed by work in it.
+
+Declare the rehearsal on the builder, and its merge setting on the integration:
+
+```go
+adapter, err := sdk.New(client, sdk.Config{
+    Store:             "TaskBoard",
+    StartupNamespaces: []chronicle.Namespace{chronicle.DefaultNamespace},
+    Rehearsals:        []sdk.Rehearsal{{Name: "Staging", AllowMerge: true}},
+})
+```
+
+- **Appends.** A command that runs in a rehearsal appends to the rehearsal's event store. The `StoreResolver` keeps selecting production's namespace; the integration adds the rehearsal and refuses (`ErrMismatch`) a resolver that already names a rehearsal or branch, so work never lands in another rehearsal.
+- **Registration.** `Start` registers each configured rehearsal with Chronicle in every startup namespace, with its merge setting, and opens its event store so its reactors and projections run. Work in a rehearsal registers it on first use in any other namespace; a rehearsal not listed in `Config.Rehearsals` is registered without merging. A registration that fails is logged, never fails the work, and is tried again on the next use. `AllowMerge` lets an operator merge the rehearsal into production later, after which its next use starts it fresh.
+- **Reactors.** A `ReactorCommands` delivery in a rehearsal's namespace runs its commands in that rehearsal, for the tenant of the production namespace, so they resolve the rehearsal's configuration and append to its event store. A rehearsal the application no longer declares still runs as that rehearsal, with production's configuration. Commands from a delivery in a branch are refused instead of being appended outside the branch. A reactor handler that resolves anything itself enters the rehearsal of its event with `sdk.EnterRehearsal(ctx, app.Rehearsals(), eventContext)`.
+- **Event context.** Chronicle stamps each event appended in a rehearsal with it: `events.Context.Rehearsal` names the rehearsal and `events.Context.Branch` the branch, if any. The kernel reports the rehearsal's lowercased physical name (`staging`), so compare it with `rehearsals.Name(...).Matches("Staging")`.
+- **Read models.** A keyed read model injected into a command in a rehearsal is read from the rehearsal's event store, where Chronicle overlays the rehearsal's changes on production's.
+- **Audit.** `sdk.NewAudit` wraps an `auditing.Audit`, such as `auditing.Logging`, and appends each audited action to production's event log of the request's tenant, with the caller's subject as event source (`anonymous` without one). Register the events with `sdk.RegisterAuditEvents(registry)` before `NewClient` and set the result as `arc.Options.Audit`. The events (`RehearsalSelectionConfirmed`, `RehearsalSelectionRefused`, `NonDefaultContextAccepted`, `AvailabilityOverridesUsed` and the others) carry the same identifiers and properties in every Arc.
+
+Outside a request, enter a rehearsal with `app.Rehearsals().Enter(ctx, "Staging")`, and compute a namespace with `integration.CurrentNamespace(ctx, production)` or `integration.RehearsalNamespace(production, name)`.
+
+Opening a rehearsal's event store requires Chronicle.Go `v0.30.1` or later; `v0.30.0` ensured the scoped namespace as an ordinary namespace, which the kernel refuses. Against `cratis/chronicle:19.240.0-development`, the kernel contracts `TestWorkInARehearsalAppendsToItsEventStore` and `TestReactorCommandsRunInTheRehearsalOfTheirEvent` check that a command in a rehearsal appends to the rehearsal's event store and not to production's, that the event carries the rehearsal, that another rehearsal does not see it, that a reactor's command runs in the rehearsal of its event, that a rehearsal registered without merging cannot be merged, that merging brings the rehearsal's events into production, and that the audit trail lands in production.
 
 ## Wire lifecycle and audit deliberately
 

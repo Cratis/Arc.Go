@@ -10,6 +10,7 @@ import (
 
 	"github.com/cratis/arc.go/observable"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -86,6 +87,14 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		return nil, ErrConfiguration
 	}
 	key := queryKey{database, source.collection.options.Name, name}
+	// In a rehearsal, a change to its own documents changes what the query reads.
+	layer := ""
+	if rehearsal := rehearsals.FromContext(ctx); !rehearsal.IsProduction() {
+		layer = RehearsalCollectionName(source.collection.options.Name, rehearsal.Name())
+		if !validCollection(database, layer) {
+			return nil, ErrConfiguration
+		}
+	}
 	w := source.watcher
 	w.mu.Lock()
 	if w.closing || w.lifetime.Err() != nil {
@@ -131,7 +140,7 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		d = &databaseWatch{name: database, ctx: work, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), subs: make(map[*watchSubscriber]struct{})}
 		w.databases[database] = d
 	}
-	sub := &watchSubscriber{database: d, key: key, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{})}
+	sub := &watchSubscriber{database: d, key: key, layer: layer, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{})}
 	w.subscribers[sub] = struct{}{}
 	d.subs[sub] = struct{}{}
 	if d.live {

@@ -143,7 +143,8 @@ func TestReactorCommandRedeliveryRetainsCommitsAndWaitsForCompletion(t *testing.
 	// Accepted recovery is not completion; the following gate and snapshots prove it.
 	outcome, err := store.Observers().RetryPartition(ctx, redeliveryObserver, events.EventLog, source)
 	require(t, err)
-	if outcome != observation.RecoveryStarted {
+	// Kernel 19.240 accepts recovery as a job; earlier kernels start it directly.
+	if outcome != observation.RecoveryStarted && outcome != observation.RecoveryAccepted {
 		t.Fatal("recovery refused", outcome)
 	}
 	awaitRedeliveryGate(t, ctx, state, 2)

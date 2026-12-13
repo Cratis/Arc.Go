@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/cratis/arc.go/authorization"
+	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/metadata"
 )
 
@@ -93,5 +94,37 @@ func TestBuildValidationAndFreeze(t *testing.T) {
 	overridden := metadata.Catalog{Version: 1, Queries: []metadata.Query{{ReadModel: metadata.TypeName{Name: "Item"}, Name: "All", Authorization: &metadata.Authorization{AllowAnonymous: true}, ReadModelAuthorization: &metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "missing"}}}}}}
 	if _, err := registry.Build(overridden, authorization.Options{}); !errors.Is(err, authorization.ErrUnknownPolicy) {
 		t.Fatal(err)
+	}
+}
+
+func TestPreparePolicyEvaluatesOneRegisteredPolicyForARehearsal(t *testing.T) {
+	var registry authorization.Registry
+	var seen authorization.Context
+	register(t, &registry, "RehearsalUsers", false, func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+		seen = value
+		return authorization.Allow(), nil
+	})
+	evaluator := build(t, &registry, catalog(nil), authorization.Options{})
+	staging := authorization.Target{Kind: authorization.Rehearsal, Identity: "Staging"}
+	if !evaluator.HasPolicy("RehearsalUsers") || evaluator.HasPolicy("Nobody") {
+		t.Fatal("HasPolicy")
+	}
+	if _, err := evaluator.PreparePolicy(t.Context(), staging, "Nobody"); !errors.Is(err, authorization.ErrUnknownPolicy) {
+		t.Fatal(err)
+	}
+	if _, err := evaluator.PreparePolicy(t.Context(), create, "RehearsalUsers"); !errors.Is(err, authorization.ErrUnknownTarget) {
+		t.Fatal("only rehearsals are prepared outside the catalog", err)
+	}
+	prepared, err := evaluator.PreparePolicy(t.Context(), staging, "RehearsalUsers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := prepared.Evaluate(t.Context(), "resource"); err != nil || decision.IsAllowed() || seen.Target != (authorization.Target{}) {
+		t.Fatal("a guest is denied before the policy runs", decision, err)
+	}
+	ctx := identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: "ada", AuthenticationType: "test"}))
+	prepared, _ = evaluator.PreparePolicy(ctx, staging, "RehearsalUsers")
+	if decision, err := prepared.Evaluate(ctx, "resource"); err != nil || !decision.IsAllowed() || seen.Target != staging || seen.Resource != "resource" || seen.Principal.ID() != "ada" {
+		t.Fatal(decision, err, seen)
 	}
 }

@@ -66,6 +66,9 @@ type Record struct {
 	Rehearsal string
 	// Detail says more, such as the trust or the override permission.
 	Detail string
+	// Refusal is why a selection was refused: not-available, forbidden, switching-not-allowed or
+	// undeclared.
+	Refusal string
 }
 
 // Audit records audited actions. Implementations must be safe for concurrent use. A failure to
@@ -89,6 +92,8 @@ const (
 	AttributeSelectionElevated = "cratis.selection.elevated"
 	// AttributeAction is the span event attribute of the audited action.
 	AttributeAction = "cratis.audit.action"
+	// AttributeRefusal is the span event attribute of why a selection was refused.
+	AttributeRefusal = "cratis.audit.refusal"
 )
 
 // Telemetry connects auditing to the application's tracer, such as OpenTelemetry: Tag sets
@@ -120,13 +125,19 @@ func (l logging) Record(ctx context.Context, record Record) error {
 			slog.String("subject", record.Subject),
 			slog.String("tenant", record.Tenant),
 			slog.String("rehearsal", record.Rehearsal),
-			slog.String("detail", record.Detail))
+			slog.String("detail", record.Detail),
+			slog.String("refusal", record.Refusal))
 	}
 	if l.telemetry != nil {
-		l.telemetry.Event(ctx, SpanEvent,
+		attributes := []slog.Attr{
 			slog.String(AttributeAction, record.Action.String()),
 			slog.String(AttributeTenant, record.Tenant),
-			slog.String(AttributeRehearsal, record.Rehearsal))
+			slog.String(AttributeRehearsal, record.Rehearsal),
+		}
+		if record.Refusal != "" {
+			attributes = append(attributes, slog.String(AttributeRefusal, record.Refusal))
+		}
+		l.telemetry.Event(ctx, SpanEvent, attributes...)
 	}
 	return nil
 }

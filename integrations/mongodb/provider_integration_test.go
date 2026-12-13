@@ -245,7 +245,11 @@ func providerHTTP(t *testing.T, app *arc.Application, tenant tenancy.ID, path st
 }
 func typedSnapshot[T any](t *testing.T, app *arc.Application, tenant tenancy.ID, parameters queries.Parameters) (queries.Result[[]T], error) {
 	t.Helper()
-	ctx := tenancy.WithTenant(identity.WithPrincipal(t.Context(), verifiedReader()), tenant)
+	return typedSnapshotIn[T](t, t.Context(), app, tenant, parameters)
+}
+func typedSnapshotIn[T any](t *testing.T, ctx context.Context, app *arc.Application, tenant tenancy.ID, parameters queries.Parameters) (queries.Result[[]T], error) {
+	t.Helper()
+	ctx = tenancy.WithTenant(identity.WithPrincipal(ctx, verifiedReader()), tenant)
 	return queries.Perform[[]T](ctx, app.Queries(), queries.FullyQualifiedQueryName(reflect.TypeFor[T]().Name()+".All"), queries.RequestFor(queries.NoArguments{}, parameters))
 }
 func paged(page, size int32) queries.Parameters {

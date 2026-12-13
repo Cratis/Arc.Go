@@ -17,6 +17,10 @@ var (
 	ErrDuplicate = errors.New("duplicate rehearsal")
 	// ErrUndeclared means a rehearsal is not declared by the application.
 	ErrUndeclared = errors.New("undeclared rehearsal")
+	// ErrInvalidDefinition means a rehearsal declares an unknown override permission, a policy
+	// name with surrounding whitespace or, when the application is built, a gate that is not an
+	// availability expression or a policy that is not registered.
+	ErrInvalidDefinition = errors.New("invalid rehearsal definition")
 )
 
 // reserved are the names that never name a rehearsal, compared without regard to case.

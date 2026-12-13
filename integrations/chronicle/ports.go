@@ -165,5 +165,7 @@ type HistoryReader interface {
 	ReadHistory(context.Context, HistoryRequest) (History, error)
 }
 
-// StoreResolver must select coordinates without network I/O or identity mutation.
+// StoreResolver must select coordinates without network I/O or identity mutation. It selects
+// production's namespace: when the work runs in a rehearsal, the integration appends the
+// rehearsal ({namespace}~{rehearsal}), and refuses a namespace that already names one.
 type StoreResolver func(context.Context, commands.CommandContext) (Coordinates, error)

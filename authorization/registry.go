@@ -6,6 +6,7 @@ package authorization
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -27,6 +28,9 @@ const (
 	Command Kind = iota + 1
 	// Query identifies a read-model query method.
 	Query
+	// Rehearsal identifies a rehearsal's selection or overrides gate; Identity is the rehearsal
+	// name. It is evaluated with Evaluator.PreparePolicy, never compiled from the catalog.
+	Rehearsal
 )
 
 // Target identifies exactly one compiled catalog artifact.
@@ -190,7 +194,7 @@ func (r *Registry) Build(catalog metadata.Catalog, options Options) (*Evaluator,
 		return int(a.target.Kind) - int(b.target.Kind)
 	})
 	readModels := make(map[string]*metadata.Authorization)
-	evaluator := &Evaluator{declarations: make(map[Target]declaration), sources: make(map[Target][]*metadata.Authorization)}
+	evaluator := &Evaluator{declarations: make(map[Target]declaration), sources: make(map[Target][]*metadata.Authorization), policies: maps.Clone(r.policies)}
 	for i, artifact := range artifacts {
 		if !artifact.valid || !validTarget(artifact.target) {
 			return nil, configuration(artifact.target, "", ErrInvalidConfiguration)
