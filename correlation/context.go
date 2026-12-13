@@ -55,4 +55,11 @@ func WithID(ctx context.Context, id ID) context.Context { return fcorrelation.Wi
 
 // FromContext reads Fundamentals.Go's shared context key, returns zero when absent,
 // and never generates an ID. It panics if ctx is nil.
-func FromContext(ctx context.Context) ID { return fcorrelation.FromContext(ctx) }
+func FromContext(ctx context.Context) ID {
+	// Panic explicitly rather than through a nil method call: a recovered
+	// hardware fault can abort the process on some Windows hosts (golang/go#81238).
+	if ctx == nil {
+		panic("correlation: nil context")
+	}
+	return fcorrelation.FromContext(ctx)
+}
