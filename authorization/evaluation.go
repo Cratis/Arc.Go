@@ -20,6 +20,42 @@ import (
 type Evaluator struct {
 	declarations map[Target]declaration
 	sources      map[Target][]*metadata.Authorization
+	policies     map[string]registration
+}
+
+// HasPolicy reports whether a policy with the exact name is registered.
+func (e *Evaluator) HasPolicy(name string) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := e.policies[name]
+	return ok
+}
+
+// PreparePolicy captures one registered policy for a target outside the catalog, such as a
+// rehearsal, without invoking it. Evaluation requires an authenticated principal unless the
+// policy evaluates guests. It wraps ErrUnknownPolicy for a name that is not registered.
+func (e *Evaluator) PreparePolicy(ctx context.Context, target Target, policy string) (Prepared, error) {
+	if ctx == nil {
+		return Prepared{}, ErrNotPrepared
+	}
+	if err := ctx.Err(); err != nil {
+		return Prepared{}, err
+	}
+	if target.Kind != Rehearsal || target.Identity == "" {
+		return Prepared{}, ErrUnknownTarget
+	}
+	if e == nil {
+		return Prepared{}, configuration(target, policy, ErrUnknownPolicy)
+	}
+	registration, ok := e.policies[policy]
+	if !ok {
+		return Prepared{}, configuration(target, policy, ErrUnknownPolicy)
+	}
+	principal, pp := identity.PrincipalFrom(ctx)
+	tenant, tp := tenancy.TenantFrom(ctx)
+	declaration := declaration{guest: registration.anonymous, requirements: []requirement{{registration: registration}}}
+	return Prepared{evaluator: e, target: target, declaration: declaration, principal: principal, tenant: tenant, principalPresent: pp, tenantPresent: tp}, nil
 }
 
 // ErrScopeRequired identifies direct evaluation of an applicable scoped policy.

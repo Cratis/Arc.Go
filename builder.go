@@ -174,7 +174,7 @@ func (b *Builder) build() (*Application, error) {
 		}
 	}
 	a := &Application{availability: service, schemas: b.schemas, users: slices.Clone(b.users), tenants: slices.Clone(b.tenants), details: details, options: o, catalog: cloneCatalog(catalog), endpoints: slices.Clone(endpoints), commands: cp, queries: qp, localization: b.localization, messageCatalog: b.messageCatalog}
-	if err := b.buildRehearsals(a); err != nil {
+	if err := b.buildRehearsals(a, evaluator); err != nil {
 		return nil, err
 	}
 	if err := a.initHubs(); err != nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/cratis/arc.go/auditing"
+	"github.com/cratis/arc.go/authorization"
 	"github.com/cratis/arc.go/identity"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/rehearsals"
@@ -25,8 +26,12 @@ const (
 )
 
 // WithRehearsal declares a rehearsal: a stage inside the production deployment that an
-// authorized caller selects per request with the x-cratis-rehearsal header. It wraps
-// rehearsals.ErrInvalidName or rehearsals.ErrDuplicate.
+// authorized caller selects per request with the x-cratis-rehearsal header. Outside Development
+// a caller selects it when the application allows rehearsal switching and the caller passes the
+// gates the rehearsal declares in Access: availability first, then authorization. It wraps
+// rehearsals.ErrInvalidName, rehearsals.ErrDuplicate or rehearsals.ErrInvalidDefinition; Build
+// also refuses availability gates that are not availability expressions, availability gates
+// without availability, and policies that are not registered with Policies().
 func (b *Builder) WithRehearsal(definition rehearsals.Definition) error {
 	if b.attempted {
 		return ErrFrozen
@@ -59,14 +64,17 @@ func PerRehearsal[T any](b *Builder, section string, factory rehearsals.Factory[
 // Rehearsals returns the rehearsals the application declares.
 func (a *Application) Rehearsals() *rehearsals.Set { return a.rehearsals }
 
-func (b *Builder) buildRehearsals(a *Application) error {
+func (b *Builder) buildRehearsals(a *Application, evaluator *authorization.Evaluator) error {
 	set, err := rehearsals.NewSet(b.rehearsals...)
 	if err != nil {
 		return err
 	}
+	if err := a.checkRehearsalGates(set, evaluator); err != nil {
+		return err
+	}
 	o := b.options
 	a.rehearsals = set
-	a.resolver = rehearsals.Resolver{Rehearsals: set, Switching: o.Switching, Policy: o.SwitchingPolicy, Development: o.Environment == "Development"}
+	a.resolver = rehearsals.Resolver{Rehearsals: set, Switching: o.Switching, Policy: a.rehearsalPolicy(evaluator), Development: o.Environment == "Development"}
 	a.audit = o.Audit
 	if a.audit == nil {
 		a.audit = auditing.Logging(o.Logger, o.Telemetry)
@@ -80,7 +88,8 @@ func (b *Builder) buildRehearsals(a *Application) error {
 }
 
 // admitRehearsal resolves the rehearsal of an authenticated request. A refused rehearsal is
-// answered with 403 and never run in production.
+// answered with 403 and the body {"refusal": "..."}, and never run in production. The refusal of
+// an authenticated caller with a well-formed name is audited as RehearsalSelectionRefused.
 func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (context.Context, bool, error) {
 	ctx := r.Context()
 	principal, _ := identity.PrincipalFrom(ctx)
@@ -97,18 +106,19 @@ func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (co
 		a.options.Logger.InfoContext(ctx, "A request sent availability overrides it may not apply; they were dropped", "path", r.URL.Path)
 	}
 	if resolution.Refusal != rehearsals.Accepted {
+		requested := resolution.Requested
+		if !rehearsals.ValidName(requested) {
+			requested = ""
+		}
 		if a.options.Logger != nil {
-			requested := resolution.Requested
-			if !rehearsals.ValidName(requested) {
-				requested = ""
-			}
 			a.options.Logger.WarnContext(ctx, "A request asked for a rehearsal and was refused", "path", r.URL.Path, "rehearsal", requested, "refusal", resolution.Refusal.String())
 		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusForbidden)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write([]byte("Forbidden"))
+		// An anonymous caller or a header that cannot name a rehearsal could otherwise write
+		// arbitrary entries into the audit trail.
+		if resolution.Refusal != rehearsals.Malformed && principal.IsAuthenticated() && requested != "" {
+			a.record(ctx, auditing.Record{Action: auditing.RehearsalSelectionRefused, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Refusal: resolution.Refusal.Wire()})
 		}
+		a.publish(w, r, http.StatusForbidden, rehearsals.RefusalResponse{Refusal: resolution.Refusal.Wire()})
 		return ctx, false, nil
 	}
 	ctx = rehearsals.WithContext(ctx, resolution.Context)
@@ -159,8 +169,8 @@ func tenantOf(ctx context.Context) string {
 }
 
 // selectableRehearsalsEndpoint confirms selections for AuthProxy: the rehearsals the caller may
-// select and how far it may override availability. It audits confirmed and refused selections
-// and refused revalidations.
+// select and, for the asked rehearsal, how far it may override availability inside it or why it
+// may not select it. It audits confirmed and refused selections and refused revalidations.
 func (a *Application) selectableRehearsalsEndpoint(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	principal, _ := identity.PrincipalFrom(ctx)
@@ -174,10 +184,11 @@ func (a *Application) selectableRehearsalsEndpoint(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	requested := strings.TrimSpace(query.Get("rehearsal"))
 	var selectable rehearsals.SelectableRehearsals
 	err := boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
-		selectable, err = a.resolver.Selectable(ctx, principal)
+		selectable, err = a.resolver.Selectable(ctx, principal, requested)
 		return err
 	})
 	if err != nil {
@@ -185,7 +196,7 @@ func (a *Application) selectableRehearsalsEndpoint(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if requested := strings.TrimSpace(query.Get("rehearsal")); requested != "" {
+	if requested != "" {
 		confirmed := false
 		for _, name := range selectable.Rehearsals {
 			confirmed = confirmed || strings.EqualFold(name, requested)
@@ -204,7 +215,14 @@ func (a *Application) selectableRehearsalsEndpoint(w http.ResponseWriter, r *htt
 			if !rehearsals.ValidName(requested) {
 				requested = ""
 			}
-			a.record(ctx, auditing.Record{Action: action, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Detail: selectable.OverridePermission})
+			refusal := ""
+			if !confirmed {
+				refusal = selectable.Refusal
+				if refusal == "" {
+					refusal = rehearsals.WireForbidden
+				}
+			}
+			a.record(ctx, auditing.Record{Action: action, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Detail: selectable.OverridePermission, Refusal: refusal})
 		}
 	}
 	a.publish(w, r, http.StatusOK, selectable)
@@ -217,7 +235,7 @@ func (a *Application) identityWithSwitching(ctx context.Context, body []byte) ([
 	var status rehearsals.SwitchingStatus
 	if err := boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
-		status, err = a.resolver.Describe(ctx, principal)
+		status, err = a.resolver.Describe(ctx, principal, rehearsals.FromContext(ctx))
 		return err
 	}); err != nil {
 		return nil, err

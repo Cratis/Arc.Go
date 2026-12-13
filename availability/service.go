@@ -209,6 +209,35 @@ func (s *Service) Part(name string) (Part, bool) {
 // Decide decides the part for the caller over the arguments it is asked with. It returns a
 // [*Failure] when the decision cannot be made.
 func (s *Service) Decide(ctx context.Context, caller Caller, part Part, arguments any) (Decision, error) {
+	environment := s.environment(caller, arguments)
+	if source := s.options.SuspensionSource; source != nil {
+		suspended, err := source.Suspended(ctx)
+		if err != nil {
+			return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
+		}
+		environment.Suspended = append(environment.Suspended, suspended...)
+		if rehearsalSource, ok := source.(RehearsalSuspensionSource); ok && caller.Rehearsal != "" {
+			suspended, err := rehearsalSource.SuspendedIn(ctx, caller.Rehearsal)
+			if err != nil {
+				return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
+			}
+			environment.Suspended = append(environment.Suspended, suspended...)
+		}
+	}
+	return Decide(ctx, part, environment)
+}
+
+// AvailableTo decides whether every gate holds for a tenant and a user, with their audiences as
+// in production: tenant, user and system grants only. Neither a rehearsal's preset, rehearsal-level
+// grants nor overrides count, and no part is decided, so suspensions do not apply. It is how a
+// rehearsal's availability gates are evaluated, so a rehearsal cannot make itself available. A
+// gate that cannot be decided does not hold. It returns a [*Failure] when a gate cannot be read.
+func (s *Service) AvailableTo(ctx context.Context, tenant, user string, gates ...Expression) (bool, error) {
+	decision, err := Decide(ctx, Part{Gates: gates}, s.environment(Caller{Tenant: tenant, User: user}, nil))
+	return decision.Available, err
+}
+
+func (s *Service) environment(caller Caller, arguments any) Environment {
 	definition := s.options.Definition
 	ambient := map[string]any{}
 	for key, value := range caller.Ambient {
@@ -235,21 +264,7 @@ func (s *Service) Decide(ctx context.Context, caller Caller, part Part, argument
 			return names, err
 		}
 	}
-	if source := s.options.SuspensionSource; source != nil {
-		suspended, err := source.Suspended(ctx)
-		if err != nil {
-			return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
-		}
-		environment.Suspended = append(environment.Suspended, suspended...)
-		if rehearsalSource, ok := source.(RehearsalSuspensionSource); ok && caller.Rehearsal != "" {
-			suspended, err := rehearsalSource.SuspendedIn(ctx, caller.Rehearsal)
-			if err != nil {
-				return Decision{}, &Failure{Message: "The suspensions could not be read", Cause: err}
-			}
-			environment.Suspended = append(environment.Suspended, suspended...)
-		}
-	}
-	return Decide(ctx, part, environment)
+	return environment
 }
 
 // Unavailable returns the parts that are not available to the caller; one part, with its data,

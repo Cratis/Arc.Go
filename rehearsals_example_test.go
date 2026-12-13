@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 
 	arc "github.com/cratis/arc.go"
+	"github.com/cratis/arc.go/authorization"
 	"github.com/cratis/arc.go/rehearsals"
 )
 
@@ -25,11 +26,23 @@ func ExampleBuilder_WithRehearsal() {
 	if err != nil {
 		panic(err)
 	}
+	// Outside Development, a caller selects Staging when the application allows rehearsal
+	// switching and the caller satisfies the RehearsalUsers policy.
+	if err := builder.Policies().Register("RehearsalUsers", authorization.PolicyFunc(func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+		if value.Principal.HasRole("Tester") || value.Principal.HasRole("Developer") {
+			return authorization.Allow(), nil
+		}
+		return authorization.Deny("not a rehearsal user"), nil
+	}), authorization.PolicyOptions{}); err != nil {
+		panic(err)
+	}
 	if err := builder.WithRehearsal(rehearsals.Definition{
 		Name:        "Staging",
 		Description: "Against partners' test systems",
 		Grants:      []string{"Preview"},
 		Suspends:    []string{"Payments/Settlement"},
+		Access:      rehearsals.Gates{Authorize: "RehearsalUsers"},
+		Overrides:   rehearsals.Overrides{Permission: rehearsals.PermissionNarrow, Gates: rehearsals.Gates{Authorize: "RehearsalUsers"}},
 	}); err != nil {
 		panic(err)
 	}
@@ -63,7 +76,7 @@ func ExampleBuilder_WithRehearsal() {
 	fmt.Println(staging.baseURL)
 	fmt.Println(production.baseURL)
 	// Output:
-	// 200 [{"description":"Against partners' test systems","grants":["Preview"],"name":"Staging","suspends":["Payments/Settlement"]}]
+	// 200 [{"access":"selectable","description":"Against partners' test systems","grants":["Preview"],"name":"Staging","suspends":["Payments/Settlement"]}]
 	// https://sandbox.partner.com
 	// https://api.partner.com
 }

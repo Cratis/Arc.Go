@@ -17,6 +17,7 @@ import (
 	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/auditing"
 	"github.com/cratis/arc.go/authentication"
+	"github.com/cratis/arc.go/authorization"
 	"github.com/cratis/arc.go/availability"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/identity"
@@ -78,8 +79,19 @@ func rehearsalApp(t *testing.T, options arc.Options, memory *availability.InMemo
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := b.Policies().Register("RehearsalUsers", authorization.PolicyFunc(func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+		if value.Target.Kind != authorization.Rehearsal || value.Resource.(rehearsals.Definition).Name != rehearsals.Name(value.Target.Identity) || !value.Principal.HasRole("Rehearser") {
+			return authorization.Deny("not a rehearser"), nil
+		}
+		return authorization.Allow(), nil
+	}), authorization.PolicyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	users := rehearsals.Gates{Authorize: "RehearsalUsers"}
 	for _, definition := range []rehearsals.Definition{
-		{Name: "Staging", Description: "Against partners' test systems", Grants: []string{"Preview", "Undeclared"}},
+		{Name: "Staging", Description: "Against partners' test systems", Grants: []string{"Preview", "Undeclared"},
+			Access:    rehearsals.Gates{Available: []rehearsals.AvailabilityGate{availability.AvailableFor("Plus")}, Authorize: "RehearsalUsers"},
+			Overrides: rehearsals.Overrides{Permission: rehearsals.PermissionNarrow, Gates: users}},
 		{Name: "Trial", Suspends: []string{"Fleet/Vessels"}},
 	} {
 		if err := b.WithRehearsal(definition); err != nil {
@@ -146,7 +158,7 @@ func TestADevelopmentHostRunsARequestInTheRehearsalItAsksFor(t *testing.T) {
 	if w := send(a, "POST", "/dock", nil, rehearsals.Header, "Trial"); w.Code != 403 || !strings.Contains(w.Body.String(), "Suspended") {
 		t.Fatal("the preset suspends the part", w.Code, w.Body.String())
 	}
-	if w := send(a, "POST", "/dock", nil, rehearsals.Header, "Elsewhere"); w.Code != 403 || w.Body.String() != "Forbidden" {
+	if w := send(a, "POST", "/dock", nil, rehearsals.Header, "Elsewhere"); w.Code != 403 || w.Body.String() != `{"refusal":"undeclared"}` {
 		t.Fatal("an undeclared rehearsal is refused, never run in production", w.Code, w.Body.String())
 	}
 	memory.WithdrawFromSystem("Preview")
@@ -193,19 +205,36 @@ func TestAvailabilityOverridesApplyPerRequest(t *testing.T) {
 	}
 }
 
-func TestAProductionHostNeedsTheLockAndThePolicy(t *testing.T) {
+func TestAProductionHostNeedsTheLockAvailabilityAndThePolicy(t *testing.T) {
 	memory := availability.NewInMemory()
 	audit := &recordedAudit{}
 	telemetry := &recordedTelemetry{tags: map[string]slog.Value{}}
 	closed := rehearsalApp(t, arc.Options{}, memory)
-	if w := send(closed, "POST", "/dock", &rehearser, rehearsals.Header, "Staging"); w.Code != 403 || w.Body.String() != "Forbidden" {
+	if w := send(closed, "POST", "/dock", &rehearser, rehearsals.Header, "Staging"); w.Code != 403 || w.Body.String() != `{"refusal":"switching-not-allowed"}` {
 		t.Fatal("the application lock is closed by default", w.Code, w.Body.String())
 	}
-	open := rehearsalApp(t, arc.Options{Audit: audit, Telemetry: telemetry, Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true, RehearsalRoles: []string{"Rehearser"}}}, memory)
-	other := identity.NewPrincipal(identity.PrincipalData{ID: "bob", AuthenticationType: "test"})
-	if w := send(open, "POST", "/dock", &other, rehearsals.Header, "Staging"); w.Code != 403 {
-		t.Fatal("the policy refuses a caller without the role", w.Code)
+	open := rehearsalApp(t, arc.Options{Audit: audit, Telemetry: telemetry, Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true}}, memory)
+	if w := send(open, "POST", "/dock", &rehearser, rehearsals.Header, "Staging"); w.Code != 403 || w.Body.String() != `{"refusal":"not-available"}` {
+		t.Fatal("the rehearsal is available for Plus only", w.Code, w.Body.String())
 	}
+	memory.GrantToRehearsal("Staging", "Plus")
+	if w := send(open, "POST", "/dock", &rehearser, rehearsals.Header, "Staging"); w.Code != 403 || w.Body.String() != `{"refusal":"not-available"}` {
+		t.Fatal("a rehearsal cannot grant access to itself", w.Code, w.Body.String())
+	}
+	memory.GrantToUser("ada", "Plus")
+	memory.GrantToUser("bob", "Plus")
+	other := identity.NewPrincipal(identity.PrincipalData{ID: "bob", AuthenticationType: "test"})
+	if w := send(open, "POST", "/dock", &other, rehearsals.Header, "Staging"); w.Code != 403 || w.Body.String() != `{"refusal":"forbidden"}` {
+		t.Fatal("the policy refuses a caller without the role", w.Code, w.Body.String())
+	}
+	if w := send(open, "POST", "/dock", &rehearser, rehearsals.Header, "Trial"); w.Code != 403 || w.Body.String() != `{"refusal":"forbidden"}` {
+		t.Fatal("a rehearsal without gates cannot be selected", w.Code, w.Body.String())
+	}
+	if refused := audit.records; len(refused) != 4 || refused[0].Action != auditing.RehearsalSelectionRefused || refused[0].Refusal != "not-available" ||
+		refused[2].Subject != "bob" || refused[2].Refusal != "forbidden" || refused[3].Rehearsal != "Trial" {
+		t.Fatal(refused)
+	}
+	audit.records = nil
 	if w := send(open, "POST", "/dock", &rehearser, rehearsals.Header, "Staging"); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -218,6 +247,37 @@ func TestAProductionHostNeedsTheLockAndThePolicy(t *testing.T) {
 	if w := send(open, "POST", "/dock", &rehearser); w.Code != 403 || len(audit.actions()) != 1 || telemetry.tags[auditing.AttributeSelectionElevated].Bool() {
 		t.Fatal("production is neither elevated nor audited", w.Code, audit.records)
 	}
+	off := availability.EncodeOverrides(open.Availability().OverrideManifest(), map[string]availability.Switch{"part:Fleet/Vessels": availability.SwitchOff})
+	on := availability.EncodeOverrides(open.Availability().OverrideManifest(), map[string]availability.Switch{"audience:Preview": availability.SwitchOn})
+	if w := send(open, "POST", "/dock", &rehearser, rehearsals.AvailabilityOverridesHeader, on); w.Code != 403 {
+		t.Fatal("production always runs as declared", w.Code)
+	}
+	if w := send(open, "POST", "/dock", &rehearser, rehearsals.Header, "Staging", rehearsals.AvailabilityOverridesHeader, off); w.Code != 403 || !strings.Contains(w.Body.String(), "NotAvailable") {
+		t.Fatal("the rehearsal allows narrowing", w.Code, w.Body.String())
+	}
+	if w := send(open, "GET", "/.cratis/me", &rehearser, rehearsals.Header, "Staging"); !strings.Contains(w.Body.String(), `"overrides":"narrow"`) {
+		t.Fatal(w.Body.String())
+	}
+}
+
+func TestBuildRefusesRehearsalGatesItCannotEvaluate(t *testing.T) {
+	for name, definition := range map[string]rehearsals.Definition{
+		"an unregistered policy":           {Name: "Staging", Access: rehearsals.Gates{Authorize: "Nobody"}},
+		"an unregistered overrides policy": {Name: "Staging", Overrides: rehearsals.Overrides{Permission: rehearsals.PermissionWiden, Gates: rehearsals.Gates{Authorize: "Nobody"}}},
+		"a gate that is not an expression": {Name: "Staging", Access: rehearsals.Gates{Available: []rehearsals.AvailabilityGate{"Plus"}}},
+		"a gate without availability":      {Name: "Staging", Access: rehearsals.Gates{Available: []rehearsals.AvailabilityGate{availability.AvailableFor("Plus")}}},
+	} {
+		b, err := arc.NewBuilder(arc.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WithRehearsal(definition); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Build(); !errors.Is(err, rehearsals.ErrInvalidDefinition) {
+			t.Fatal(name, err)
+		}
+	}
 }
 
 func TestTheSelectableEndpointConfirmsAndAuditsSelections(t *testing.T) {
@@ -226,7 +286,8 @@ func TestTheSelectableEndpointConfirmsAndAuditsSelections(t *testing.T) {
 		t.Fatal("not mapped while nothing is switchable", w.Code)
 	}
 	audit := &recordedAudit{}
-	a := rehearsalApp(t, arc.Options{Audit: audit, Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true, RehearsalRoles: []string{"Rehearser"}, OverridePermission: rehearsals.PermissionNarrow}}, memory)
+	memory.GrantToUser("ada", "Plus")
+	a := rehearsalApp(t, arc.Options{Audit: audit, Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true}}, memory)
 	if w := send(a, "GET", "/.cratis/rehearsals/selectable?purpose=select", nil); w.Code != 401 {
 		t.Fatal(w.Code)
 	}
@@ -235,8 +296,8 @@ func TestTheSelectableEndpointConfirmsAndAuditsSelections(t *testing.T) {
 	}
 	w := send(a, "GET", "/.cratis/rehearsals/selectable?purpose=select&rehearsal=staging", &rehearser)
 	var selectable rehearsals.SelectableRehearsals
-	if err := json.Unmarshal(w.Body.Bytes(), &selectable); err != nil || w.Code != 200 || strings.Join(selectable.Rehearsals, ",") != "Staging,Trial" ||
-		selectable.OverridePermission != "narrow" || w.Header().Get("Cache-Control") != "no-store, private" {
+	if err := json.Unmarshal(w.Body.Bytes(), &selectable); err != nil || w.Code != 200 || strings.Join(selectable.Rehearsals, ",") != "Staging" ||
+		selectable.OverridePermission != "narrow" || strings.Contains(w.Body.String(), "refusal") || w.Header().Get("Cache-Control") != "no-store, private" {
 		t.Fatal(w.Code, w.Body.String(), w.Header())
 	}
 	other := identity.NewPrincipal(identity.PrincipalData{ID: "bob", AuthenticationType: "test"})
@@ -252,6 +313,13 @@ func TestTheSelectableEndpointConfirmsAndAuditsSelections(t *testing.T) {
 	if audit.records[0].Rehearsal != "staging" || audit.records[0].Detail != "narrow" || audit.records[0].Tenant != "" || audit.records[3].Rehearsal != "" {
 		t.Fatal("only a valid rehearsal name is recorded", audit.records)
 	}
+	if audit.records[0].Refusal != "" || audit.records[1].Refusal != "not-available" || audit.records[3].Refusal != "undeclared" {
+		t.Fatal("a refusal says who to ask", audit.records)
+	}
+	w = send(a, "GET", "/.cratis/rehearsals/selectable?purpose=select&rehearsal=Trial", &rehearser)
+	if !strings.Contains(w.Body.String(), `"refusal":"forbidden"`) || !strings.Contains(w.Body.String(), `"overridePermission":"none"`) {
+		t.Fatal(w.Body.String())
+	}
 }
 
 func TestDiscoveryReportsRehearsalsAndSwitching(t *testing.T) {
@@ -260,7 +328,8 @@ func TestDiscoveryReportsRehearsalsAndSwitching(t *testing.T) {
 	var listed []rehearsals.Model
 	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil || w.Code != 200 || len(listed) != 2 || listed[0].Name != "Staging" ||
 		listed[0].Description != "Against partners' test systems" || strings.Join(listed[0].Grants, ",") != "Preview,Undeclared" ||
-		listed[1].Name != "Trial" || strings.Join(listed[1].Suspends, ",") != "Fleet/Vessels" || !strings.Contains(w.Body.String(), `"suspends":[]`) {
+		listed[1].Name != "Trial" || strings.Join(listed[1].Suspends, ",") != "Fleet/Vessels" || !strings.Contains(w.Body.String(), `"suspends":[]`) ||
+		listed[0].Access != rehearsals.AccessSelectable || !strings.Contains(w.Body.String(), `"access":"selectable"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	w = send(a, "GET", "/.cratis/me", &rehearser, rehearsals.Header, "Staging")
@@ -282,6 +351,10 @@ func TestDiscoveryReportsRehearsalsAndSwitching(t *testing.T) {
 	}
 	if w = send(production, "GET", "/.cratis/rehearsals", nil); w.Code != 401 {
 		t.Fatal("tooling endpoints are protected in production", w.Code)
+	}
+	w = send(production, "GET", "/.cratis/rehearsals", &rehearser)
+	if w.Code != 200 || strings.Count(w.Body.String(), `"access":"forbidden"`) != 2 {
+		t.Fatal("the application lock is closed: ask the application owner", w.Code, w.Body.String())
 	}
 }
 
