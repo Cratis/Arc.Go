@@ -3,7 +3,7 @@ module github.com/cratis/arc.go/integrations/mongodb
 go 1.26
 
 require (
-	github.com/cratis/arc.go v0.5.0
+	github.com/cratis/arc.go v0.6.0
 	github.com/cratis/fundamentals.go v0.3.3
 	go.mongodb.org/mongo-driver/v2 v2.9.1
 )

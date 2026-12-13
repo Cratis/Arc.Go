@@ -17,6 +17,7 @@ import (
 
 	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/auditing"
+	"github.com/cratis/arc.go/authentication"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/concepts"
 	"github.com/cratis/arc.go/identity"
@@ -259,5 +260,64 @@ func TestWorkInARehearsalAppendsToItsEventStore(t *testing.T) {
 			t.Fatal("the merged rehearsal's events reach production", names(production))
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal runs a production host, where a
+// rehearsal without gates can never be selected, and checks that the refusal reaches the audit
+// trail in production's event log.
+func TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal(t *testing.T) {
+	client, store, ctx := clientFor(t, func(registry *chronicle.Registry) {
+		require(t, sdk.RegisterAuditEvents(registry))
+	})
+	audit, err := sdk.NewAudit(client, sdk.Config{Store: store}, auditing.Logging(nil, nil))
+	require(t, err)
+	builder, err := arc.NewBuilder(arc.Options{Namespace: "Trials", Audit: audit, Authentication: []authentication.Handler{authentication.HostPrincipal()},
+		Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true}})
+	require(t, err)
+	require(t, builder.WithRehearsal(rehearsals.Definition{Name: "Trial"}))
+	app, err := builder.Build()
+	require(t, err)
+	require(t, app.Start(ctx))
+	t.Cleanup(func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require(t, app.Shutdown(shutdown))
+	})
+	ada := identity.NewPrincipal(identity.PrincipalData{ID: "ada", Name: "Ada", AuthenticationType: "test"})
+	send := func(path string, headers ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, path, nil).WithContext(identity.WithPrincipal(ctx, ada))
+		for i := 0; i < len(headers); i += 2 {
+			request.Header.Set(headers[i], headers[i+1])
+		}
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, request)
+		return response
+	}
+	if response := send("/.cratis/me", rehearsals.Header, "Trial"); response.Code != http.StatusForbidden || response.Body.String() != `{"refusal":"forbidden"}` {
+		t.Fatal("a rehearsal without gates cannot be selected outside Development", response.Code, response.Body.String())
+	}
+	if response := send("/.cratis/rehearsals/selectable?purpose=revalidate&rehearsal=Trial"); response.Code != http.StatusOK {
+		t.Fatal(response.Code, response.Body.String())
+	}
+
+	production, err := client.EventStore(ctx, store)
+	require(t, err)
+	trail, err := production.EventLog().ReadSource(ctx, "ada", eventsequences.SourceFilter{})
+	require(t, err)
+	want := []string{"RehearsalSelectionRefused", "RehearsalRevalidationRefused"}
+	if len(trail) != len(want) {
+		t.Fatal("each refusal is appended to production's event log", trail)
+	}
+	for i, event := range trail {
+		var refused struct {
+			Rehearsal string `json:"rehearsal"`
+			Refusal   string `json:"refusal"`
+		}
+		require(t, json.Unmarshal(event.Content, &refused))
+		if string(event.Context.EventType.ID) != want[i] || refused.Rehearsal != "Trial" || refused.Refusal != "forbidden" {
+			t.Fatal("the audit event carries the refusal", event.Context.EventType.ID, string(event.Content))
+		}
 	}
 }

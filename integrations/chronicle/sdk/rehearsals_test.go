@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -99,6 +100,12 @@ func TestEveryAuditedActionHasItsEvent(t *testing.T) {
 		event, err := auditEventFor(auditing.Record{Action: action, Tenant: "acme", Rehearsal: "Staging", Detail: "narrow"})
 		if err != nil || fmt.Sprintf("%T", event) != "sdk."+action.String() {
 			t.Fatal(action, event, err)
+		}
+	}
+	for _, action := range []auditing.Action{auditing.RehearsalSelectionRefused, auditing.RehearsalRevalidationRefused} {
+		event, _ := auditEventFor(auditing.Record{Action: action, Rehearsal: "Staging", Refusal: "not-available"})
+		if refusal := reflect.ValueOf(event).FieldByName("Refusal").String(); refusal != "not-available" {
+			t.Fatal(action, "carries the refusal", refusal)
 		}
 	}
 	if _, err := auditEventFor(auditing.Record{Action: auditing.Action(1)}); !errors.Is(err, integration.ErrUnsupported) {
