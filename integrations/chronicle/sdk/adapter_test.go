@@ -15,15 +15,26 @@ import (
 	"github.com/cratis/chronicle.go/serialization"
 )
 
-// Explicit names are first so encoding/json's folded-name fallback takes the
-// wrong field. The SDK plan reserves each exact declared name independently.
+// encoding/json would call UnmarshalJSON, which is not part of the SDK profile,
+// and lose the content. Only the SDK plan decodes the declared fields.
 type namedEvent struct {
-	ExternalID string `json:"NAME"`
+	ExternalID string `json:"external"`
 	Name       string
 }
+
+func (e *namedEvent) UnmarshalJSON([]byte) error {
+	*e = namedEvent{Name: "raw codec"}
+	return nil
+}
+
 type previousNamedEvent struct {
-	ExternalID string `json:"LEGACYNAME"`
+	ExternalID string `json:"legacyExternal"`
 	LegacyName string
+}
+
+func (e *previousNamedEvent) UnmarshalJSON([]byte) error {
+	*e = previousNamedEvent{LegacyName: "raw codec"}
+	return nil
 }
 
 func decoderAdapter(t *testing.T) *adapter {
@@ -92,7 +103,7 @@ func TestReturnedDescriptorUsesFrozenSDKCodec(t *testing.T) {
 func TestReturnedDescriptorPreservesSDKDecodeFailure(t *testing.T) {
 	a := decoderAdapter(t)
 	for _, descriptor := range a.Descriptors() {
-		for _, body := range []string{"null", "[]", `{"NAME":`, `{"NAME":42,"LEGACYNAME":42}`, "{} trailing"} {
+		for _, body := range []string{"null", "[]", `{"external":`, `{"external":42,"legacyExternal":42}`, "{} trailing"} {
 			got, err := descriptor.Decode([]byte(body))
 			if got != nil || !errors.Is(err, chronicle.ErrProtocol) {
 				t.Fatalf("generation %d malformed %q = %+v, %v", descriptor.Identity.Generation, body, got, err)

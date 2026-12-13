@@ -33,7 +33,7 @@ func namedHistory(t *testing.T, a *adapter) eventsequences.History {
 		}
 		history.Events = append(history.Events, events.Appended{Context: events.Context{EventType: d.Ref(), SequenceNumber: events.SequenceNumber(index)}, Content: body,
 			// The exact persisted generation must win, never an alternate/current guess.
-			GenerationalContent: map[events.Generation]json.RawMessage{1: json.RawMessage(`{"LEGACYNAME":"wrong"}`), 2: json.RawMessage(`{"NAME":"wrong"}`)}})
+			GenerationalContent: map[events.Generation]json.RawMessage{1: json.RawMessage(`{"legacyExternal":"wrong"}`), 2: json.RawMessage(`{"external":"wrong"}`)}})
 	}
 	return history
 }
@@ -77,7 +77,7 @@ func TestHistoryRefusesMalformedUnknownAndMismatchedGenerationsWithoutPartialHis
 		body string
 		want error
 	}{
-		{"malformed", events.TypeRef{ID: "named", Generation: 2}, `{"name":"decoded-first","NAME":42}`, chronicle.ErrProtocol},
+		{"malformed", events.TypeRef{ID: "named", Generation: 2}, `{"name":"decoded-first","external":42}`, chronicle.ErrProtocol},
 		{"not an object", events.TypeRef{ID: "named", Generation: 2}, "null", chronicle.ErrProtocol},
 		{"unknown ID", events.TypeRef{ID: "unknown", Generation: 2}, `{}`, integration.ErrUnsupported},
 		{"unknown generation", events.TypeRef{ID: "named", Generation: 3}, `{}`, integration.ErrUnsupported},
@@ -147,7 +147,7 @@ func TestAggregateFoldsSDKDecodedHistoryAndNeverFoldsFailedHistory(t *testing.T)
 			a := decoderAdapter(t)
 			history := namedHistory(t, a)
 			if invalid {
-				history.Events[1].Content = []byte(`{"NAME":42}`)
+				history.Events[1].Content = []byte(`{"external":42}`)
 			}
 			transaction := &decoderTransaction{}
 			builder, err := arc.NewBuilder(arc.Options{})
