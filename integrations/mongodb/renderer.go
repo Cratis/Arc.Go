@@ -14,7 +14,6 @@ import (
 
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/queries"
-	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 	"github.com/cratis/arc.go/validation"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -64,8 +63,8 @@ type Renderer[T any] struct {
 	collection *Collection[T]
 	options    RendererOptions[T]
 	open       func(tenancy.ID) (snapshotCollection, error)
-	// rehearse opens the collection as a rehearsal sees it.
-	rehearse func(context.Context, tenancy.ID, rehearsals.Name) (snapshotCollection, error)
+	// overlay opens the collection as a rehearsal or branch sees it.
+	overlay func(context.Context, tenancy.ID, ReadModelOverlay) (snapshotCollection, error)
 }
 
 // NewRenderer validates/copies options without I/O, goroutines, callbacks or
@@ -96,7 +95,7 @@ func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*
 			return nil, err
 		}
 		return driverCollection{c}, nil
-	}, rehearse: collection.forRehearsal}, nil
+	}, overlay: collection.forOverlay}, nil
 }
 
 // Execute counts authorized rows, sorts/windows on the server, copies bounded
@@ -158,10 +157,10 @@ func (r *Renderer[T]) Execute(ctx context.Context, query Find[T], c queries.Quer
 		return result, err
 	}
 	var collection snapshotCollection
-	if rehearsal := rehearsals.FromContext(ctx); rehearsal.IsProduction() {
+	if overlay := OverlayFrom(ctx); overlay.IsProduction() {
 		collection, err = r.open(c.Tenant())
 	} else {
-		collection, err = r.rehearse(ctx, c.Tenant(), rehearsal.Name())
+		collection, err = r.overlay(ctx, c.Tenant(), overlay)
 	}
 	if err != nil {
 		return result, err

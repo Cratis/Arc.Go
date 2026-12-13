@@ -6,11 +6,12 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/cratis/arc.go/observable"
 	"github.com/cratis/arc.go/queries"
-	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -42,6 +43,31 @@ func Observe[T any](watcher *Watcher, collection *Collection[T], selection Find[
 		return nil, err
 	}
 	return &findSource[T]{watcher, collection, filter}, nil
+}
+
+// observed returns the collections, per database, whose changes change what a query in ctx
+// reads: the collection itself and, through an overlay, each layer's documents in the same
+// database and the instances each layer removed, which Chronicle keeps in an event store
+// database, as Arc .NET's ObservedCollections.
+func (source *findSource[T]) observed(ctx context.Context, tenant tenancy.ID, database string) (map[string]map[string]bool, error) {
+	name := source.collection.options.Name
+	observed := map[string]map[string]bool{database: {name: true}}
+	for _, layer := range OverlayFrom(ctx).layers {
+		layered := name + LayerSeparator + layer.suffix()
+		if !validCollection(database, layered) {
+			return nil, ErrConfiguration
+		}
+		observed[database][layered] = true
+		tombstones, collection, err := tombstoneLocation(source.collection.options.Database, tenant, layer)
+		if err != nil {
+			return nil, err
+		}
+		if observed[tombstones] == nil {
+			observed[tombstones] = map[string]bool{}
+		}
+		observed[tombstones][collection] = true
+	}
+	return observed, nil
 }
 
 type findStream[T any] struct {
@@ -87,13 +113,9 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		return nil, ErrConfiguration
 	}
 	key := queryKey{database, source.collection.options.Name, name}
-	// In a rehearsal, a change to its own documents changes what the query reads.
-	layer := ""
-	if rehearsal := rehearsals.FromContext(ctx); !rehearsal.IsProduction() {
-		layer = RehearsalCollectionName(source.collection.options.Name, rehearsal.Name())
-		if !validCollection(database, layer) {
-			return nil, ErrConfiguration
-		}
+	observed, err := source.observed(ctx, tenant, database)
+	if err != nil {
+		return nil, err
 	}
 	w := source.watcher
 	w.mu.Lock()
@@ -115,41 +137,42 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		w.mu.Unlock()
 		return nil, ErrLimit
 	}
-	d := w.databases[database]
-	if d != nil && d.failure != nil {
-		select {
-		case <-d.done:
-			if d.cleanupErr == nil {
-				delete(w.databases, database)
-				d = nil
+	// The read-model database first, then those of the overlay's tombstones.
+	names := []string{database}
+	for _, name := range slices.Sorted(maps.Keys(observed)) {
+		if name != database {
+			names = append(names, name)
+		}
+	}
+	var watches, started []*databaseWatch
+	for _, name := range names {
+		d, start, err := w.databaseFor(name)
+		if err != nil {
+			// Nothing has started or subscribed to the readers this call created.
+			for _, d := range started {
+				delete(w.databases, d.name)
+				d.cancel()
 			}
-		default:
-		}
-		if d != nil {
 			w.mu.Unlock()
-			return nil, errors.Join(ErrResnapshotRequired, observable.ErrJoinPending)
+			return nil, err
+		}
+		watches = append(watches, d)
+		if start {
+			started = append(started, d)
 		}
 	}
-	start := d == nil
-	if start {
-		if len(w.databases) >= w.options.MaxDatabases {
-			w.mu.Unlock()
-			return nil, ErrLimit
-		}
-		work, cancel := context.WithCancel(w.lifetime)
-		d = &databaseWatch{name: database, ctx: work, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), subs: make(map[*watchSubscriber]struct{})}
-		w.databases[database] = d
-	}
-	sub := &watchSubscriber{database: d, key: key, layer: layer, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{})}
+	sub := &watchSubscriber{watches: watches, key: key, observed: observed, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{})}
 	w.subscribers[sub] = struct{}{}
-	d.subs[sub] = struct{}{}
-	if d.live {
+	for _, d := range watches {
+		d.subs[sub] = struct{}{}
+	}
+	if sub.live() {
 		w.enqueue(sub)
 	}
 	w.mu.Unlock()
 	// Registration precedes both startup and initial handoff. A concurrent Close
 	// can cancel this work before it starts, but still retains its done handle.
-	if start {
+	for _, d := range started {
 		go w.readDatabase(d)
 	}
 	stream := &findStream[T]{source: source, sub: sub, subscriptionDone: ctx.Done()}
@@ -157,13 +180,15 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		stream.subscriptionDeadline = deadline.UTC()
 		stream.subscriptionHasDeadline = true
 	}
-	select {
-	case <-d.ready:
-	case <-ctx.Done():
-		w.mu.Lock()
-		w.stopSubscriber(sub, stream.subscriptionError())
-		w.mu.Unlock()
-		return stream, ctx.Err()
+	for _, d := range watches {
+		select {
+		case <-d.ready:
+		case <-ctx.Done():
+			w.mu.Lock()
+			w.stopSubscriber(sub, stream.subscriptionError())
+			w.mu.Unlock()
+			return stream, ctx.Err()
+		}
 	}
 	w.mu.Lock()
 	err = errors.Join(sub.failure, ctx.Err())
@@ -245,7 +270,9 @@ func (s *findStream[T]) Close(ctx context.Context) error {
 	w.mu.Lock()
 	if !sub.removed {
 		delete(w.subscribers, sub)
-		delete(sub.database.subs, sub)
+		for _, d := range sub.watches {
+			delete(d.subs, sub)
+		}
 		sub.removed = true
 	}
 	s.subscriptionDone = nil

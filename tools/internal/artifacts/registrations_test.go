@@ -267,7 +267,7 @@ var _ fake.Result
 	for i, name := range names {
 		patterns[i] = "./" + name
 	}
-	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Dir: dir, Mode: packages.NeedName | packages.NeedFiles | packages.NeedModule | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps | packages.NeedTypesSizes}, patterns...)
+	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Dir: dir, Mode: packages.NeedName | packages.NeedFiles | packages.NeedModule | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps | packages.NeedTypesSizes, ParseFile: standardLibrarySourceParser(standardLibraryRoot(t.Context(), dir))}, patterns...)
 	if err != nil {
 		t.Fatal(err)
 	}

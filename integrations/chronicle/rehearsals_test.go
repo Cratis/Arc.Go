@@ -132,10 +132,78 @@ func TestReactorCommandsRunInTheRehearsalOfTheirDelivery(t *testing.T) {
 	if len(f.coordinates) != 3 || f.coordinates[0].Namespace != "acme~staging" || f.coordinates[1].Namespace != "acme~retired" || f.coordinates[2].Namespace != "acme" {
 		t.Fatal(f.coordinates)
 	}
+	// A delivery in a branch runs its commands in the branch, and in its rehearsal.
 	for _, branch := range []c.Namespace{"acme~staging~abcdefghij", "acme~main~abcdefghij"} {
-		var failure *c.CommandFailure
-		if err := bridge.Execute(t.Context(), in(branch), Change{ID: "source"}); !errors.As(err, &failure) || len(f.coordinates) != 3 {
-			t.Fatal("commands from a branch are refused, never appended outside it", branch, err)
+		must(t, bridge.Execute(inherited, in(branch), Change{ID: "source"}))
+		if last := f.coordinates[len(f.coordinates)-1]; last.Namespace != branch {
+			t.Fatal("commands from a branch append to the branch", branch, f.coordinates)
+		}
+	}
+	if len(runs) != 5 || runs[3].rehearsal != "Staging" || runs[4].rehearsal != "" {
+		t.Fatal(runs)
+	}
+}
+
+func TestBranchNamespacesFollowChronicle(t *testing.T) {
+	for namespace, want := range map[c.Namespace]bool{
+		"acme": false, "acme~staging": false, "acme~main~abcdefghij": true, "acme~staging~abcdefghij": true,
+		"acme~~abcdefghij": false, "acme~main~": false, "acme~a~b~c": false,
+	} {
+		if c.IsBranchNamespace(namespace) != want {
+			t.Fatal(namespace)
+		}
+	}
+	if _, err := c.EnterBranch(t.Context(), nil, "acme~staging"); !errors.Is(err, c.ErrInvalid) {
+		t.Fatal("only a branch's namespace can be entered", err)
+	}
+	if _, ok := c.BranchFrom(t.Context()); ok {
+		t.Fatal("work runs in no branch unless it enters one")
+	}
+}
+
+func TestCommandsInABranchAppendToIt(t *testing.T) {
+	f := &routedFactory{fakeFactory: fakeFactory{result: c.CommitResult{Report: committed()}}}
+	builder, _ := setup(t, &f.fakeFactory)
+	integration, err := c.New(c.Options{StoreResolver: func(context.Context, commands.CommandContext) (c.Coordinates, error) {
+		return c.Coordinates{Store: "test", Namespace: "Default"}, nil
+	}, Transactions: f, Events: catalog{}})
+	must(t, err)
+	must(t, integration.Install(builder))
+	must(t, builder.WithRehearsal(rehearsals.Definition{Name: "Staging"}))
+	var seen []rehearsals.Name
+	must(t, commands.Register[Change](builder, commands.Handle(func(_ Change, ctx context.Context) (Changed, error) {
+		seen = append(seen, rehearsals.FromContext(ctx).Name())
+		return Changed{Name: "changed"}, nil
+	}), commands.WithNoResponse[Change]()))
+	app := start(t, builder)
+
+	ofProduction, err := c.EnterBranch(t.Context(), app.Rehearsals(), "Default~main~abcdefghij")
+	must(t, err)
+	ofStaging, err := c.EnterBranch(t.Context(), app.Rehearsals(), "Default~staging~abcdefghij")
+	must(t, err)
+	for _, ctx := range []context.Context{ofProduction, ofStaging} {
+		if result, err := app.Commands().Execute(ctx, Change{ID: "source"}); err != nil || !result.IsSuccess() {
+			t.Fatal(result.Details(), err)
+		}
+	}
+	if len(f.coordinates) != 2 || f.coordinates[0].Namespace != "Default~main~abcdefghij" || f.coordinates[1].Namespace != "Default~staging~abcdefghij" ||
+		seen[0] != "" || seen[1] != "Staging" {
+		t.Fatal("a command in a branch appends to it, in the branch's rehearsal", f.coordinates, seen)
+	}
+	if got := c.CurrentNamespace(ofStaging, "Default"); got != "Default~staging~abcdefghij" {
+		t.Fatal(got)
+	}
+	if got := c.CurrentNamespace(ofStaging, "acme"); got != "acme~staging" {
+		t.Fatal("another tenant's namespace is not the branch's", got)
+	}
+
+	// Work never lands in another tenant's branch, nor in a branch of a rehearsal it left.
+	ofAcme, err := c.EnterBranch(t.Context(), app.Rehearsals(), "acme~main~abcdefghij")
+	must(t, err)
+	left := rehearsals.WithContext(ofStaging, rehearsals.Context{})
+	for _, ctx := range []context.Context{ofAcme, left} {
+		if result, _ := app.Commands().Execute(ctx, Change{ID: "source"}); result.IsSuccess() || len(f.coordinates) != 2 {
+			t.Fatal("the branch must belong to the work's namespace and rehearsal", result.Details(), f.coordinates)
 		}
 	}
 }

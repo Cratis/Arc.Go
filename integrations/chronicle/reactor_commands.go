@@ -94,8 +94,8 @@ func (e *CommandFailure) Unwrap() error { return e.Cause }
 //
 // A delivery in a rehearsal's namespace runs its commands in that rehearsal, for the tenant
 // of the production namespace, so they resolve the rehearsal's configuration and append to its
-// event store. Commands from a delivery in a branch are refused with ErrMismatch: they would
-// otherwise append outside the branch.
+// event store. A delivery in a branch, which Chronicle makes only to reactors that opted in for
+// the branch's name, runs its commands in the branch (see EnterBranch), so they append to it.
 func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values ...any) error {
 	if r == nil || ctx == nil || delivery.Coordinates.Store != r.options.Store || delivery.Coordinates.Namespace == "" || delivery.Correlation == (correlation.ID{}) || delivery.ID == "" {
 		return ErrMismatch
@@ -129,7 +129,13 @@ func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values
 			return err
 		}
 	}
-	ctx = EnterRehearsalOf(ctx, declared, delivery.Coordinates.Namespace)
+	if IsBranchNamespace(delivery.Coordinates.Namespace) {
+		if ctx, err = EnterBranch(ctx, declared, delivery.Coordinates.Namespace); err != nil {
+			return err
+		}
+	} else {
+		ctx = EnterRehearsalOf(ctx, declared, delivery.Coordinates.Namespace)
+	}
 	ctx = identity.WithPrincipal(ctx, r.principal)
 	ctx = tenancy.WithTenant(ctx, tenant)
 	ctx = correlation.WithID(ctx, delivery.Correlation)

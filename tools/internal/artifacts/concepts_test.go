@@ -18,7 +18,7 @@ import (
 // Load the actual pinned dependency corpus; do not vendor an independently
 // evolving recognizer or execute its panic-bearing application declarations.
 func TestConceptProjectionUsesTheSharedDeclarationCorpus(t *testing.T) {
-	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps}, "github.com/cratis/fundamentals.go/concepts/internal/corpus")
+	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps, ParseFile: standardLibrarySourceParser(standardLibraryRoot(t.Context(), ""))}, "github.com/cratis/fundamentals.go/concepts/internal/corpus")
 	if err != nil || len(loaded) != 1 || len(loaded[0].Errors) != 0 {
 		t.Fatal(loaded, err)
 	}

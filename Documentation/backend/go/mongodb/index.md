@@ -193,7 +193,7 @@ does not repeat that failed driver effect. See the
 [observation ownership reference](https://github.com/Cratis/Arc.Go/blob/develop/integrations/mongodb/README.md#database-invalidation-sources)
 for all bounds and C# differences.
 
-## Read in a rehearsal
+## Read in a rehearsal or a branch
 
 A query that runs in a [rehearsal](../rehearsals/index.md) reads the collection as the rehearsal sees it, without any change to the query. Chronicle writes what a rehearsal changes beside production's documents, and the renderer overlays it:
 
@@ -205,9 +205,29 @@ A query that runs in a [rehearsal](../rehearsals/index.md) reads the collection 
 
 The rows are production's, less those the rehearsal removed, with the rehearsal's documents shadowing production's for the same `_id`. The query's filter, row filter, sort, paging and total apply to the overlaid collection in one aggregation, so a document the rehearsal changed is filtered on what the rehearsal has. A removed key matches the `_id` both as text and as the identifier type it parses into, such as an integer or a `concepts.UUID`. A rehearsal that has changed nothing reads production.
 
-An observation in a rehearsal also refetches when the rehearsal's own collection changes. A removal recorded only as a tombstone, of a document that exists only in production, reaches an open observation with the next change to either collection: the watcher does not watch the rehearsal's event store database.
+An observation in a rehearsal also refetches when the rehearsal's own collection or its tombstones change, so a removal recorded only as a tombstone, of a document that exists only in production, reaches an open observation at once. The watcher shares one change stream per database, so the rehearsal's event store database is read by one more cursor, which counts against `MaxDatabases`. Dropping or renaming a collection in it, or dropping it, as merging the rehearsal does, ends the observation with `ErrResnapshotRequired`, like a coordinate change in the read-model database.
 
-`mongodb.RehearsalCollectionName` and `mongodb.TombstoneDatabaseName` return the physical names. The base database must be the Chronicle event store name for the tombstones to be found.
+### Read a branch
+
+A [branch](../chronicle/index.md#work-in-a-branch) is never entered by a request. To query its read models, enter its overlay on the context the query runs with:
+
+```go
+branch, found, err := simulations.Get(ctx, "Simulation", id)
+ctx = mongodb.WithOverlay(ctx, mongodb.BranchOverlay(branch.ReadModelOverlay()))
+```
+
+`mongodb.BranchOverlay(branchID, rehearsal, forkPoint)` takes the branch's identifier, the rehearsal it was started from (empty for production) and its fork point, which the Chronicle integration's `Branch.ReadModelOverlay()` returns in that order. An entered overlay takes precedence over the rehearsal the work runs in; `mongodb.OverlayFrom(ctx)` returns the overlay a query reads through. Snapshots and observations read the branch the same way:
+
+| Branch of | What the query sees |
+| --- | --- |
+| Production | Production as it was at the fork point: only documents whose `__lastHandledEventSequenceNumber` is at or before it, or that have none, less what the branch removed, with the branch's documents in `{collection}~{branch}` on top. Chronicle copies the old version of a document production changes after the fork into the branch. |
+| A rehearsal | The rehearsal as it is now: production less what the rehearsal or the branch removed, the rehearsal's documents less what the branch removed, and the branch's documents in `{collection}~{rehearsal}~{branch}` on top. |
+
+A branch keeps what it removed in `branch-tombstones~{branch}` of its origin's event store database: `{database}+es+{namespace}` for a branch of production and `{database}+es+{namespace}~{rehearsal}` for a branch of a rehearsal, keyed by `{branch}` or `{rehearsal}~{branch}`. `{branch}` is ten characters of lowercase base32 of the SHA-256 of the identifier, which `mongodb.BranchSuffix` derives.
+
+`mongodb.RehearsalCollectionName` and `mongodb.TombstoneDatabaseName` return the physical names of a rehearsal. The base database must be the Chronicle event store name for the tombstones to be found.
+
+The replica-set tests `TestLiveBranchOfProductionReadsProductionAtItsForkPoint` and `TestLiveBranchOfARehearsalReadsTheRehearsalLive` lay the documents and tombstones out as `cratis/chronicle:19.243.0-development` writes them, and `TestLiveObservationThroughAnOverlayFollowsItsTombstones` records a removal only as a tombstone and expects the open observation to refetch.
 
 ## Chronicle-owned boundaries
 

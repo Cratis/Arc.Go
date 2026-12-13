@@ -1,7 +1,7 @@
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/cratis/arc.go v0.5.0 h1:9+sIMaJjDwC2xEURVPNL1EqWOQt5T/XSyyKTFuNTjMU=
-github.com/cratis/arc.go v0.5.0/go.mod h1:zUulCZjYBp5Ulg3gvc+phOuEXbH8d7XiuWD8HnGdoD0=
+github.com/cratis/arc.go v0.6.0 h1:tg6CeU/W+cBTgbWg/H5LwufvZdE76nrRNewXBRQ6SnQ=
+github.com/cratis/arc.go v0.6.0/go.mod h1:zUulCZjYBp5Ulg3gvc+phOuEXbH8d7XiuWD8HnGdoD0=
 github.com/cratis/fundamentals.go v0.3.3 h1:e/ysxXvOlbDzlOEpixMcoctIzYlYJOpCC0jOxv9moDQ=
 github.com/cratis/fundamentals.go v0.3.3/go.mod h1:upTRXscJLeH63NqzzY51bPvvsgjtDpfug6a6VAaT2fI=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=

@@ -158,6 +158,7 @@ func Generate(ctx context.Context, config Config) error {
 	load.Mode = packages.NeedName | packages.NeedFiles | packages.NeedModule | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports | packages.NeedTypesSizes
 	if typescript || openAPIOut || screenplayOut {
 		load.Mode |= packages.NeedDeps
+		load.ParseFile = standardLibrarySourceParser(standardLibraryRoot(ctx, config.Dir))
 	}
 	loaded, err := packages.Load(load, patterns...)
 	if err != nil {

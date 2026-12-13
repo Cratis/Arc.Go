@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -83,9 +84,13 @@ func TestReactorsEnterTheRehearsalOfTheirEvent(t *testing.T) {
 		{events.Context{Namespace: "acme~main~abcdefghij", Branch: &branches.Reference{}}, ""},
 		{events.Context{Namespace: "acme"}, ""},
 	} {
-		current := rehearsals.FromContext(EnterRehearsal(inherited, declared, c.event))
+		entered := EnterRehearsal(inherited, declared, c.event)
+		current := rehearsals.FromContext(entered)
 		if current.Name() != c.want || c.want != "" && current.Rehearsal.Description != "Against partners' test systems" {
 			t.Fatal(c.event, current)
+		}
+		if branch, inBranch := integration.BranchFrom(entered); inBranch != (c.event.Branch != nil) || inBranch && string(branch) != string(c.event.Namespace) {
+			t.Fatal("an event in a branch runs in the branch", c.event, branch)
 		}
 	}
 }
@@ -99,6 +104,12 @@ func TestEveryAuditedActionHasItsEvent(t *testing.T) {
 		event, err := auditEventFor(auditing.Record{Action: action, Tenant: "acme", Rehearsal: "Staging", Detail: "narrow"})
 		if err != nil || fmt.Sprintf("%T", event) != "sdk."+action.String() {
 			t.Fatal(action, event, err)
+		}
+	}
+	for _, action := range []auditing.Action{auditing.RehearsalSelectionRefused, auditing.RehearsalRevalidationRefused} {
+		event, _ := auditEventFor(auditing.Record{Action: action, Rehearsal: "Staging", Refusal: "not-available"})
+		if refusal := reflect.ValueOf(event).FieldByName("Refusal").String(); refusal != "not-available" {
+			t.Fatal(action, "carries the refusal", refusal)
 		}
 	}
 	if _, err := auditEventFor(auditing.Record{Action: auditing.Action(1)}); !errors.Is(err, integration.ErrUnsupported) {

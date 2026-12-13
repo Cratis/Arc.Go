@@ -29,10 +29,17 @@ type Rehearsal struct {
 // handler: what it resolves per rehearsal, such as arc.PerRehearsal instances and the
 // rehearsal's configuration, then resolves the rehearsal's. A rehearsal the application no
 // longer declares still runs as that rehearsal, with production's configuration. An event in
-// production or a branch of production runs in production. Arc commands returned to
-// integration.ReactorCommands enter the rehearsal themselves.
+// production or a branch of production runs in production. An event in a branch, delivered only
+// to reactors that opted in for the branch's name, also runs in the branch (see
+// integration.EnterBranch), so Arc commands executed with ctx append to it. Arc commands returned
+// to integration.ReactorCommands enter the rehearsal and branch themselves.
 func EnterRehearsal(ctx context.Context, declared *rehearsals.Set, event events.Context) context.Context {
 	namespace := integration.Namespace(event.Namespace)
+	if integration.IsBranchNamespace(namespace) {
+		if inBranch, err := integration.EnterBranch(ctx, declared, namespace); err == nil {
+			return inBranch
+		}
+	}
 	if _, ok := integration.RehearsalOf(namespace); !ok && event.Rehearsal != "" && event.Branch == nil {
 		// A context without its namespace still names the rehearsal it was appended in.
 		namespace = integration.RehearsalNamespace(integration.ProductionNamespaceOf(namespace), rehearsals.Name(event.Rehearsal))

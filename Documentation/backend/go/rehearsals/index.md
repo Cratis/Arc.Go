@@ -152,11 +152,13 @@ With the Chronicle integration, `sdk.NewAudit` also appends each action as an ev
 
 ## Rehearsal data
 
-A rehearsal has data of its own. With the [Chronicle integration](../chronicle/index.md#work-in-a-rehearsal), a command in a rehearsal appends to the rehearsal's event store, and a reactor delivery in a rehearsal runs its work in that rehearsal. With [MongoDB](../mongodb/index.md#read-in-a-rehearsal), a query in a rehearsal reads production's read models overlaid with what the rehearsal changed.
+A rehearsal has data of its own. With the [Chronicle integration](../chronicle/index.md#work-in-a-rehearsal), a command in a rehearsal appends to the rehearsal's event store, and a reactor delivery in a rehearsal runs its work in that rehearsal. With [MongoDB](../mongodb/index.md#read-in-a-rehearsal-or-a-branch), a query in a rehearsal reads production's read models overlaid with what the rehearsal changed.
+
+The application can also start [branches](../chronicle/index.md#work-in-a-branch), temporary forks for long-running processes and simulations. A branch started while the work runs in a rehearsal is a branch of that rehearsal.
 
 ## What Arc.Go does not do yet
 
 - Arc.Go has no AuthProxy forwarded identity proof, so it cannot trust what AuthProxy writes under the proof. Behind AuthProxy, the application lock and the policy are evaluated per request, exactly as for a direct caller, and `x-cratis-availability-override-permission` is never read.
-- Branches are not selectable, as everywhere: `x-cratis-branch` is never read.
+- Branches are not selectable, as everywhere: `x-cratis-branch` is never read. The application enters a branch itself.
 
 See [parity](../../../parity.md) for the full comparison with Arc for .NET.

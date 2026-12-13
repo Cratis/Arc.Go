@@ -102,12 +102,10 @@ func auditEventFor(record auditing.Record) (any, error) {
 	switch record.Action {
 	case auditing.RehearsalSelectionConfirmed:
 		return RehearsalSelectionConfirmed{record.Tenant, record.Rehearsal, record.Detail}, nil
-	// The integration pins a released Arc.Go whose auditing.Record has no refusal yet, so the
-	// refusal is appended empty until it moves to the release that carries it.
 	case auditing.RehearsalSelectionRefused:
-		return RehearsalSelectionRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail}, nil
+		return RehearsalSelectionRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}, nil
 	case auditing.RehearsalRevalidationRefused:
-		return RehearsalRevalidationRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail}, nil
+		return RehearsalRevalidationRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}, nil
 	case auditing.TenantSelectionConfirmed:
 		return TenantSelectionConfirmed{record.Tenant, record.Rehearsal, record.Detail}, nil
 	case auditing.TenantSelectionRefused:

@@ -5,6 +5,7 @@ package correlation_test
 
 import (
 	"context"
+	"runtime"
 	"testing"
 
 	"github.com/cratis/arc.go/concepts"
@@ -72,8 +73,14 @@ func TestSharedCorrelationNilContextPanics(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
-				if recover() == nil {
+				recovered := recover()
+				if recovered == nil {
 					t.Fatal("nil context did not panic")
+				}
+				// A runtime error here is a recovered memory fault, which aborts
+				// the process on some Windows hosts (golang/go#81238).
+				if _, fault := recovered.(runtime.Error); fault {
+					t.Fatalf("nil context panicked through a runtime fault: %v", recovered)
 				}
 			}()
 			invoke()
