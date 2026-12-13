@@ -28,8 +28,6 @@ import (
 	"github.com/cratis/chronicle.go/branches"
 	"github.com/cratis/chronicle.go/events"
 	"github.com/cratis/chronicle.go/eventsequences"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // branchedApplication runs a Development host, so the rehearsal header is accepted as sent, with
@@ -78,6 +76,23 @@ func booked(t *testing.T, ctx context.Context, handle *chronicle.EventStore, sou
 		names = append(names, trial.Name)
 	}
 	return names
+}
+
+// appendedIn lists, for each event a handle's event log holds for a source and in order, the
+// branch it was appended in as "{name}/{id}", or "" for an event appended outside a branch.
+func appendedIn(t *testing.T, ctx context.Context, handle *chronicle.EventStore, source events.SourceID) []string {
+	t.Helper()
+	appended, err := handle.EventLog().ReadSource(ctx, source, eventsequences.SourceFilter{})
+	require(t, err)
+	branchesOf := []string{}
+	for _, event := range appended {
+		branch := ""
+		if reference := event.Context.Branch; reference != nil {
+			branch = string(reference.Name) + "/" + string(reference.ID)
+		}
+		branchesOf = append(branchesOf, branch)
+	}
+	return branchesOf
 }
 
 // branchSuffix derives a branch's suffix as Chronicle does: the first ten characters of the
@@ -162,6 +177,9 @@ func TestBranchesThroughArc(t *testing.T) {
 	if got := booked(t, ctx, store, "simulated"); !slices.Equal(got, []string{"before", "simulated"}) {
 		t.Fatal("work in the branch appends to the branch", got)
 	}
+	if got := appendedIn(t, ctx, store, "simulated"); !slices.Equal(got, []string{"", "Simulation/" + string(id)}) {
+		t.Fatal("the branch's own events carry the branch, production's events read through it carry none", got)
+	}
 
 	renewed, err := simulation.Renew(ctx)
 	require(t, err)
@@ -219,6 +237,9 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 	if got := booked(t, ctx, store, "trial"); !slices.Equal(got, []string{"branched"}) {
 		t.Fatal("work in the branch appends to the branch", got)
 	}
+	if got := appendedIn(t, ctx, store, "trial"); !slices.Equal(got, []string{"Trial/" + string(id)}) {
+		t.Fatal("the branch's own events carry the branch", got)
+	}
 	rehearsal, err := production.Branches().ForRehearsal(ctx, "Staging")
 	require(t, err)
 	if got := booked(t, ctx, rehearsal, "trial"); len(got) != 0 {
@@ -232,14 +253,7 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 		t.Fatal("a rehearsal registered without merging cannot be merged")
 	}
 
-	// Kernels before 19.242.1 stall discarding a branch while its observers catch up.
-	discarding, cancel := context.WithTimeout(ctx, 15*time.Second)
-	discarded, err := trial.Discard(discarding)
-	cancel()
-	var envelope *chronicle.EnvelopeError
-	if err != nil && (errors.As(err, &envelope) || status.Code(err) == codes.DeadlineExceeded) {
-		knownKernelDefectObserved(t, chronicle6811, err)
-	}
+	discarded, err := trial.Discard(ctx)
 	require(t, err)
 	if discarded.Status() != branches.Discarded {
 		t.Fatal("discarding ends the branch", discarded.Status())
