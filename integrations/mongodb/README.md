@@ -255,6 +255,13 @@ or resolved tenant databases do not. There is no global registry or client cache
 Without Arc query metadata, direct Open uses NotSet and an unnamed query key.
 Database selection is not tenant membership authorization.
 
+Through a rehearsal's or branch's overlay (`OverlayFrom`), a subscriber also
+observes each layer's collection in the same database and the tombstone
+collection of each layer in its event store database, such as
+`Library+es+Default~staging`. It then holds one shared reader per database, every
+one counting against `MaxDatabases`; its initial instruction waits until all of
+them are established, and the loss of any one ends it with `ErrResnapshotRequired`.
+
 A stream retains only Open's cancellation channel and copied deadline, not the
 performer's context, query metadata or custom cancellation cause. When it first
 observes that channel closed, it records `context.DeadlineExceeded` at or after

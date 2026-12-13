@@ -84,9 +84,13 @@ func TestReactorsEnterTheRehearsalOfTheirEvent(t *testing.T) {
 		{events.Context{Namespace: "acme~main~abcdefghij", Branch: &branches.Reference{}}, ""},
 		{events.Context{Namespace: "acme"}, ""},
 	} {
-		current := rehearsals.FromContext(EnterRehearsal(inherited, declared, c.event))
+		entered := EnterRehearsal(inherited, declared, c.event)
+		current := rehearsals.FromContext(entered)
 		if current.Name() != c.want || c.want != "" && current.Rehearsal.Description != "Against partners' test systems" {
 			t.Fatal(c.event, current)
+		}
+		if branch, inBranch := integration.BranchFrom(entered); inBranch != (c.event.Branch != nil) || inBranch && string(branch) != string(c.event.Namespace) {
+			t.Fatal("an event in a branch runs in the branch", c.event, branch)
 		}
 	}
 }

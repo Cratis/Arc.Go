@@ -73,9 +73,12 @@ type databaseWatch struct {
 type queryKey struct{ database, collection, name string }
 
 type watchSubscriber struct {
-	database *databaseWatch
-	key      queryKey
-	layer    string // the rehearsal's collection, when the query runs in one
+	// watches are the shared readers of every database the subscriber observes: the read-model
+	// database first, then, through an overlay, the event store databases of its tombstones.
+	watches []*databaseWatch
+	key     queryKey
+	// observed holds, per database, the collections whose changes change what the query reads.
+	observed map[string]map[string]bool
 	markers  chan struct{}
 	terminal chan struct{}
 	failure  error
@@ -123,6 +126,46 @@ func NewWatcher(lifetime context.Context, client *mongo.Client, config WatcherOp
 		return driverCursor{cursor}, err
 	}
 	return w, nil
+}
+
+// live requires w.mu: the subscriber's initial marker waits for every one of its readers.
+func (s *watchSubscriber) live() bool {
+	for _, d := range s.watches {
+		if !d.live {
+			return false
+		}
+	}
+	return true
+}
+
+// databaseFor requires w.mu. It returns the shared reader of a database, creating an unstarted
+// one when there is none; the caller starts it after registering its subscriber. A failed reader
+// is replaced only after its cursor cleanup joined.
+func (w *Watcher) databaseFor(database string) (*databaseWatch, bool, error) {
+	d := w.databases[database]
+	if d != nil && d.failure != nil {
+		select {
+		case <-d.done:
+			if d.cleanupErr == nil {
+				delete(w.databases, database)
+				d = nil
+			}
+		default:
+		}
+		if d != nil {
+			return nil, false, errors.Join(ErrResnapshotRequired, observable.ErrJoinPending)
+		}
+	}
+	if d != nil {
+		return d, false, nil
+	}
+	if len(w.databases) >= w.options.MaxDatabases {
+		return nil, false, ErrLimit
+	}
+	work, cancel := context.WithCancel(w.lifetime)
+	d = &databaseWatch{name: database, ctx: work, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), subs: make(map[*watchSubscriber]struct{})}
+	w.databases[database] = d
+	return d, true, nil
 }
 
 // stopSubscriber requires w.mu. Terminal states discard all queued markers.
@@ -209,7 +252,9 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 	if d.ctx.Err() == nil && d.failure == nil {
 		d.live = true
 		for s := range d.subs {
-			w.enqueue(s)
+			if s.live() {
+				w.enqueue(s)
+			}
 		}
 	}
 	close(d.ready)
@@ -235,7 +280,7 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		}
 		w.mu.Lock()
 		for s := range d.subs {
-			if event.database == d.name && (event.collection == s.key.collection || s.layer != "" && event.collection == s.layer) {
+			if event.database == d.name && s.observed[d.name][event.collection] {
 				w.enqueue(s)
 			}
 		}
@@ -344,7 +389,9 @@ func (w *Watcher) Close(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	for s := range w.subscribers {
-		delete(s.database.subs, s)
+		for _, d := range s.watches {
+			delete(d.subs, s)
+		}
 		s.removed = true
 		delete(w.subscribers, s)
 	}

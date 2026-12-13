@@ -28,9 +28,13 @@ func RehearsalNamespace(production Namespace, rehearsal rehearsals.Name) Namespa
 }
 
 // CurrentNamespace returns the namespace work in ctx addresses for a production namespace: the
-// rehearsal's when the work runs in one, so a query reads the rehearsal's read models over
-// production's and an append lands in the rehearsal's event store.
+// branch's when the work runs in a branch of it (see EnterBranch), otherwise the rehearsal's
+// when the work runs in one, so a query reads the branch's or rehearsal's read models over its
+// origin's and an append lands in its event store.
 func CurrentNamespace(ctx context.Context, production Namespace) Namespace {
+	if branch, ok := BranchFrom(ctx); ok && ProductionNamespaceOf(branch) == production {
+		return branch
+	}
 	return RehearsalNamespace(production, rehearsals.FromContext(ctx).Name())
 }
 
@@ -72,10 +76,13 @@ func EnterRehearsalOf(ctx context.Context, declared *rehearsals.Set, namespace N
 	return rehearsals.WithContext(ctx, rehearsals.Context{Rehearsal: definition, Trust: rehearsals.TrustScope})
 }
 
-// withRehearsal routes production coordinates to the rehearsal the work runs in. A store
-// resolver selects production; a namespace that already names a rehearsal or branch while
-// the work runs in a rehearsal is refused, so work never lands in another rehearsal.
+// withRehearsal routes production coordinates to the branch or rehearsal the work runs in. A
+// store resolver selects production; a namespace that already names a rehearsal or branch while
+// the work runs in a rehearsal or branch is refused, so work never lands in another rehearsal.
 func withRehearsal(ctx context.Context, coordinates Coordinates) (Coordinates, error) {
+	if branch, ok := BranchFrom(ctx); ok {
+		return withBranch(ctx, branch, coordinates)
+	}
 	rehearsal := rehearsals.FromContext(ctx)
 	if rehearsal.IsProduction() {
 		return coordinates, nil
