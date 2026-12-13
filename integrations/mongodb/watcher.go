@@ -75,6 +75,7 @@ type queryKey struct{ database, collection, name string }
 type watchSubscriber struct {
 	database *databaseWatch
 	key      queryKey
+	layer    string // the rehearsal's collection, when the query runs in one
 	markers  chan struct{}
 	terminal chan struct{}
 	failure  error
@@ -234,7 +235,7 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		}
 		w.mu.Lock()
 		for s := range d.subs {
-			if event.database == d.name && event.collection == s.key.collection {
+			if event.database == d.name && (event.collection == s.key.collection || s.layer != "" && event.collection == s.layer) {
 				w.enqueue(s)
 			}
 		}

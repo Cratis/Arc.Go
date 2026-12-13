@@ -5,13 +5,16 @@ package sdk
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/cratis/arc.go/commands"
 	integration "github.com/cratis/arc.go/integrations/chronicle"
+	"github.com/cratis/arc.go/tenancy"
 	"github.com/cratis/chronicle.go"
+	"github.com/cratis/chronicle.go/branches"
 	"github.com/cratis/chronicle.go/events"
 	"github.com/cratis/chronicle.go/eventsequences"
 	"github.com/cratis/chronicle.go/identities"
@@ -22,6 +25,8 @@ import (
 type adapter struct {
 	client      *chronicle.Client
 	store       chronicle.StoreName
+	rehearsals  *registrations
+	logger      *slog.Logger
 	events      *events.Catalog
 	models      *readmodels.Catalog
 	typedModels map[reflect.Type]func(context.Context, integration.ModelRequest) (integration.ModelDocument, error)
@@ -41,7 +46,17 @@ func New(client *chronicle.Client, config Config) (*integration.Integration, err
 	if err != nil {
 		return nil, err
 	}
-	a := &adapter{client: client, store: config.Store, events: eventCatalog, models: models, typedModels: map[reflect.Type]func(context.Context, integration.ModelRequest) (integration.ModelDocument, error){}}
+	a := &adapter{client: client, store: config.Store, logger: config.Logger, events: eventCatalog, models: models, typedModels: map[reflect.Type]func(context.Context, integration.ModelRequest) (integration.ModelDocument, error){}}
+	a.rehearsals, err = newRegistrations(config.Rehearsals, config.Logger, func(ctx context.Context, production chronicle.Namespace, rehearsal branches.RehearsalName, allowMerge bool) error {
+		store, err := client.EventStore(ctx, config.Store, chronicle.WithNamespace(production))
+		if err != nil {
+			return err
+		}
+		return store.Branches().RegisterRehearsal(ctx, rehearsal, allowMerge)
+	})
+	if err != nil {
+		return nil, err
+	}
 	namespaces := slices.Clone(config.StartupNamespaces)
 	for _, namespace := range namespaces {
 		if strings.TrimSpace(string(namespace)) == "" {
@@ -57,19 +72,13 @@ func New(client *chronicle.Client, config Config) (*integration.Integration, err
 			if _, err := client.EventStore(ctx, config.Store, chronicle.WithNamespace(namespace)); err != nil {
 				return err
 			}
+			a.startRehearsals(ctx, namespace)
 		}
 		return nil
 	}, Close: closeClient, StoreResolver: func(_ context.Context, command commands.CommandContext) (integration.Coordinates, error) {
-		namespace := chronicle.DefaultNamespace
-		if !command.Tenant().IsDefault() {
-			namespace = chronicle.Namespace(command.Tenant().String())
-		}
-		if config.Namespace != nil {
-			var err error
-			namespace, err = config.Namespace(command.Tenant())
-			if err != nil {
-				return integration.Coordinates{}, err
-			}
+		namespace, err := namespaceFor(config, command.Tenant())
+		if err != nil {
+			return integration.Coordinates{}, err
 		}
 		return integration.Coordinates{Store: integration.StoreName(config.Store), Namespace: integration.Namespace(namespace), Sequence: "event-log"}, nil
 	}, Transactions: a, Events: a, History: a, Models: a, Appends: a, Concurrency: a, Actor: config.Actor, Audit: config.Audit, Logger: config.Logger, SemanticSource: func(value any) (integration.EventSourceID, bool) {
@@ -85,6 +94,18 @@ func New(client *chronicle.Client, config Config) (*integration.Integration, err
 		return "", false
 	}})
 }
+
+// namespaceFor maps already-authorized tenancy to its production namespace.
+func namespaceFor(config Config, tenant tenancy.ID) (chronicle.Namespace, error) {
+	if config.Namespace != nil {
+		return config.Namespace(tenant)
+	}
+	if tenant.IsDefault() {
+		return chronicle.DefaultNamespace, nil
+	}
+	return chronicle.Namespace(tenant.String()), nil
+}
+
 func (a *adapter) Descriptors() []integration.EventDescriptor {
 	var result []integration.EventDescriptor
 	for _, d := range a.events.Descriptors() {
@@ -102,7 +123,7 @@ func (a *adapter) sequence(ctx context.Context, c integration.Coordinates) (*eve
 	if string(a.store) != string(c.Store) {
 		return nil, integration.ErrMismatch
 	}
-	store, err := a.client.EventStore(ctx, a.store, chronicle.WithNamespace(chronicle.Namespace(c.Namespace)))
+	store, err := a.eventStore(ctx, chronicle.Namespace(c.Namespace))
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,11 @@ type Config struct {
 	OwnClient bool
 	// StartupNamespaces is copied; Integration.Start connects/registers these after Arc starts.
 	StartupNamespaces []chronicle.Namespace
+	// Rehearsals is copied: Integration.Start registers each with Chronicle in every startup
+	// namespace, with its merge setting, and opens its event store so its reactors run. Work in a
+	// rehearsal registers it on first use in any other namespace; a rehearsal not listed here is
+	// registered without merging.
+	Rehearsals []Rehearsal
 	// Namespace maps already-authorized tenancy; nil maps unset/default to Default.
 	Namespace func(tenancy.ID) (chronicle.Namespace, error)
 	Actor     func(identity.Principal) integration.Actor

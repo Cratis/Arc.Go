@@ -322,6 +322,31 @@ two-phase construction and admits classified models to protected decision reads.
 watch or replay safety. Legacy watch/window/local-reducer release ownership is
 still tracked by [Chronicle.Go #35](https://github.com/Cratis/Chronicle.Go/issues/35).
 
+## Work in a rehearsal
+
+A [rehearsal](../rehearsals/index.md) has an event store of its own. Chronicle addresses it as the production namespace followed by `~` and the lowercased rehearsal: the rehearsal `Staging` of the default tenant is `Default~staging`. A rehearsal starts empty and reads production's history beneath its own, so production is never changed by work in it.
+
+Declare the rehearsal on the builder, and its merge setting on the integration:
+
+```go
+adapter, err := sdk.New(client, sdk.Config{
+    Store:             "TaskBoard",
+    StartupNamespaces: []chronicle.Namespace{chronicle.DefaultNamespace},
+    Rehearsals:        []sdk.Rehearsal{{Name: "Staging", AllowMerge: true}},
+})
+```
+
+- **Appends.** A command that runs in a rehearsal appends to the rehearsal's event store. The `StoreResolver` keeps selecting production's namespace; the integration adds the rehearsal and refuses (`ErrMismatch`) a resolver that already names a rehearsal or branch, so work never lands in another rehearsal.
+- **Registration.** `Start` registers each configured rehearsal with Chronicle in every startup namespace, with its merge setting, and opens its event store so its reactors and projections run. Work in a rehearsal registers it on first use in any other namespace; a rehearsal not listed in `Config.Rehearsals` is registered without merging. A registration that fails is logged, never fails the work, and is tried again on the next use. `AllowMerge` lets an operator merge the rehearsal into production later, after which its next use starts it fresh.
+- **Reactors.** A `ReactorCommands` delivery in a rehearsal's namespace runs its commands in that rehearsal, for the tenant of the production namespace, so they resolve the rehearsal's configuration and append to its event store. A rehearsal the application no longer declares still runs as that rehearsal, with production's configuration. Commands from a delivery in a branch are refused instead of being appended outside the branch. A reactor handler that resolves anything itself enters the rehearsal of its event with `sdk.EnterRehearsal(ctx, app.Rehearsals(), eventContext)`.
+- **Event context.** Chronicle stamps each event appended in a rehearsal with it: `events.Context.Rehearsal` names the rehearsal and `events.Context.Branch` the branch, if any.
+- **Read models.** A keyed read model injected into a command in a rehearsal is read from the rehearsal's event store, where Chronicle overlays the rehearsal's changes on production's.
+- **Audit.** `sdk.NewAudit` wraps an `auditing.Audit`, such as `auditing.Logging`, and appends each audited action to production's event log of the request's tenant, with the caller's subject as event source (`anonymous` without one). Register the events with `sdk.RegisterAuditEvents(registry)` before `NewClient` and set the result as `arc.Options.Audit`. The events (`RehearsalSelectionConfirmed`, `RehearsalSelectionRefused`, `NonDefaultContextAccepted`, `AvailabilityOverridesUsed` and the others) carry the same identifiers and properties in every Arc.
+
+Outside a request, enter a rehearsal with `app.Rehearsals().Enter(ctx, "Staging")`, and compute a namespace with `integration.CurrentNamespace(ctx, production)` or `integration.RehearsalNamespace(production, name)`.
+
+Chronicle.Go `v0.30.0` cannot open a rehearsal's event store yet: it ensures the scoped namespace as an ordinary namespace, which kernel 19.240 refuses because of the `~`. Until a Chronicle.Go release fixes that, a command in a rehearsal fails instead of appending, and nothing lands in production. Registration with the merge setting, merging and the audit trail work. The kernel contract `TestWorkInARehearsalAppendsToItsEventStore` records the defect as a known upstream skip.
+
 ## Wire lifecycle and audit deliberately
 
 Construction and Build perform no network I/O. Start Arc admission, bind reactor

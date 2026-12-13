@@ -38,7 +38,7 @@ func bindModel[M any](i *integration.Integration, model readmodels.Model[M], ext
 		return err
 	}
 	a.typedModels[reflect.TypeFor[M]()] = func(ctx context.Context, request integration.ModelRequest) (integration.ModelDocument, error) {
-		store, err := a.client.EventStore(ctx, a.store, chronicle.WithNamespace(chronicle.Namespace(request.Coordinates.Namespace)))
+		store, err := a.eventStore(ctx, chronicle.Namespace(request.Coordinates.Namespace))
 		if err != nil {
 			return integration.ModelDocument{}, err
 		}

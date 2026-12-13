@@ -156,7 +156,7 @@ func (d *Decisions) store(ctx context.Context, coordinates integration.Coordinat
 	if string(coordinates.Store) != string(d.adapter.store) {
 		return nil, integration.ErrMismatch
 	}
-	return d.adapter.client.EventStore(ctx, d.adapter.store, chronicle.WithNamespace(chronicle.Namespace(coordinates.Namespace)))
+	return d.adapter.eventStore(ctx, chronicle.Namespace(coordinates.Namespace))
 }
 
 // decisionSource is the commands.DecisionSource for one target. Arc calls Admit

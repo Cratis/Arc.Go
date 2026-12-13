@@ -148,9 +148,15 @@ Only a valid rehearsal name is ever recorded. A failure to record is logged and 
 
 Arc.Go has no OpenTelemetry dependency. Implement `auditing.Telemetry` over your tracer and set `Options.Telemetry`: every admitted request is tagged with `cratis.tenant` (when known), `cratis.rehearsal` and `cratis.selection.elevated`, and every audited action adds a `cratis.audit` span event, with `cratis.audit.refusal` for a refusal.
 
+With the Chronicle integration, `sdk.NewAudit` also appends each action as an event to production's event log, so the trail outlives a rehearsal. See [rehearsal data](../chronicle/index.md#work-in-a-rehearsal).
+
+## Rehearsal data
+
+A rehearsal has data of its own. With the [Chronicle integration](../chronicle/index.md#work-in-a-rehearsal), a command in a rehearsal appends to the rehearsal's event store, and a reactor delivery in a rehearsal runs its work in that rehearsal. With [MongoDB](../mongodb/index.md#read-in-a-rehearsal), a query in a rehearsal reads production's read models overlaid with what the rehearsal changed.
+
 ## What Arc.Go does not do yet
 
 - Arc.Go has no AuthProxy forwarded identity proof, so it cannot trust what AuthProxy writes under the proof. Behind AuthProxy, the application lock and the policy are evaluated per request, exactly as for a direct caller, and `x-cratis-availability-override-permission` is never read.
-- The data facet (a rehearsal's own event store and read-model overlays) and the Chronicle linkage are not available. Commands, queries and Chronicle in a rehearsal use production's data.
+- Branches are not selectable, as everywhere: `x-cratis-branch` is never read.
 
 See [parity](../../../parity.md) for the full comparison with Arc for .NET.

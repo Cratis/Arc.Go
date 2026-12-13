@@ -14,6 +14,7 @@ import (
 
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/queries"
+	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
 	"github.com/cratis/arc.go/validation"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -63,6 +64,8 @@ type Renderer[T any] struct {
 	collection *Collection[T]
 	options    RendererOptions[T]
 	open       func(tenancy.ID) (snapshotCollection, error)
+	// rehearse opens the collection as a rehearsal sees it.
+	rehearse func(context.Context, tenancy.ID, rehearsals.Name) (snapshotCollection, error)
 }
 
 // NewRenderer validates/copies options without I/O, goroutines, callbacks or
@@ -93,13 +96,18 @@ func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*
 			return nil, err
 		}
 		return driverCollection{c}, nil
-	}}, nil
+	}, rehearse: collection.forRehearsal}, nil
 }
 
 // Execute counts authorized rows, sorts/windows on the server, copies bounded
 // cursor documents, then decodes or releases them. No partial page or total
 // escapes on any failure, panic, cancellation or cursor cleanup error. Limits
 // reject rather than silently truncate. Arc performs interception afterwards.
+//
+// In a rehearsal, the rows are read through its overlay: production's documents,
+// less those the rehearsal removed (its tombstones), with the rehearsal's own
+// documents ({collection}~{rehearsal}) shadowing production's. Filters, sorting,
+// paging and the total apply to the overlaid collection.
 func (r *Renderer[T]) Execute(ctx context.Context, query Find[T], c queries.QueryContext) (result queries.RendererResult[[]T], err error) {
 	if ctx == nil || r == nil || r.collection == nil || r.open == nil {
 		return result, ErrConfiguration
@@ -149,7 +157,12 @@ func (r *Renderer[T]) Execute(ctx context.Context, query Find[T], c queries.Quer
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	collection, err := r.open(c.Tenant())
+	var collection snapshotCollection
+	if rehearsal := rehearsals.FromContext(ctx); rehearsal.IsProduction() {
+		collection, err = r.open(c.Tenant())
+	} else {
+		collection, err = r.rehearse(ctx, c.Tenant(), rehearsal.Name())
+	}
 	if err != nil {
 		return result, err
 	}
