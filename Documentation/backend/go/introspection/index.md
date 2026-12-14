@@ -28,7 +28,7 @@ empty 403. Explicit credential failure remains 401 on public discovery.
 ## Routes and output
 
 GET and HEAD map `/.cratis/commands`, `/.cratis/queries`,
-`/.cratis/identity-details/schema`, `/.cratis/users`, `/.cratis/tenants` and
+`/.cratis/identity-details/schema`, `/.cratis/authorization`, `/.cratis/users`, `/.cratis/tenants` and
 `/.cratis/rehearsals` when exposure is available, and `/.cratis/availability/model`
 when availability is also on. `Introspection.Enabled` disables only the two catalogs.
 `/.cratis/me` is always mapped independently and requires an authenticated caller.

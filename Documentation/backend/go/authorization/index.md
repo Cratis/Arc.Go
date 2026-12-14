@@ -24,6 +24,39 @@ adding to it. If both are nil, fallback applies. Commands use their own declarat
 then fallback. Anonymous plus requirements is contradictory. Roles are exact,
 case-sensitive strings; do not put comma-separated role syntax in a Go role list.
 
+## Declare roles as values
+
+A role can be a value, so its name is written once and used wherever it is required. `authorization.NewRole` declares it with
+an optional description, the roles a holder also holds, and whether only the operator may assign it:
+
+```go
+var Reader = authorization.NewRole("Reader", authorization.Describe("Reads the workspace"))
+
+var Maintainer = authorization.NewRole("Maintainer",
+    authorization.Describe("Runs the workspace"),
+    authorization.Carries(Reader, authorization.RoleName("cratis-identity:access-administrator")),
+    authorization.OperatorOnly())
+```
+
+Put the names in a requirement with `authorization.Names`, and declare the roles in `authorization.Options.Roles`:
+
+```go
+commands.WithAuthorization[RenameWorkspace](metadata.Authorization{
+    Requirements: []metadata.AuthorizationRequirement{{Roles: authorization.Names(Maintainer, Reader)}},
+})
+
+arc.Options{Authorization: authorization.Options{Roles: []authorization.Role{Reader, Maintainer}}}
+```
+
+`authorization.RoleName("name")` is the reference for a role that is not declared in this application, such as a role of Cratis
+Identity. Plain strings in `Roles` keep working. Declaring a role grants it to nobody and changes no check.
+
+`GET /.cratis/authorization` answers the manifest in the shape of Arc on .NET: the declared roles ordered by name, each with its
+`description`, `carries` and `operatorOnly`, and `operations` with the `roles`, `policies` and `allowsAnonymous` of every command and
+query. A role that an operation names without a declaration is in it with an empty description. A role with a blank name, one
+that carries itself and one declared twice with different content fail `Build`. The route is a discovery route, exposed as
+described in [protect discovery endpoints](../introspection/index.md).
+
 ## Register and compile direct policies
 
 Policies are borrowed concurrently-callable values or `PolicyFunc` closures, not

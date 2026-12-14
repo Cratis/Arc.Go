@@ -23,7 +23,7 @@ type rawHandler struct {
 	handler http.Handler
 }
 
-var frameworkPaths = []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/identity-details/schema", "/.cratis/users", "/.cratis/tenants", rehearsalsPath}
+var frameworkPaths = []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/identity-details/schema", authorizationPath, "/.cratis/users", "/.cratis/tenants", rehearsalsPath}
 
 // Handle registers a borrowed raw handler with normal ServeMux pattern syntax.
 // Exact Arc/reserved-path ownership conflicts fail Build. Overlapping subtree
