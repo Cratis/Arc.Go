@@ -5,7 +5,7 @@ description: Integrate Arc Go commands with Chronicle to return events, inject k
 
 An Arc command can return a registered event instead of calling the event store. The optional `github.com/cratis/arc.go/integrations/chronicle` module stages those events and commits them only after the command and its nested commands succeed. Arc's root module still works without Chronicle.
 
-The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.243.1-development`, except the [protected decision reads](decision-reads.md#verify-against-a-kernel), which Chronicle.Go `v0.30.2` admits only on `cratis/chronicle:19.243.0-development`. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
+The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.243.1-development`. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
 
 Arc's [observable sources](../queries/observable-queries.md) can consume an
 application-owned feed, but this module does not provide Chronicle read-model
@@ -316,7 +316,7 @@ failure retains the original error and a `Committed` completion, with persisted
 kernel readback; it cannot be rolled back by the later failure.
 
 This bounded consumer uses Chronicle SDK
-`v0.30.2`, Arc `v0.6.0`, Fundamentals `v0.3.3`
+`v0.30.3`, Arc `v0.6.0`, Fundamentals `v0.3.3`
 and Go 1.26 minimum. The SDK baseline includes fail-closed profile changes beyond
 two-phase construction and admits classified models to protected decision reads. It does not establish general compliance,
 watch or replay safety. Legacy watch/window/local-reducer release ownership is
@@ -402,22 +402,15 @@ Command causes include logical short/full command identity and sequence. Input p
 
 ## Verify independently
 
-From `integrations/chronicle`, with the development kernel from [Run the task-board example](#run-the-task-board-example) ready, and a second one for the protected decision reads, which Chronicle.Go `v0.30.2` admits only on `19.243.0`:
+From `integrations/chronicle`, with the development kernel from [Run the task-board example](#run-the-task-board-example) ready:
 
 ```bash
-docker run -d --rm --name arc-go-chronicle-decisions \
-  -p 127.0.0.1:35001:35000 cratis/chronicle:19.243.0-development
 export GOWORK=off GOTOOLCHAIN=local
 export CHRONICLE_INTEGRATION_CONNECTION_STRING=chronicle://localhost:35000
 export CHRONICLE_INTEGRATION_IMAGE=cratis/chronicle:19.243.1-development
 export CHRONICLE_INTEGRATION_IMAGE_DIGEST="$(docker inspect arc-go-chronicle --format '{{.Image}}')"
-decisions='^Test.*Decision.*AgainstTheKernel$'
 go test -count=1 -timeout=2m ./...
-go test -tags=integration -count=1 -timeout=2m -skip "$decisions" ./internal/integration ./examples/taskboard
-CHRONICLE_INTEGRATION_CONNECTION_STRING=chronicle://localhost:35001 \
-  CHRONICLE_INTEGRATION_IMAGE=cratis/chronicle:19.243.0-development \
-  CHRONICLE_INTEGRATION_IMAGE_DIGEST="$(docker inspect arc-go-chronicle-decisions --format '{{.Image}}')" \
-  go test -tags=integration -count=1 -timeout=2m -run "$decisions" ./internal/integration
+go test -tags=integration -count=1 -timeout=2m ./internal/integration ./examples/taskboard
 python3 scripts/check-boundaries.py
 ```
 

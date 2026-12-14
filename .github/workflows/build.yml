@@ -372,16 +372,8 @@ jobs:
         image: cratis/chronicle:19.243.1-development
         ports:
           - 35000:35000
-      # Chronicle.Go v0.30.2 admits protected decision reads only on the kernel release it
-      # characterizes, 19.243.0, so the decision contracts run against that kernel.
-      decisions:
-        image: cratis/chronicle:19.243.0-development
-        ports:
-          - 35001:35000
     env:
       CHRONICLE_INTEGRATION_IMAGE: cratis/chronicle:19.243.1-development
-      DECISION_KERNEL_IMAGE: cratis/chronicle:19.243.0-development
-      DECISION_CONTRACTS: '^Test.*Decision.*AgainstTheKernel$'
     defaults:
       run:
         working-directory: integrations/chronicle
@@ -394,34 +386,17 @@ jobs:
           go-version: '1.27.x'
           check-latest: true
           cache-dependency-path: integrations/chronicle/go.sum
-      - name: Wait for kernels
-        run: timeout 180 bash -c 'until curl -skf https://localhost:35000/health > /dev/null && curl -skf https://localhost:35001/health > /dev/null; do sleep 2; done'
-      - name: Record image digests
-        run: |
-          printf 'CHRONICLE_INTEGRATION_IMAGE_DIGEST=%s\n' "$(docker inspect '${{ job.services.chronicle.id }}' --format '{{.Image}}')" >> "$GITHUB_ENV"
-          printf 'DECISION_KERNEL_IMAGE_DIGEST=%s\n' "$(docker inspect '${{ job.services.decisions.id }}' --format '{{.Image}}')" >> "$GITHUB_ENV"
-      - name: Require every decision contract to be selected
-        shell: bash
-        run: |
-          selected=$(go test -tags=integration -list "$DECISION_CONTRACTS" ./internal/integration ./examples/taskboard | grep -c '^Test')
-          declared=$(grep -c '^func Test' internal/integration/decisions_test.go)
-          echo "decision contracts: $selected selected, $declared in decisions_test.go"
-          test "$declared" -gt 0 && test "$selected" -eq "$declared"
+      - name: Wait for kernel
+        run: timeout 180 bash -c 'until curl -skf https://localhost:35000/health > /dev/null; do sleep 2; done'
+      - name: Record image digest
+        run: printf 'CHRONICLE_INTEGRATION_IMAGE_DIGEST=%s\n' "$(docker inspect '${{ job.services.chronicle.id }}' --format '{{.Image}}')" >> "$GITHUB_ENV"
       - name: Exercise Arc against the kernel
         env:
           CHRONICLE_INTEGRATION_CONNECTION_STRING: chronicle://localhost:35000
-        run: go test -tags=integration -count=1 -timeout=2m -skip "$DECISION_CONTRACTS" ./internal/integration ./examples/taskboard
-      - name: Exercise protected decision reads against the kernel Chronicle.Go characterizes
-        env:
-          CHRONICLE_INTEGRATION_CONNECTION_STRING: chronicle://localhost:35001
-        run: |
-          CHRONICLE_INTEGRATION_IMAGE="$DECISION_KERNEL_IMAGE" CHRONICLE_INTEGRATION_IMAGE_DIGEST="$DECISION_KERNEL_IMAGE_DIGEST" \
-            go test -tags=integration -count=1 -timeout=2m -run "$DECISION_CONTRACTS" ./internal/integration
+        run: go test -tags=integration -count=1 -timeout=2m ./internal/integration ./examples/taskboard
       - name: Kernel diagnostics
         if: failure()
-        run: |
-          docker logs '${{ job.services.chronicle.id }}' --tail 150
-          docker logs '${{ job.services.decisions.id }}' --tail 150
+        run: docker logs '${{ job.services.chronicle.id }}' --tail 150
 
   recipes:
     name: Recipes module (unpublished)
