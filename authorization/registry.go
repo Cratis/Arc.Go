@@ -80,6 +80,9 @@ type PolicyOptions struct {
 type Options struct {
 	// Fallback applies only to undeclared operations and is copied by Build.
 	Fallback *metadata.Authorization
+	// Roles are the roles the application declares, for the manifest at GET /.cratis/authorization. Declaring a
+	// role grants it to nobody and changes no check.
+	Roles []Role
 }
 
 // Registry is a single-owner builder; zero is ready for use. Successful Build

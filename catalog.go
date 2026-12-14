@@ -8,8 +8,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cratis/arc.go/authorization"
 	"github.com/cratis/arc.go/queries"
 )
+
+// authorizationPath is the route of the authorization manifest.
+const authorizationPath = "/.cratis/authorization"
 
 type commandCatalogEntry struct {
 	Name                 string `json:"name"`
@@ -108,6 +112,40 @@ func (a *Application) compileCatalogs() error {
 		return err
 	}
 	a.catalogJSON["/.cratis/queries"] = body
+	return a.compileAuthorization()
+}
+
+// compileAuthorization builds the manifest GET /.cratis/authorization answers: the declared roles and the effective
+// authorization of every command and query, where an undeclared operation takes the fallback.
+func (a *Application) compileAuthorization() error {
+	fallback := a.options.Authorization.Fallback
+	operations := make([]authorization.Operation, 0, len(a.catalog.Commands)+len(a.catalog.Queries))
+	for _, c := range a.catalog.Commands {
+		declared := c.Authorization
+		if declared == nil {
+			declared = fallback
+		}
+		operations = append(operations, authorization.Operation{Kind: authorization.OperationKindCommand, Name: c.Type.Identity(), Authorization: declared})
+	}
+	for _, q := range a.catalog.Queries {
+		declared := q.Authorization
+		if declared == nil {
+			declared = q.ReadModelAuthorization
+		}
+		if declared == nil {
+			declared = fallback
+		}
+		operations = append(operations, authorization.Operation{Kind: authorization.OperationKindQuery, Name: q.Identity(), Authorization: declared})
+	}
+	manifest, err := authorization.BuildManifest(a.options.Authorization.Roles, operations)
+	if err != nil {
+		return &ConfigurationError{Component: "authorization manifest", Name: "roles", Cause: err}
+	}
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	a.catalogJSON[authorizationPath] = body
 	return nil
 }
 func (a *Application) catalogNamespace(namespace string) string {
