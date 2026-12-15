@@ -35,6 +35,7 @@ type fakeFactory struct {
 	begins, commits, rollbacks int
 	entries                    []c.Entry
 	scopes                     []c.LabeledScope
+	schedules                  []c.ScheduledEntry
 	result                     c.CommitResult
 	err                        error
 	metadata                   []c.Metadata
@@ -47,6 +48,7 @@ func (f *fakeFactory) Begin(context.Context, c.Coordinates) (c.Participant, c.Co
 func (f *fakeFactory) Stage(ctx context.Context, b c.Batch) error {
 	f.entries = append(f.entries, b.Entries...)
 	f.scopes = append(f.scopes, b.Scopes...)
+	f.schedules = append(f.schedules, b.Schedules...)
 	f.metadata = append(f.metadata, c.MetadataFrom(ctx))
 	return nil
 }
@@ -54,7 +56,7 @@ func (f *fakeFactory) Commit(context.Context) (c.CommitResult, error) {
 	f.commits++
 	return f.result, f.err
 }
-func (f *fakeFactory) Rollback() error { f.rollbacks++; f.entries = nil; return nil }
+func (f *fakeFactory) Rollback() error { f.rollbacks++; f.entries = nil; f.schedules = nil; return nil }
 func setup(t *testing.T, f *fakeFactory) (*arc.Builder, *c.Integration) {
 	t.Helper()
 	builder, err := arc.NewBuilder(arc.Options{Namespace: "Tests"})

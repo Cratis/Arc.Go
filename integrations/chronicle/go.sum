@@ -2,8 +2,8 @@ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNU
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/cratis/arc.go v0.6.0 h1:tg6CeU/W+cBTgbWg/H5LwufvZdE76nrRNewXBRQ6SnQ=
 github.com/cratis/arc.go v0.6.0/go.mod h1:zUulCZjYBp5Ulg3gvc+phOuEXbH8d7XiuWD8HnGdoD0=
-github.com/cratis/chronicle.go v0.30.3 h1:exNhXMm4dwWXo1YD5vNfrZf1zvFhTnoB/yw0I4Xx4r4=
-github.com/cratis/chronicle.go v0.30.3/go.mod h1:xhh6G17/AJr8F9macFPByord3Rwfz5oNM+4w5Dh6Cvw=
+github.com/cratis/chronicle.go v0.33.0 h1:AyVSt/7pwtG4XHe7L8D256R3Rrdwyk6y5w0m4TOTo/Y=
+github.com/cratis/chronicle.go v0.33.0/go.mod h1:xhh6G17/AJr8F9macFPByord3Rwfz5oNM+4w5Dh6Cvw=
 github.com/cratis/fundamentals.go v0.3.3 h1:e/ysxXvOlbDzlOEpixMcoctIzYlYJOpCC0jOxv9moDQ=
 github.com/cratis/fundamentals.go v0.3.3/go.mod h1:upTRXscJLeH63NqzzY51bPvvsgjtDpfug6a6VAaT2fI=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=

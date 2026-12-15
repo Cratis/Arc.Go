@@ -26,8 +26,48 @@ type EventValue struct {
 
 // EventBatch is an explicit ordered event collection. Zero means no event work.
 type EventBatch struct {
-	values []EventValue
-	scopes []LabeledScope
+	values    []EventValue
+	scopes    []LabeledScope
+	schedules []ScheduleValue
+}
+
+// ScheduleValue is an event to append later, built by Schedule.
+type ScheduleValue struct {
+	key      string
+	due      time.Time
+	entry    Entry
+	explicit bool
+	err      error
+}
+
+// Schedule declares an event for Chronicle to append when it is due, at the command's response-selected
+// source. A command returns it in EventsWithSchedules beside the events to append now, and Arc commits
+// them in one transaction: a refused event never leaves a schedule behind, and a crash never leaves a
+// fact that never ends. Key names the schedule; scheduling the same key again replaces the pending one.
+// The event is frozen when the command runs, and event types with personal or protected data are refused.
+func Schedule(key string, due time.Time, event any, options ...EventOption) ScheduleValue {
+	result := ScheduleValue{key: key, due: due, entry: Entry{Event: event}}
+	for _, option := range options {
+		if option == nil {
+			result.err = ErrInvalid
+			continue
+		}
+		option(&result.entry)
+	}
+	result.entry = cloneEntry(result.entry)
+	return result
+}
+
+// ScheduleForSource is Schedule for an explicit event source, kept even when a response retargets bare events.
+func ScheduleForSource(key string, due time.Time, id EventSourceID, event any, options ...EventOption) ScheduleValue {
+	result := Schedule(key, due, event, options...)
+	result.entry.Source, result.explicit = id, true
+	return result
+}
+
+// EventsWithSchedules returns events to append now together with schedules to commit with them.
+func EventsWithSchedules(events []EventValue, schedules ...ScheduleValue) EventBatch {
+	return EventBatch{values: slices.Clone(events), schedules: slices.Clone(schedules)}
 }
 
 // EventOption configures copied metadata at wrapper construction.
@@ -107,6 +147,15 @@ func cloneEntry(e Entry) Entry {
 	}
 	return e
 }
+func (i *Integration) preflightSchedule(value ScheduleValue) error {
+	if value.err != nil {
+		return value.err
+	}
+	if strings.TrimSpace(value.key) == "" || value.due.IsZero() {
+		return ErrInvalid
+	}
+	return i.preflight(EventValue{entry: value.entry, explicit: value.explicit})
+}
 func (i *Integration) descriptor(value any) (EventDescriptor, bool) {
 	typ := reflect.TypeOf(value)
 	if typ != nil && typ.Kind() == reflect.Pointer {
@@ -160,10 +209,34 @@ func (i *Integration) admit(_ context.Context, _ *commands.Invocation, value any
 				return commands.ServerConsumedReturn, err
 			}
 		}
+		if err := i.admitSchedules(value); err != nil {
+			return commands.ServerConsumedReturn, err
+		}
 		return commands.ServerConsumedReturn, nil
 	default:
 		return commands.ServerConsumedReturn, i.preflight(EventValue{entry: Entry{Event: value}})
 	}
+}
+
+// admitSchedules refuses what cannot commit: a schedule with no event to commit it with, and a key twice.
+func (i *Integration) admitSchedules(batch EventBatch) error {
+	if len(batch.schedules) == 0 {
+		return nil
+	}
+	if len(batch.values) == 0 {
+		return ErrInvalid
+	}
+	seen := make(map[string]struct{}, len(batch.schedules))
+	for _, schedule := range batch.schedules {
+		if err := i.preflightSchedule(schedule); err != nil {
+			return err
+		}
+		if _, duplicate := seen[schedule.key]; duplicate {
+			return ErrInvalid
+		}
+		seen[schedule.key] = struct{}{}
+	}
+	return nil
 }
 func validateScope(scope LabeledScope) error {
 	if strings.TrimSpace(scope.Label) == "" || (scope.Filter.Source != "" && string(scope.Filter.Source) != scope.Label) || scope.Expectation.Kind > ProviderResolved {
@@ -238,6 +311,16 @@ func (i *Integration) Handle(ctx context.Context, inv *commands.Invocation, valu
 			entry.Subject = &v
 		}
 		enrollment.Entries = append(enrollment.Entries, entry)
+	}
+	for _, schedule := range batch.schedules {
+		entry := cloneEntry(schedule.entry)
+		if !schedule.explicit {
+			entry.Source = target
+		}
+		if entry.Route == (Route{}) {
+			entry.Route = frame.options.Route
+		}
+		enrollment.Schedules = append(enrollment.Schedules, ScheduledEntry{Key: schedule.key, Due: schedule.due, Entry: entry})
 	}
 	if err := i.stage(ctx, inv, enrollment); err != nil {
 		return success, err

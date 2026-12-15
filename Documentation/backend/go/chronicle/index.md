@@ -105,6 +105,31 @@ Use `Events(...)` for explicit event collections and `EventsWithScopes(...)` for
 
 `ConfigureCommand[C]` supplies route, sequence, source selector, compliance subject and concurrency flags. Configure it before Install; you may register commands after Install, but Build rejects any configured `C` that is not exactly registered. `T` and `*T` are distinct command types. `Subject` is a compliance identity, never a principal. Explicit Go wrapper options can supply per-entry route, subject and causation in addition to the C#-style target, tags and occurrence.
 
+## Schedule an event with the events
+
+A command that records a fact and the moment it ends makes two changes that belong together:
+the event, and the schedule of the event that ends it. Return both, and Arc commits them in one
+transaction, so a refused event never leaves a schedule behind and a crash never leaves a fact
+that never ends:
+
+```go
+return chronicle.EventsWithSchedules(
+    []chronicle.EventValue{chronicle.EventForSource(id, TrialGranted{Days: days})},
+    // Same key, so granting again replaces the pending end.
+    chronicle.ScheduleForSource("trial:"+string(id), endsAt, id, TrialExpired{}),
+), nil
+```
+
+`Schedule` targets the command's response-selected source like a bare event, and
+`ScheduleForSource` keeps an explicit source. The key names the schedule and is unique in the
+event sequence; the same key again replaces the pending one. The event is frozen when the command
+runs, so it carries what it needs, and event types with personal or protected data are refused.
+Everything the append refuses refuses the schedules too, and everything a schedule refuses
+refuses the command: nothing is appended or scheduled. A schedule needs at least one event to
+commit with, so a batch of schedules alone, a blank or repeated key and a missing due time are
+refused before anything is staged. Chronicle 19.245.0 or later is required; against an older
+kernel the commit fails and nothing is appended.
+
 ## Understand commitment and recovery
 
 Only `invocation.Pipeline()` joins a command transaction. An independently invoked root pipeline gets a separate owner even inside another command. There is no ambient transaction lookup or second integration-owned event buffer.
