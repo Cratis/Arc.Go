@@ -103,11 +103,22 @@ type LabeledScope struct {
 	Expectation Expectation
 }
 
+// ScheduledEntry is an event for Chronicle to append when it is due. It is committed with the
+// batch's entries in one transaction, so they exist together or not at all. Key names the
+// schedule, unique in the event sequence; a pending schedule of the same key is replaced.
+type ScheduledEntry struct {
+	Key   string
+	Due   time.Time
+	Entry Entry
+}
+
 // Batch preserves entry order across sources, including A1, B1, A2. Empty Entries
-// with Scopes executes checks; completely empty batches contain no work.
+// with Scopes executes checks; completely empty batches contain no work. Schedules
+// commit with Entries, so a batch with Schedules needs at least one entry or one staged earlier.
 type Batch struct {
-	Entries []Entry
-	Scopes  []LabeledScope
+	Entries   []Entry
+	Scopes    []LabeledScope
+	Schedules []ScheduledEntry
 }
 
 // Participant stages immutable provider-owned work; it cannot complete it.

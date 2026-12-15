@@ -40,21 +40,7 @@ func (a *adapter) Begin(ctx context.Context, c integration.Coordinates) (integra
 func (p *participant) Stage(ctx context.Context, b integration.Batch) error {
 	entries := make([]eventsequences.Entry, len(b.Entries))
 	for index, e := range b.Entries {
-		value := eventsequences.Entry{Source: events.SourceID(e.Source), Event: e.Event, Route: eventsequences.Route{SourceType: events.SourceType(e.Route.SourceType), StreamType: events.StreamType(e.Route.StreamType), StreamID: events.StreamID(e.Route.StreamID)}, Occurred: e.Occurred}
-		if e.Subject != nil {
-			subject := events.Subject(*e.Subject)
-			value.Subject = &subject
-		}
-		for _, tag := range e.Tags {
-			value.Tags = append(value.Tags, events.Tag(tag))
-		}
-		for _, tag := range e.NamedTags {
-			value.NamedTags = append(value.NamedTags, events.NamedTag{Name: tag.Name, Value: tag.Value})
-		}
-		for _, cause := range e.Causation {
-			value.Causation = append(value.Causation, metadata.Causation{Occurred: cause.Occurred, Type: cause.Type, Properties: cause.Properties})
-		}
-		entries[index] = value
+		entries[index] = toEntry(e)
 	}
 	scopes := make([]eventsequences.LabeledScope, len(b.Scopes))
 	for index, value := range b.Scopes {
@@ -64,7 +50,34 @@ func (p *participant) Stage(ctx context.Context, b integration.Batch) error {
 		}
 		scopes[index] = eventsequences.LabeledScope{Label: value.Label, Scope: scope}
 	}
-	return p.unit.Stage(auditContext(ctx), entries, scopes...)
+	if err := p.unit.Stage(auditContext(ctx), entries, scopes...); err != nil {
+		return err
+	}
+	if len(b.Schedules) == 0 {
+		return nil
+	}
+	schedules := make([]eventsequences.ScheduledEntry, len(b.Schedules))
+	for index, schedule := range b.Schedules {
+		schedules[index] = eventsequences.ScheduledEntry{Key: schedule.Key, Due: schedule.Due, Entry: toEntry(schedule.Entry)}
+	}
+	return p.unit.StageSchedules(auditContext(ctx), schedules...)
+}
+func toEntry(e integration.Entry) eventsequences.Entry {
+	value := eventsequences.Entry{Source: events.SourceID(e.Source), Event: e.Event, Route: eventsequences.Route{SourceType: events.SourceType(e.Route.SourceType), StreamType: events.StreamType(e.Route.StreamType), StreamID: events.StreamID(e.Route.StreamID)}, Occurred: e.Occurred}
+	if e.Subject != nil {
+		subject := events.Subject(*e.Subject)
+		value.Subject = &subject
+	}
+	for _, tag := range e.Tags {
+		value.Tags = append(value.Tags, events.Tag(tag))
+	}
+	for _, tag := range e.NamedTags {
+		value.NamedTags = append(value.NamedTags, events.NamedTag{Name: tag.Name, Value: tag.Value})
+	}
+	for _, cause := range e.Causation {
+		value.Causation = append(value.Causation, metadata.Causation{Occurred: cause.Occurred, Type: cause.Type, Properties: cause.Properties})
+	}
+	return value
 }
 func (o *completion) Commit(ctx context.Context) (integration.CommitResult, error) {
 	result, err := o.owner.Commit(auditContext(ctx))
