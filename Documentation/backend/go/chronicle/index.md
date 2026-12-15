@@ -5,7 +5,7 @@ description: Integrate Arc Go commands with Chronicle to return events, inject k
 
 An Arc command can return a registered event instead of calling the event store. The optional `github.com/cratis/arc.go/integrations/chronicle` module stages those events and commits them only after the command and its nested commands succeed. Arc's root module still works without Chronicle.
 
-The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.243.1-development`. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
+The integration has no tagged release. It requires Go 1.26 or later and independently fetchable Arc/Chronicle dependencies. The kernel contract tests target `cratis/chronicle:19.245.0-development`, the kernel line `chronicle.go` v0.32 and later are generated from: decision reads are refused by a kernel on another `major.minor` line, so the image moves whenever `chronicle.go` moves to newer contracts. Do not treat this slice as complete C# integration parity; the [parity ledger](../../../parity.md) records the boundaries.
 
 Arc's [observable sources](../queries/observable-queries.md) can consume an
 application-owned feed, but this module does not provide Chronicle read-model
@@ -19,7 +19,7 @@ From a repository checkout, start a development kernel and run the example in th
 
 ```bash
 docker run -d --rm --name arc-go-chronicle \
-  -p 127.0.0.1:35000:35000 cratis/chronicle:19.243.1-development
+  -p 127.0.0.1:35000:35000 cratis/chronicle:19.245.0-development
 cd integrations/chronicle
 export GOWORK=off GOTOOLCHAIN=local
 export CHRONICLE_INTEGRATION_CONNECTION_STRING=chronicle://localhost:35000
@@ -370,7 +370,7 @@ adapter, err := sdk.New(client, sdk.Config{
 
 Outside a request, enter a rehearsal with `app.Rehearsals().Enter(ctx, "Staging")`, and compute a namespace with `integration.CurrentNamespace(ctx, production)` or `integration.RehearsalNamespace(production, name)`.
 
-Opening a rehearsal's event store requires Chronicle.Go `v0.30.1` or later; `v0.30.0` ensured the scoped namespace as an ordinary namespace, which the kernel refuses. Against `cratis/chronicle:19.243.1-development`, the kernel contracts `TestWorkInARehearsalAppendsToItsEventStore`, `TestReactorCommandsRunInTheRehearsalOfTheirEvent` and `TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal` check that a command in a rehearsal appends to the rehearsal's event store and not to production's, that the event carries the rehearsal, that another rehearsal does not see it, that a reactor's command runs in the rehearsal of its event, that a rehearsal registered without merging cannot be merged, that merging brings the rehearsal's events into production, and that the audit trail, with the refusal of a refused selection or revalidation, lands in production.
+Opening a rehearsal's event store requires Chronicle.Go `v0.30.1` or later; `v0.30.0` ensured the scoped namespace as an ordinary namespace, which the kernel refuses. Against `cratis/chronicle:19.245.0-development`, the kernel contracts `TestWorkInARehearsalAppendsToItsEventStore`, `TestReactorCommandsRunInTheRehearsalOfTheirEvent` and `TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal` check that a command in a rehearsal appends to the rehearsal's event store and not to production's, that the event carries the rehearsal, that another rehearsal does not see it, that a reactor's command runs in the rehearsal of its event, that a rehearsal registered without merging cannot be merged, that merging brings the rehearsal's events into production, and that the audit trail, with the refusal of a refused selection or revalidation, lands in production.
 
 ## Work in a branch
 
@@ -396,7 +396,7 @@ result, err := app.Commands().Execute(inSimulation, ChangePrice{ProductID: produ
 - **Reactors.** Chronicle delivers a branch's events only to reactors that opted in for the branch's name. A `ReactorCommands` delivery in a branch runs its commands in the branch, and `sdk.EnterRehearsal` enters it for reactor handlers.
 - **Read models.** `Branch.ReadModelOverlay()` gives what a read-model store needs to read the branch over its origin. With the [MongoDB integration](../mongodb/index.md#read-in-a-rehearsal-or-a-branch), `mongodb.WithOverlay(ctx, mongodb.BranchOverlay(branch.ReadModelOverlay()))` reads it.
 
-Chronicle addresses a branch of production as `{namespace}~main~{branch}` and a branch of a rehearsal as `{namespace}~{rehearsal}~{branch}`, where `{branch}` is ten characters of lowercase base32 derived from the identifier. `TestBranchesThroughArc` and `TestBranchesOfARehearsalThroughArc` check those names, that work entered in a branch appends to it and never to production or the rehearsal, that a branch of production reads production up to its fork point, that a branch cannot start in a branch, that `x-cratis-branch` is ignored, that renewing, merging and discarding a branch work, and that the branch's own events carry `events.Context.Branch` (its name and identifier) while production's events read through a branch of production carry none. They run against `cratis/chronicle:19.243.1-development`. Earlier kernels stall discarding a branch (before `19.242.1`, [Chronicle#6811](https://github.com/Cratis/Chronicle/pull/6811)) and leave `events.Context.Branch` nil (before `19.243.1`, [Chronicle#6813](https://github.com/Cratis/Chronicle/issues/6813)); against those, tell branches apart by the event store you read.
+Chronicle addresses a branch of production as `{namespace}~main~{branch}` and a branch of a rehearsal as `{namespace}~{rehearsal}~{branch}`, where `{branch}` is ten characters of lowercase base32 derived from the identifier. `TestBranchesThroughArc` and `TestBranchesOfARehearsalThroughArc` check those names, that work entered in a branch appends to it and never to production or the rehearsal, that a branch of production reads production up to its fork point, that a branch cannot start in a branch, that `x-cratis-branch` is ignored, that renewing, merging and discarding a branch work, and that the branch's own events carry `events.Context.Branch` (its name and identifier) while production's events read through a branch of production carry none. They run against `cratis/chronicle:19.245.0-development`. Earlier kernels stall discarding a branch (before `19.242.1`, [Chronicle#6811](https://github.com/Cratis/Chronicle/pull/6811)) and leave `events.Context.Branch` nil (before `19.243.1`, [Chronicle#6813](https://github.com/Cratis/Chronicle/issues/6813)); against those, tell branches apart by the event store you read.
 
 ## Wire lifecycle and audit deliberately
 
@@ -432,7 +432,7 @@ From `integrations/chronicle`, with the development kernel from [Run the task-bo
 ```bash
 export GOWORK=off GOTOOLCHAIN=local
 export CHRONICLE_INTEGRATION_CONNECTION_STRING=chronicle://localhost:35000
-export CHRONICLE_INTEGRATION_IMAGE=cratis/chronicle:19.243.1-development
+export CHRONICLE_INTEGRATION_IMAGE=cratis/chronicle:19.245.0-development
 export CHRONICLE_INTEGRATION_IMAGE_DIGEST="$(docker inspect arc-go-chronicle --format '{{.Image}}')"
 go test -count=1 -timeout=2m ./...
 go test -tags=integration -count=1 -timeout=2m ./internal/integration ./examples/taskboard
