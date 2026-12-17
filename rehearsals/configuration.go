@@ -213,6 +213,7 @@ func (i *Instances[T]) Section() string { return i.section }
 
 // For returns the rehearsal's instance, creating it on first use; the empty name is production.
 // A failed creation is returned and tried again on the next use.
+// After Stop it returns ErrClosed and creates nothing, including for lookups already waiting.
 func (i *Instances[T]) For(ctx context.Context, rehearsal Name) (T, error) {
 	var zero T
 	i.mu.Lock()
@@ -229,6 +230,9 @@ func (i *Instances[T]) For(ctx context.Context, rehearsal Name) (T, error) {
 	i.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if i.isClosed() {
+		return zero, ErrClosed
+	}
 	if s.done {
 		return s.value, nil
 	}
@@ -245,6 +249,12 @@ func (i *Instances[T]) For(ctx context.Context, rehearsal Name) (T, error) {
 	s.done, s.value = true, value
 	i.created = append(i.created, value)
 	return value, nil
+}
+
+func (i *Instances[T]) isClosed() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.closed
 }
 
 // Current returns the instance of the rehearsal ctx runs in.
