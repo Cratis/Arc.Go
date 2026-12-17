@@ -6,6 +6,7 @@ package rehearsals_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -106,5 +107,48 @@ func TestInstancesKeepOnePerRehearsalAndCloseThem(t *testing.T) {
 	}
 	if _, err := instances.For(t.Context(), ""); !errors.Is(err, rehearsals.ErrClosed) {
 		t.Fatal(err)
+	}
+}
+
+func TestAQueuedLookupCreatesNothingAfterStop(t *testing.T) {
+	ctx := t.Context()
+	failure := errors.New("the sandbox is down")
+	// A slot's mutex has no way to signal when the second lookup starts waiting.
+	for range 200 {
+		entered, release, queued := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var calls, closed atomic.Int32
+		instances := rehearsals.NewInstances(nil, "PartnerApi", func(context.Context, rehearsals.Name, rehearsals.Section) (client, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-release
+				return client{}, failure
+			}
+			return client{closed: &closed}, nil
+		})
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := instances.For(ctx, "Staging")
+			first <- err
+		}()
+		<-entered
+		go func() {
+			close(queued)
+			_, err := instances.For(ctx, "Staging")
+			second <- err
+		}()
+		<-queued
+		runtime.Gosched()
+		stopErr := instances.Stop(ctx)
+		close(release)
+		firstErr, secondErr := <-first, <-second
+		if stopErr != nil {
+			t.Fatal(stopErr)
+		}
+		if !errors.Is(firstErr, failure) {
+			t.Fatalf("in-flight lookup: got %v, want %v", firstErr, failure)
+		}
+		if !errors.Is(secondErr, rehearsals.ErrClosed) || calls.Load() != 1 {
+			t.Fatalf("queued lookup: got %v and %d factory calls, want ErrClosed and one call", secondErr, calls.Load())
+		}
 	}
 }
