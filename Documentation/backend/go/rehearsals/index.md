@@ -98,6 +98,16 @@ A rehearsal that is not allowed is refused with 403, never run in production. Th
 
 The refusal is logged, and for an authenticated caller with a valid name audited as `RehearsalSelectionRefused`. `x-cratis-branch` is never read from a caller.
 
+### Expecting a rehearsal
+
+A client can state the rehearsal it expects to run in with `x-cratis-expected-rehearsal`: a rehearsal name or `production`. Arc checks it after resolving and allowing the rehearsal, before auditing the request or running any handler. If the expectation doesn't match, Arc refuses the request with `409 Conflict` and names the effective rehearsal. This keeps a page loaded in one rehearsal from writing into another after a switch:
+
+```json
+{ "refusal": "rehearsal-mismatch", "effective": "production" }
+```
+
+Arc ignores case and surrounding whitespace. Without the header, the request makes no claim and runs as before. An empty value or a header sent more than once is a mismatch. This header never selects a rehearsal; `x-cratis-rehearsal` does. A refused rehearsal still gets its `403` first. A mismatch on a WebSocket or Server-Sent Events request is refused before the socket upgrades or the stream opens.
+
 Handlers read the rehearsal from their context with `rehearsals.FromContext(ctx)`: `Name()`, `IsProduction()`, the overrides and the permission. Work outside a request, such as a job, enters one explicitly with `app.Rehearsals().Enter(ctx, "Staging")`.
 
 ## Endpoints
