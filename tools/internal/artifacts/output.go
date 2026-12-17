@@ -58,15 +58,33 @@ func matchesOutput(data []byte, exists bool, expected []byte) bool {
 	return exists == (expected != nil) && bytes.Equal(data, expected)
 }
 
-// safeOutputPath checks every existing ancestor, including stale destinations.
-// The output roots must be in a trusted, exclusively controlled workspace. These
-// checks refuse links. Mutations additionally use os.Root to contain concurrent
-// symlink replacement; the source workspace still requires exclusive ownership.
-func safeOutputPath(path string) error {
+// withinRoot reports exact-case containment for absolute, clean paths.
+func withinRoot(base, path string) bool {
+	relative, err := filepath.Rel(base, path)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// Rel can match components without regard to case on Windows.
+	return filepath.Join(base, relative) == path
+}
+
+// safeOutputPath checks for symlinks and non-directory ancestors up to the
+// filesystem root, but checks for case collisions only below the trusted base.
+// The output roots must be in a trusted, exclusively controlled workspace.
+// Mutations additionally use os.Root to contain concurrent symlink replacement.
+func safeOutputPath(base, path string) error {
+	base, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
+	if !withinRoot(base, absolute) {
+		return fmt.Errorf("%s: output outside trusted root %s", absolute, base)
+	}
+	scanCase := true
 	for current := absolute; ; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -82,6 +100,12 @@ func safeOutputPath(path string) error {
 		}
 		if filepath.Dir(current) == current {
 			break
+		}
+		if current == base {
+			scanCase = false
+		}
+		if !scanCase {
+			continue
 		}
 		items, err := os.ReadDir(filepath.Dir(current))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -236,7 +260,11 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 	if typescript && tsRoot == moduleRoot {
 		return fmt.Errorf("TypeScript output root must not be the module root")
 	}
-	if err := safeOutputPath(tsRoot); err != nil {
+	tsBase := tsRoot
+	if withinRoot(moduleRoot, tsRoot) {
+		tsBase = moduleRoot
+	}
+	if err := safeOutputPath(tsBase, tsRoot); err != nil {
 		return err
 	}
 	packages := make([]string, 0, len(graph.Packages))
@@ -285,7 +313,7 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 			return "", fmt.Errorf("unsafe %s owned path %q", entry.Root, entry.Path)
 		}
 		path := filepath.Join(root, filepath.FromSlash(entry.Path))
-		return path, safeOutputPath(path)
+		return path, safeOutputPath(root, path)
 	}
 	key := func(entry ownedEntry) string { return entry.Root + ":" + entry.Path }
 	planned := map[string][]byte{}
@@ -332,7 +360,7 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 		return err
 	}
 	for _, path := range []string{manifestPath, journalPath} {
-		if err := safeOutputPath(path); err != nil {
+		if err := safeOutputPath(tsRoot, path); err != nil {
 			return err
 		}
 	}
@@ -544,12 +572,12 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	goRoot, err := openOutputRoot(moduleRoot)
+	goRoot, err := openOutputRoot(moduleRoot, moduleRoot)
 	if err != nil {
 		return err
 	}
 	defer func() { result = errors.Join(result, goRoot.Close()) }()
-	tsHandle, err := openOutputRoot(tsRoot)
+	tsHandle, err := openOutputRoot(tsBase, tsRoot)
 	if err != nil {
 		return err
 	}
@@ -574,7 +602,7 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 			}
 		}
 		if data == nil {
-			if err := safeOutputPath(path); err != nil {
+			if err := safeOutputPath(roots[entry.Root], path); err != nil {
 				return err
 			}
 			err = handles[entry.Root].Remove(filepath.FromSlash(entry.Path))
@@ -591,7 +619,7 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 				return err
 			}
 		}
-		if err := safeOutputPath(path); err != nil {
+		if err := safeOutputPath(roots[entry.Root], path); err != nil {
 			return err
 		}
 		return writeRootOutput(handles[entry.Root], filepath.FromSlash(entry.Path), data)
