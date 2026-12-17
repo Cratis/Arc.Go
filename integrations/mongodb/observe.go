@@ -161,7 +161,7 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 			started = append(started, d)
 		}
 	}
-	sub := &watchSubscriber{watches: watches, key: key, observed: observed, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{})}
+	sub := &watchSubscriber{watches: watches, key: key, observed: observed, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{}), opening: true}
 	w.subscribers[sub] = struct{}{}
 	for _, d := range watches {
 		d.subs[sub] = struct{}{}
@@ -191,6 +191,7 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		}
 	}
 	w.mu.Lock()
+	sub.opening = false
 	err = errors.Join(sub.failure, ctx.Err())
 	if err != nil {
 		w.stopSubscriber(sub, errors.Join(sub.failure, stream.subscriptionError()))

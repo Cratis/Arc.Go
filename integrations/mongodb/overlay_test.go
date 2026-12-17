@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 
 	"github.com/cratis/arc.go/concepts"
+	"github.com/cratis/arc.go/observable"
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/arc.go/rehearsals"
 	"github.com/cratis/arc.go/tenancy"
@@ -161,6 +162,86 @@ func TestAnObservationInARehearsalFollowsItsOwnDocuments(t *testing.T) {
 		testWatchClose(t, staging)
 		testWatchClose(t, production)
 		testWatchClose(t, w)
+	})
+}
+
+func TestAnOverlayObservationFoldsChangesWhileOpeningIntoItsInitialUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const buffer = 2
+		cursor, tombstones := newWatchTestCursor(), newWatchTestCursor()
+		w, authors := testWatcher(t, WatcherOptions{Buffer: buffer}, cursor)
+		defer testWatchClose(t, w)
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.open = func(_ context.Context, database string) (snapshotCursor, error) {
+			if database == "Library" {
+				return cursor, nil
+			}
+			close(entered)
+			<-release
+			return tombstones, nil
+		}
+		source := testObserve(t, w, authors)
+		production := testWatchOpen(t, source)
+		defer testWatchClose(t, production)
+		testWatchNext(t, production)
+
+		staging := rehearsals.WithContext(context.Background(), rehearsals.Context{Rehearsal: rehearsals.Definition{Name: "Staging"}})
+		type openedStream struct {
+			stream observable.Stream[Find[author]]
+			err    error
+		}
+		opened := make(chan openedStream, 1)
+		go func() { stream, err := source.Open(staging); opened <- openedStream{stream, err} }()
+		<-entered
+		for range buffer + 1 {
+			cursor.events <- changeEvent(t, "update", "Library", "Authors~staging")
+		}
+		synctest.Wait()
+		if len(opened) != 0 {
+			t.Error("Open returned before the tombstone reader was established")
+		}
+		w.mu.Lock()
+		var startupFailure error
+		for sub := range w.subscribers {
+			if sub.failure != nil {
+				startupFailure = sub.failure
+				break
+			}
+		}
+		w.mu.Unlock()
+		if startupFailure != nil {
+			t.Errorf("startup changes failed a subscriber: %v", startupFailure)
+		}
+
+		close(release)
+		result := <-opened
+		if result.stream != nil {
+			defer testWatchClose(t, result.stream)
+		}
+		if result.err != nil {
+			t.Fatalf("Open failed after startup changes: %v", result.err)
+		}
+		w.mu.Lock()
+		markers := len(result.stream.(*findStream[author]).sub.markers)
+		w.mu.Unlock()
+		if markers != 1 {
+			t.Fatalf("wanted one initial marker after startup changes, got %d", markers)
+		}
+		testWatchNext(t, result.stream)
+
+		for range buffer + 1 {
+			cursor.events <- changeEvent(t, "update", "Library", "Authors~staging")
+		}
+		synctest.Wait()
+		if _, err := result.stream.Next(context.Background()); !errors.Is(err, observable.ErrOverflow) {
+			t.Fatalf("live changes did not overflow the staging subscriber: %v", err)
+		}
+		w.mu.Lock()
+		productionFailure := production.(*findStream[author]).sub.failure
+		w.mu.Unlock()
+		if productionFailure != nil {
+			t.Fatalf("staging overflow affected the production subscriber: %v", productionFailure)
+		}
 	})
 }
 

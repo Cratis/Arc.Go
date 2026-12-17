@@ -84,7 +84,9 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		a.publish(w, r, 400, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 		return
 	}
-	if a.localization != nil && localizationHandshake(r) {
+	name := queries.FullyQualifiedQueryName(e.Identity)
+	transport := a.selectDirectQueryTransport(r, name)
+	if a.localization != nil && transport != queryHTTP && localizationHandshakeRequested(r) {
 		for key := range values {
 			if strings.EqualFold(key, uiLanguageHint) {
 				delete(values, key)
@@ -111,19 +113,18 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		return
 	}
 	ctx := httpPipelineContext(r.Context())
-	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
-	if r.Method != "HEAD" && known && registration.Descriptor().Observable && websockettransport.IsUpgrade(r) {
-		a.directWebSocket(w, r.WithContext(ctx), queries.FullyQualifiedQueryName(e.Identity), request)
+	switch transport {
+	case queryWebSocket:
+		a.directWebSocket(w, r.WithContext(ctx), name, request)
 		return
-	}
-	if r.Method != "HEAD" && known && registration.Descriptor().Observable && acceptsSSE(r) {
-		a.directSSE(w, r.WithContext(ctx), queries.FullyQualifiedQueryName(e.Identity), request)
+	case querySSE:
+		a.directSSE(w, r.WithContext(ctx), name, request)
 		return
 	}
 	if r.Method == "HEAD" {
 		ctx = boundary.WithObservationProbe(ctx)
 	}
-	result, err := a.queries.Perform(ctx, queries.FullyQualifiedQueryName(e.Identity), request)
+	result, err := a.queries.Perform(ctx, name, request)
 	if err == queries.ErrEnumerableRequiresStreaming {
 		a.publish(w, r, http.StatusBadRequest, struct {
 			Message string `json:"message"`
@@ -135,6 +136,31 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		status = http.StatusRequestTimeout
 	}
 	a.publish(w, r, status, result)
+}
+
+type directQueryTransport uint8
+
+const (
+	queryHTTP directQueryTransport = iota
+	queryWebSocket
+	querySSE
+)
+
+func (a *Application) selectDirectQueryTransport(r *http.Request, name queries.FullyQualifiedQueryName) directQueryTransport {
+	if r.Method == http.MethodHead {
+		return queryHTTP
+	}
+	registration, known := a.queries.Lookup(name)
+	if !known || !registration.Descriptor().Observable {
+		return queryHTTP
+	}
+	if websockettransport.IsUpgrade(r) {
+		return queryWebSocket
+	}
+	if acceptsSSE(r) {
+		return querySSE
+	}
+	return queryHTTP
 }
 
 func acceptsSSE(r *http.Request) bool {
