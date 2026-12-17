@@ -67,6 +67,36 @@ transported by Go analysis facts for the selected build, so imported aliases do
 not lose their meaning. Constructors are checked only when explicitly marked
 `arc:validator`, not merely because their names resemble validators.
 
+## ARCCHR0041: write to a Chronicle-backed read model
+
+A read model that a Chronicle projection or reducer builds changes by appending events. A write
+through its MongoDB collection bypasses the events that explain the state and is replaced the next
+time the model is replayed. `arc-vet` reports this with the `arcreadmodelwrites` analyzer. It needs
+no change to how you use the driver or `mongodb.Collection[T]`, which has no write method of its own.
+
+A type is a Chronicle-backed read model when a package registers it with `chronicle.RegisterReadModel[T]`,
+`chronicle.RegisterReducer[R, M]` or `chronicle.RegisterReducerHandlers[M]`. The fact travels to every
+package that imports the registering one. When the registration is in a package your writing code does
+not import, such as `main`, name the type with `-arcreadmodelwrites.models`.
+
+```bash
+/path/to/arc-vet -arcreadmodelwrites.models=example.com/shop/orders.Order ./...
+```
+
+The analyzer reports a call of `InsertOne`, `InsertMany`, `ReplaceOne` or `FindOneAndReplace` on the
+driver's `*mongo.Collection` (`go.mongodb.org/mongo-driver/mongo` or `/v2/mongo`) whose document
+argument is a registered read model, or a pointer or slice of one. The other write methods (`UpdateOne`,
+`UpdateMany`, `DeleteOne`, `DeleteMany`, `FindOneAndUpdate`, `FindOneAndDelete`, `BulkWrite`, `Drop`,
+`Rename`) carry no document type, so they are reported only on `db.Collection("name")` with a constant
+name listed in `-arcreadmodelwrites.collections=orders,customers`. Reads are never reported.
+
+This is a guardrail on statically visible calls, not a security boundary. It does not follow a collection
+held in a variable, a name that is not a constant, a document passed as `any` or `bson.M`, raw commands
+or a client you build yourself. Generated files are not inspected. There is no inline suppression: run
+`arc-vet` on the packages that should be checked, for example a test-data package can be left out of
+the pattern. The same rule exists for
+[.NET](https://www.cratis.io/arc/backend/csharp/chronicle/code-analysis/arcchr0041/) and TypeScript.
+
 ## C# rules that do not apply to Go
 
 These are deliberate language/host differences, not silently implemented rules.
@@ -90,8 +120,8 @@ Exit `0` means no findings, `3` means findings, and `1` means package loading or
 analysis failed. A failed analysis can coexist with declaration findings; it is
 not a clean result. Invalid flags can also fail.
 
-The standard `-json` report uses analyzer keys `arcdeclarations` and `arcauthoring`
-and ARC codes in the `category` field. JSON mode can return zero despite findings
+The standard `-json` report uses analyzer keys `arcdeclarations`, `arcauthoring` and
+`arcreadmodelwrites` and ARC codes in the `category` field. JSON mode can return zero despite findings
 or analysis errors: inspect both diagnostic and error records. Use default text
 mode for an exit-status gate, and use the built executable rather than `go run`
 when distinguishing exit codes.
