@@ -30,6 +30,27 @@ func TestRolesAreNamedByTheirValue(t *testing.T) {
 	}
 }
 
+func TestASystemOwnerRoleIsInTheManifestAsOne(t *testing.T) {
+	support := authorization.NewRole("Support", authorization.Describe("Helps customers"), authorization.SystemOwnerRole())
+	if !support.IsSystemOwnerRole() || reader.IsSystemOwnerRole() {
+		t.Fatal("only the role that says so is a system owner role")
+	}
+	manifest, err := authorization.BuildManifest([]authorization.Role{support, reader}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := map[string]bool{}
+	for _, role := range manifest.Roles {
+		owners[role.Name] = role.SystemOwner
+	}
+	if !owners["Support"] || owners["Reader"] {
+		t.Fatal(owners)
+	}
+	if _, err := authorization.BuildManifest([]authorization.Role{support, authorization.NewRole("Support", authorization.Describe("Helps customers"))}, nil); err == nil {
+		t.Fatal("the same role declared with and without the system owner marker must be refused")
+	}
+}
+
 func TestManifestHoldsDeclaredAndReferencedRolesInOrder(t *testing.T) {
 	manifest, err := authorization.BuildManifest([]authorization.Role{maintainer, reader, reader}, []authorization.Operation{
 		{Kind: authorization.OperationKindQuery, Name: "Workspace.Details", Authorization: &metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"Reader", "Maintainer"}}}}},

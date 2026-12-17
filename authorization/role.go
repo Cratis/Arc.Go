@@ -35,6 +35,7 @@ type Role struct {
 	description  string
 	carries      []string
 	operatorOnly bool
+	systemOwner  bool
 }
 
 // RoleOption states what a role declares beyond its name.
@@ -72,6 +73,13 @@ func OperatorOnly() RoleOption {
 	return func(r *Role) { r.operatorOnly = true }
 }
 
+// SystemOwnerRole states that the role is for the organization that owns the solution: it is surfaced and assignable only in
+// the system owner tenant, and a holder there holds it in every tenant they enter. It is not [OperatorOnly], which says who may
+// assign a role rather than where. Declaring it grants it to nobody.
+func SystemOwnerRole() RoleOption {
+	return func(r *Role) { r.systemOwner = true }
+}
+
 // RoleName returns the name of the role.
 func (r Role) RoleName() string { return r.name }
 
@@ -83,6 +91,9 @@ func (r Role) CarriedRoles() []string { return slices.Clone(r.carries) }
 
 // IsOperatorOnly reports whether only the operator may assign the role.
 func (r Role) IsOperatorOnly() bool { return r.operatorOnly }
+
+// IsSystemOwnerRole reports whether the role is for the organization that owns the solution.
+func (r Role) IsSystemOwnerRole() bool { return r.systemOwner }
 
 // Names returns the names of roles, to put them in a requirement:
 // metadata.AuthorizationRequirement{Roles: authorization.Names(Maintainer, Reader)}.

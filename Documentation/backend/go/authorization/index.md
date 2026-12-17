@@ -38,6 +38,16 @@ var Maintainer = authorization.NewRole("Maintainer",
     authorization.OperatorOnly())
 ```
 
+A role for the organization that owns the solution, such as its support staff, is a system owner role. It is surfaced and
+assignable only in the system owner tenant, and a holder there holds it in every tenant they enter. It is not `OperatorOnly`,
+which says who may assign a role rather than where:
+
+```go
+var Support = authorization.NewRole("Support",
+    authorization.Describe("Helps customers on behalf of the system owner"),
+    authorization.SystemOwnerRole())
+```
+
 Put the names in a requirement with `authorization.Names`, and declare the roles in `authorization.Options.Roles`:
 
 ```go
@@ -52,7 +62,7 @@ arc.Options{Authorization: authorization.Options{Roles: []authorization.Role{Rea
 Identity. Plain strings in `Roles` keep working. Declaring a role grants it to nobody and changes no check.
 
 `GET /.cratis/authorization` answers the manifest in the shape of Arc on .NET: the declared roles ordered by name, each with its
-`description`, `carries` and `operatorOnly`, and `operations` with the `roles`, `policies` and `allowsAnonymous` of every command and
+`description`, `carries`, `operatorOnly` and `systemOwner`, and `operations` with the `roles`, `policies` and `allowsAnonymous` of every command and
 query. A role that an operation names without a declaration is in it with an empty description. A role with a blank name, one
 that carries itself and one declared twice with different content fail `Build`. The route is a discovery route, exposed as
 described in [protect discovery endpoints](../introspection/index.md).
