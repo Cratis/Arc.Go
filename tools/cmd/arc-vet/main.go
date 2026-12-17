@@ -10,5 +10,5 @@ import (
 )
 
 func main() {
-	multichecker.Main(artifacts.DeclarationAnalyzer, artifacts.AuthoringAnalyzer)
+	multichecker.Main(artifacts.DeclarationAnalyzer, artifacts.AuthoringAnalyzer, artifacts.ReadModelWriteAnalyzer)
 }

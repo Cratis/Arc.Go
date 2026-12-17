@@ -63,6 +63,18 @@ This is a partial Go translation of
 not the complete C# analyzer suite. Operation and decision diagnostics are not
 implemented.
 
+## ARCCHR0041: write to a Chronicle-backed read model
+
+The `arcreadmodelwrites` analyzer reports `InsertOne`, `InsertMany`, `ReplaceOne` and
+`FindOneAndReplace` on the MongoDB driver's `mongo.Collection` when the document is a type
+registered with `chronicle.RegisterReadModel`, `RegisterReducer` or `RegisterReducerHandlers`,
+because only a projection or reducer may change such a model. Name a type registered in a
+package your code does not import with `-arcreadmodelwrites.models=import/path.Type`, and
+list collection names with `-arcreadmodelwrites.collections=orders` to report any write on
+`db.Collection("orders")`. See the
+[reference](https://github.com/Cratis/Arc.Go/blob/develop/Documentation/backend/go/generation/arc-vet.md#arcchr0041-write-to-a-chronicle-backed-read-model)
+for what it recognizes and what it does not.
+
 ## Output and exit status
 
 The default text output includes `file:line:column`, the ARC code, and a recovery
@@ -71,7 +83,7 @@ Go analysis driver, exit `0` means no findings, `3` means findings, and `1` mean
 loading or analysis failed. Invalid command-line flags can also fail.
 
 `-json` emits the standard Go analysis report, including ARC diagnostic categories
-under analyzer keys `arcdeclarations` and `arcauthoring`. **JSON mode can return zero despite findings or analysis errors:**
+under analyzer keys `arcdeclarations`, `arcauthoring` and `arcreadmodelwrites`. **JSON mode can return zero despite findings or analysis errors:**
 consumers must inspect both diagnostic and error records. Use default text mode
 for an exit-status gate. `go run` can wrap the executable's nonzero exit status;
 use the built command when distinguishing exit codes.
