@@ -85,6 +85,10 @@ type watchSubscriber struct {
 	closing  bool
 	removed  bool
 	active   chan struct{}
+
+	// opening is protected by w.mu and stays set until Open returns. Live fan-out
+	// skips opening subscribers because the initial marker supersedes startup changes.
+	opening bool
 }
 
 // NewWatcher validates options without I/O or goroutines. lifetime must be an
@@ -136,6 +140,11 @@ func (s *watchSubscriber) live() bool {
 		}
 	}
 	return true
+}
+
+// acceptsInvalidation requires w.mu.
+func (s *watchSubscriber) acceptsInvalidation(event namespaceEvent, database string) bool {
+	return !s.opening && event.database == database && s.observed[database][event.collection]
 }
 
 // databaseFor requires w.mu. It returns the shared reader of a database, creating an unstarted
@@ -280,7 +289,7 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		}
 		w.mu.Lock()
 		for s := range d.subs {
-			if event.database == d.name && s.observed[d.name][event.collection] {
+			if s.acceptsInvalidation(event, d.name) {
 				w.enqueue(s)
 			}
 		}

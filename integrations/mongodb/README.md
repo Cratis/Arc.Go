@@ -261,6 +261,9 @@ collection of each layer in its event store database, such as
 `Library+es+Default~staging`. It then holds one shared reader per database, every
 one counting against `MaxDatabases`; its initial instruction waits until all of
 them are established, and the loss of any one ends it with `ErrResnapshotRequired`.
+Changes observed while `Open` is still establishing the subscription are folded
+into the initial instruction and do not count against `Buffer`; overflow applies
+only once `Open` has returned.
 
 A stream retains only Open's cancellation channel and copied deadline, not the
 performer's context, query metadata or custom cancellation cause. When it first
