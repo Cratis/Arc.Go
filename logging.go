@@ -131,7 +131,7 @@ func (a *Application) serveObserved(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	base := &responseWriter{ResponseWriter: w}
 	if l := a.localization; l != nil {
-		tag := l.selectLanguage(r, a.options.HTTP.MaxQueryBytes)
+		tag := l.selectLanguage(r, a.options.HTTP.MaxQueryBytes, a.localizationHandshake(r))
 		r = r.WithContext(WithUILanguage(r.Context(), tag))
 		// Apply at commit to include downstream Vary tokens and keep
 		// even reader-controlled and raw responses private in cookie mode.

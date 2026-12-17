@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,6 +21,42 @@ import (
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/arc.go/validation"
 )
+
+func TestLocalizedJSONQueryBindsHintWithMixedAccept(t *testing.T) {
+	b, err := arc.NewBuilder(arc.Options{Localization: &arc.LocalizationOptions{Languages: []string{"en", "fr", "nb"}, Default: "en"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type input struct{ Hint string }
+	if err := queries.Register[builderModel](b, "ReadLanguage",
+		queries.Function(func(ctx context.Context, in input) ([]builderModel, error) {
+			return []builderModel{{Name: arc.UILanguage(ctx) + ":" + in.Hint}}, nil
+		}),
+		queries.WithArguments(queries.BindArgument("_cratisUiCulture", func(in *input, value string) { in.Hint = value }, queries.ArgumentOptions[string]{})),
+		queries.WithPath[input]("/read-language"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/read-language?_cratisUiCulture=fr", nil)
+	r.Header.Set("Accept", "application/json, text/event-stream")
+	r.Header.Set("Accept-Language", "nb")
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Language") != "nb" {
+		t.Fatalf("JSON response: %d %v", w.Code, w.Header())
+	}
+	var payload struct{ Data []builderModel }
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(payload.Data, []builderModel{{Name: "nb:fr"}}) {
+		t.Fatalf("JSON data: %+v", payload.Data)
+	}
+}
 
 func TestLocalizedDirectSSEDoesNotBindHandshakeHint(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{Localization: &arc.LocalizationOptions{Languages: []string{"en", "fr"}, Default: "en"}})

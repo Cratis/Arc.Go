@@ -12,13 +12,13 @@ import (
 
 	"github.com/cratis/arc.go/internal/localization"
 	"github.com/cratis/arc.go/internal/websockettransport"
+	"github.com/cratis/arc.go/queries"
 )
 
 const uiLanguageHint = "_cratisUiCulture"
 const cultureCookie = ".AspNetCore.Culture"
 
-func (l *requestLocalization) selectLanguage(r *http.Request, maxQueryBytes int) string {
-	stream := localizationHandshake(r)
+func (l *requestLocalization) selectLanguage(r *http.Request, maxQueryBytes int, stream bool) string {
 	var query url.Values
 	if (stream || slices.Contains(l.providers, QueryString)) && len(r.URL.RawQuery) <= maxQueryBytes {
 		values, err := url.ParseQuery(r.URL.RawQuery)
@@ -101,7 +101,18 @@ func readCultureCookie(lines []string) string {
 	return culture
 }
 
-func localizationHandshake(r *http.Request) bool {
+func (a *Application) localizationHandshake(r *http.Request) bool {
+	if !localizationHandshakeRequested(r) {
+		return false
+	}
+	// Arc query routes know which transport will handle the request.
+	if endpoint, matched := a.routeTable[r.URL.Path][r.Method]; matched && !strings.HasPrefix(endpoint.Identity, "/.cratis/") {
+		return a.selectDirectQueryTransport(r, queries.FullyQualifiedQueryName(endpoint.Identity)) != queryHTTP
+	}
+	return true
+}
+
+func localizationHandshakeRequested(r *http.Request) bool {
 	if r.Method != http.MethodGet || strings.EqualFold(r.URL.Path, hubSSEPath+"/subscribe") || strings.EqualFold(r.URL.Path, hubSSEPath+"/unsubscribe") {
 		return false
 	}
