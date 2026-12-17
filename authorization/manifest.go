@@ -23,6 +23,7 @@ type RoleDeclaration struct {
 	Description  string   `json:"description"`
 	Carries      []string `json:"carries"`
 	OperatorOnly bool     `json:"operatorOnly"`
+	SystemOwner  bool     `json:"systemOwner"`
 }
 
 // OperationAuthorization is what a command or a query requires, in the manifest.
@@ -108,11 +109,11 @@ func normalize(role Role) (RoleDeclaration, error) {
 			return RoleDeclaration{}, fmt.Errorf("%w: the role %q carries itself", ErrInvalidConfiguration, role.name)
 		}
 	}
-	return RoleDeclaration{Name: role.name, Description: role.description, Carries: carries, OperatorOnly: role.operatorOnly}, nil
+	return RoleDeclaration{Name: role.name, Description: role.description, Carries: carries, OperatorOnly: role.operatorOnly, SystemOwner: role.systemOwner}, nil
 }
 
 func sameRole(a, b RoleDeclaration) bool {
-	return a.Name == b.Name && a.Description == b.Description && a.OperatorOnly == b.OperatorOnly && slices.Equal(a.Carries, b.Carries)
+	return a.Name == b.Name && a.Description == b.Description && a.OperatorOnly == b.OperatorOnly && a.SystemOwner == b.SystemOwner && slices.Equal(a.Carries, b.Carries)
 }
 
 func describe(operation Operation) OperationAuthorization {
