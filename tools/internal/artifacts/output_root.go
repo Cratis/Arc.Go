@@ -12,8 +12,8 @@ import (
 
 // openOutputRoot anchors creation at the nearest existing directory. Subsequent
 // mutations use Root to prevent symlink replacements from escaping that anchor.
-func openOutputRoot(path string) (*os.Root, error) {
-	if err := safeOutputPath(path); err != nil {
+func openOutputRoot(base, path string) (*os.Root, error) {
+	if err := safeOutputPath(base, path); err != nil {
 		return nil, err
 	}
 	existing := path

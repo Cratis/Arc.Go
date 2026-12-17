@@ -13,6 +13,136 @@ import (
 	"testing"
 )
 
+func TestSafeOutputPath(t *testing.T) {
+	mkdir := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlink := func(t *testing.T, target, path string) {
+		t.Helper()
+		if err := os.Symlink(target, path); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}
+	tests := []struct {
+		name        string
+		basePath    string
+		outputPath  string
+		setup       func(t *testing.T, parent, base, outside string)
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:       "normal_path_inside_base",
+			outputPath: "web/nested/A.ts",
+			setup: func(t *testing.T, _, base, _ string) {
+				mkdir(t, filepath.Join(base, "web"))
+			},
+		},
+		{name: "base_itself"},
+		{
+			name:       "symlink_leaf",
+			outputPath: "A.ts",
+			setup: func(t *testing.T, _, base, outside string) {
+				target := filepath.Join(outside, "keep")
+				put(t, target, "untouched")
+				symlink(t, target, filepath.Join(base, "A.ts"))
+			},
+			wantErr:     true,
+			errContains: "symlink",
+		},
+		{
+			name:       "symlink_ancestor_below_base",
+			outputPath: "web/A.ts",
+			setup: func(t *testing.T, _, base, outside string) {
+				symlink(t, outside, filepath.Join(base, "web"))
+			},
+			wantErr:     true,
+			errContains: "symlink",
+		},
+		{
+			name:       "symlink_ancestor_above_base",
+			basePath:   "link/module",
+			outputPath: "A.ts",
+			setup: func(t *testing.T, parent, _, _ string) {
+				symlink(t, parent, filepath.Join(parent, "link"))
+			},
+			wantErr:     true,
+			errContains: "symlink",
+		},
+		{
+			name:       "non_directory_ancestor",
+			outputPath: "web/A.ts",
+			setup: func(t *testing.T, _, base, _ string) {
+				put(t, filepath.Join(base, "web"), "user")
+			},
+			// The OS may report ENOTDIR before the explicit ancestor check runs.
+			wantErr: true,
+		},
+		{
+			name:       "case_collision_below_base",
+			outputPath: "web/A.ts",
+			setup: func(t *testing.T, _, base, _ string) {
+				put(t, filepath.Join(base, "web", "a.ts"), "user")
+			},
+			wantErr:     true,
+			errContains: "case-colliding",
+		},
+		{
+			name:       "case_collision_directory_below_base",
+			outputPath: "web/A.ts",
+			setup: func(t *testing.T, _, base, _ string) {
+				mkdir(t, filepath.Join(base, "Web"))
+			},
+			wantErr:     true,
+			errContains: "case-colliding",
+		},
+		{
+			name:        "traversal_outside_base",
+			outputPath:  "../escape.ts",
+			wantErr:     true,
+			errContains: "outside trusted root",
+		},
+		{
+			name:       "case_variant_above_base_not_scanned",
+			basePath:   "MODULE",
+			outputPath: "A.ts",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := filepath.Join(parent, "module")
+			mkdir(t, base)
+			outside := t.TempDir()
+			if test.setup != nil {
+				test.setup(t, parent, base, outside)
+			}
+			if test.basePath != "" {
+				base = filepath.Join(parent, test.basePath)
+			}
+			path := base
+			if test.outputPath != "" {
+				// Leave any traversal for safeOutputPath to clean and reject.
+				path += string(filepath.Separator) + filepath.FromSlash(test.outputPath)
+			}
+			err = safeOutputPath(base, path)
+			if test.wantErr {
+				if err == nil || !strings.Contains(err.Error(), test.errContains) {
+					t.Fatalf("safeOutputPath error = %v, want an error containing %q", err, test.errContains)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func publication(t *testing.T) (string, string, ApplicationProfile, *Graph, []ownedOutput) {
 	t.Helper()
 	module, err := filepath.EvalSymlinks(t.TempDir())
