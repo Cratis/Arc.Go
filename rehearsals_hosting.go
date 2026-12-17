@@ -90,6 +90,7 @@ func (b *Builder) buildRehearsals(a *Application, evaluator *authorization.Evalu
 // admitRehearsal resolves the rehearsal of an authenticated request. A refused rehearsal is
 // answered with 403 and the body {"refusal": "..."}, and never run in production. The refusal of
 // an authenticated caller with a well-formed name is audited as RehearsalSelectionRefused.
+// A request that expects a different rehearsal is answered with 409 without auditing it.
 func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (context.Context, bool, error) {
 	ctx := r.Context()
 	principal, _ := identity.PrincipalFrom(ctx)
@@ -101,9 +102,6 @@ func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (co
 	})
 	if err != nil {
 		return ctx, false, err
-	}
-	if resolution.OverridesDropped && a.options.Logger != nil {
-		a.options.Logger.InfoContext(ctx, "A request sent availability overrides it may not apply; they were dropped", "path", r.URL.Path)
 	}
 	if resolution.Refusal != rehearsals.Accepted {
 		requested := resolution.Requested
@@ -121,9 +119,36 @@ func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (co
 		a.publish(w, r, http.StatusForbidden, rehearsals.RefusalResponse{Refusal: resolution.Refusal.Wire()})
 		return ctx, false, nil
 	}
+	if effective := unexpectedRehearsal(r.Header, resolution.Context); effective != "" {
+		a.publish(w, r, http.StatusConflict, struct {
+			Refusal   string `json:"refusal"`
+			Effective string `json:"effective"`
+		}{Refusal: "rehearsal-mismatch", Effective: effective})
+		return ctx, false, nil
+	}
+	if resolution.OverridesDropped && a.options.Logger != nil {
+		a.options.Logger.InfoContext(ctx, "A request sent availability overrides it may not apply; they were dropped", "path", r.URL.Path)
+	}
 	ctx = rehearsals.WithContext(ctx, resolution.Context)
 	a.auditAdmitted(ctx, resolution.Context)
 	return ctx, true, nil
+}
+
+// unexpectedRehearsal returns the effective rehearsal on a mismatch, or empty when the caller's
+// expectation matches or it made no claim.
+func unexpectedRehearsal(header http.Header, rehearsal rehearsals.Context) string {
+	expected := headerValues(header, rehearsals.ExpectedRehearsalHeader)
+	if len(expected) == 0 {
+		return ""
+	}
+	effective := string(rehearsal.Name())
+	if rehearsal.IsProduction() {
+		effective = "production"
+	}
+	if len(expected) == 1 && strings.EqualFold(strings.TrimSpace(expected[0]), effective) {
+		return ""
+	}
+	return effective
 }
 
 func (a *Application) auditAdmitted(ctx context.Context, rehearsal rehearsals.Context) {

@@ -15,6 +15,8 @@ import (
 const (
 	// Header selects the rehearsal of a request; absent is production.
 	Header = "x-cratis-rehearsal"
+	// ExpectedRehearsalHeader states the rehearsal a caller expects, without selecting it.
+	ExpectedRehearsalHeader = "x-cratis-expected-rehearsal"
 	// BranchHeader is never selectable from outside, and never read from a caller.
 	BranchHeader = "x-cratis-branch"
 	// AvailabilityOverridesHeader carries the caller's v1 availability overrides.
