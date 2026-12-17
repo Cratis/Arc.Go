@@ -20,11 +20,14 @@
     "cratis/fundamentals",
     "cratis/methodology/governed-releases",
     "cratis/arc/core",
-    "cratis/arc/identity"
+    "cratis/arc/identity",
+    "cratis/engineering/go",
+    "cratis/arc/go"
   ],
   "languages": [
     "language-agnostic",
     "markdown",
-    "shell"
+    "shell",
+    "go"
   ]
 }

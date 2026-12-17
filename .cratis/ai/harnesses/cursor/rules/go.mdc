@@ -6,6 +6,6 @@ alwaysApply: false
 
 # Go language adapter
 
-Read and follow `@.cratis/ai/rules/go.md` and
-`@Documentation/project-context.md`. Load the relevant Go skills from
+Read and follow `@.cratis/ai/rules/go.md`,
+`@.cratis/ai/rules/go-engineering.md` and `@Documentation/project-context.md`. Load the relevant Go skills from
 `.cratis/ai/skills/`. This repository-owned adapter contains no separate policy.
