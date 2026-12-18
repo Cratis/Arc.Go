@@ -41,6 +41,8 @@ func TestSSEInitialSubscriptionOriginPrecedesInputAndAuthentication(t *testing.T
 		{name: "allowed cross-site", origins: []string{"https://ALLOWED.example"}, fetchSite: "cross-site", want: 414},
 		{name: "missing origin", want: 414},
 		{name: "cross-site without origin", fetchSite: "CrOsS-SiTe", want: 403},
+		{name: "cross-site first in a list without origin", fetchSite: "cross-site, x", want: 403},
+		{name: "cross-site later in a list without origin", fetchSite: "x, CrOsS-SiTe ", want: 403},
 		{name: "wildcard still checks fetch site", fetchSite: "cross-site", wildcard: true, want: 403},
 		{name: "wildcard trusts opaque origin", origins: []string{"null"}, wildcard: true, want: 414},
 		{name: "wildcard trusts other site", origins: []string{"https://other.example"}, wildcard: true, want: 414},
@@ -184,6 +186,34 @@ func TestSSEInitialSubscriptionUsesQueryAuthorization(t *testing.T) {
 	}
 }
 
+func TestSSEInitialSubscriptionIgnoresPayloadConnectionID(t *testing.T) {
+	b, err := arc.NewBuilder(arc.Options{Observable: arc.ObservableOptions{SingleRequestSubscribe: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := observable.NewState(builderModel{Name: "first"}, observable.SubjectOptions[builderModel]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerHubState(t, b, state, nil)
+	a, server := startSSEServer(t, b, false)
+	other := openTestHub(t, server, nil)
+	body, err := json.Marshal(map[string]any{"connectionId": other.id, "queryId": "q", "request": hubQueryRequest(a)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := sseHub + "?subscribe=" + base64.RawURLEncoding.EncodeToString(body)
+	response := openSSE(t, server, http.MethodGet, path, "")
+	reader := bufio.NewReader(response.Body)
+	id := assertInitialSSEConnected(t, response, reader)
+	if id == other.id {
+		t.Fatal("initial subscription reused the supplied connection ID")
+	}
+	if frame := readSSEResult(t, reader); frame["type"] != "QueryResult" || frame["queryId"] != "q" {
+		t.Fatal(frame)
+	}
+}
+
 func initialSSEPath(t *testing.T, a *arc.Application) string {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{"queryId": "q", "revision": 2, "request": hubQueryRequest(a)})
@@ -195,15 +225,17 @@ func initialSSEPath(t *testing.T, a *arc.Application) string {
 	return sseHub + "?subscribe=" + url.QueryEscape(base64.URLEncoding.EncodeToString(body))
 }
 
-func assertInitialSSEConnected(t *testing.T, response *http.Response, reader *bufio.Reader) {
+func assertInitialSSEConnected(t *testing.T, response *http.Response, reader *bufio.Reader) string {
 	t.Helper()
 	if response.StatusCode != http.StatusOK {
 		t.Fatal(response.StatusCode)
 	}
 	frame := readSSEResult(t, reader)
-	if frame["type"] != "Connected" || frame["supportsSingleRequestSubscribe"] != true || frame["payload"] == "" || frame["payload"] == nil {
+	id, ok := frame["payload"].(string)
+	if frame["type"] != "Connected" || frame["supportsSingleRequestSubscribe"] != true || !ok || id == "" {
 		t.Fatal(frame)
 	}
+	return id
 }
 
 func TestSSEInitialSubscriptionWorksAcrossReplicasAndJoinsOnCancellation(t *testing.T) {

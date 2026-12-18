@@ -6,6 +6,7 @@ package arc
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -110,6 +111,9 @@ func (a *Application) connectSSEHub(c *hubConnection, initial *streaming.SSECont
 		return nil
 	}
 	if _, err := a.startSSESubscription(c, *initial, c.ctx); err != nil {
+		if errors.Is(err, streaming.ErrDraining) {
+			return err
+		}
 		return a.sendHub(c, nil, streaming.Message{Type: "Error", QueryID: initial.QueryID, Revision: initial.Revision, Payload: "Unable to admit observable query subscription."}, false)
 	}
 	return nil
@@ -138,9 +142,7 @@ func normalizeObservableOrigins(options *ObservableOptions) error {
 func (a *Application) initialSSEOriginAllowed(r *http.Request) bool {
 	origins := headerValues(r.Header, "Origin")
 	if len(origins) == 0 {
-		return !slices.ContainsFunc(headerValues(r.Header, "Sec-Fetch-Site"), func(site string) bool {
-			return strings.EqualFold(strings.TrimSpace(site), "cross-site")
-		})
+		return !hasCrossSiteFetchToken(r.Header)
 	}
 	if len(origins) != 1 || strings.ContainsAny(strings.TrimSpace(origins[0]), ", \t") {
 		return false
@@ -161,6 +163,17 @@ func (a *Application) initialSSEOriginAllowed(r *http.Request) bool {
 		scheme = "https"
 	}
 	return origin == normalizeInitialSSEOrigin(scheme+"://"+r.Host)
+}
+
+func hasCrossSiteFetchToken(header http.Header) bool {
+	for _, value := range headerValues(header, "Sec-Fetch-Site") {
+		for token := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "cross-site") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var originDNSName = regexp.MustCompile(`^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?$`)
