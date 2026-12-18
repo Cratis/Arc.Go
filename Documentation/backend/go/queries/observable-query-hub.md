@@ -116,16 +116,18 @@ the query ID. Closing the stream ends the subscription. Without `subscribe`, the
 GET opens the usual stream. Clients can use the separate POST when the capability
 flag is absent.
 
-Requests with `subscribe` check the origin first, returning 403 for an untrusted
-origin. The origin must be a single HTTP(S) origin with no userinfo, path, query
-or fragment. It must match the request's TLS scheme and Host (including the
+A GET with `subscribe` returns 403 for an untrusted origin even when the feature
+is disabled. The origin must be a single HTTP(S) origin with no userinfo, path,
+query or fragment. It must match the request's TLS scheme and Host (including the
 effective port) or an entry in `Observable.AllowedOrigins`. Forwarded headers
-are ignored. A missing `Origin` is allowed unless `Sec-Fetch-Site` is `cross-site`.
-A `"*"` entry trusts any single present origin, including `null`, for this mode
-only. Use exact origins instead of `"*"` for credentialed streams. The server
-returns 400 if the feature is disabled or the parameter is malformed and 414 if
-the encoded value exceeds 4 KiB. Base64url is not encryption: do not send secrets
-in this parameter, and configure proxies and access logging to omit query strings.
+are ignored. Without `Origin`, any comma-separated `Sec-Fetch-Site` token that
+matches `cross-site` after trimming and ignoring case causes rejection. A `"*"`
+entry trusts any single present origin, including `null`, for this mode only.
+Use exact origins instead of `"*"` for credentialed streams. After the origin
+check, the server returns 400 if the feature is disabled or the parameter is
+malformed and 414 if the encoded value exceeds 4 KiB. Base64url is not encryption:
+do not send secrets in this parameter, and configure proxies and access logging
+to omit query strings.
 
 This avoids affinity for the initial subscribe only. Any subsequent POST still
 needs to reach the instance that owns the stream.
