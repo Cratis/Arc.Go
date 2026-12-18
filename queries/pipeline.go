@@ -46,6 +46,9 @@ type PipelineOptions struct {
 	RequireTenant     bool
 	Clock             func() time.Time
 	CleanupTimeout    time.Duration
+	// ReservedRequestKeys are additional request keys the host reads, such as the configured
+	// tenant query parameter. A caller-identity parameter may not use them, in any casing.
+	ReservedRequestKeys []string
 	// MaximumWait bounds observable waits; zero means five minutes.
 	MaximumWait time.Duration
 	// MaxObservations includes active and unjoined observations; zero means 1024.
@@ -135,6 +138,9 @@ func (r *Registry) Build(o PipelineOptions) (Pipeline, error) {
 				q.renderer = &copy
 				q.dataType = entry.dataType
 			}
+		}
+		if err := q.checkHostKeys(o.ReservedRequestKeys); err != nil {
+			return nil, err
 		}
 		if !validModelShape(q.modelType, q.dataType) {
 			return nil, &RegistrationError{q.descriptor.Identity(), ErrResponseType}
@@ -339,20 +345,30 @@ func (p *queryPipeline) perform(ctx context.Context, scope *execution.Scope, nam
 	d := result.Details()
 	d.CorrelationID = id
 	result = NewResult(d, serialization.Optional[any]{})
+	// A caller-identity query is refused before any request input is read and is stripped of spoofed keys.
+	if !q.CallerIdentityAvailable(ctx) {
+		result = Merge(result, Unauthorized[any](id, "caller identity required"))
+		return finish(nil)
+	}
+	request = q.stripCallerIdentity(request)
 	localized := localization.DescriptorsEnabled(ctx)
 	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
 		result = Merge(result, WithValidationResults[any](id, findings...))
 		return finish(nil)
 	}
+	principal, _ := identity.PrincipalFrom(ctx)
 	var arguments any
-	if err := boundary.Call(ctx, func(context.Context) error { var err error; arguments, err = q.bind(request, localized); return err }); err != nil {
+	if err := boundary.Call(ctx, func(context.Context) error {
+		var err error
+		arguments, err = q.bind(request, localized, principal)
+		return err
+	}); err != nil {
 		return finish(err)
 	}
 	prepared, err := p.options.Authorization.Prepare(ctx, authorization.Target{Kind: authorization.Query, Identity: string(name)})
 	if err != nil {
 		return finish(err)
 	}
-	principal, _ := identity.PrincipalFrom(ctx)
 	tenant, _ := tenancy.TenantFrom(ctx)
 	if p.options.RequireTenant {
 		if err := tenancy.Require(tenant); err != nil {

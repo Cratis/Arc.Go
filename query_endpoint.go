@@ -74,6 +74,13 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		privateCache(w)
 	}
 	id := correlation.FromContext(r.Context())
+	// Refuse an unidentified caller before any query string, body or argument is read, on every
+	// direct transport (HTTP, wait-for-first, SSE and WebSocket share this path).
+	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
+	if known && !registration.CallerIdentityAvailable(r.Context()) {
+		a.publish(w, r, http.StatusForbidden, queries.Unauthorized[any](id, "caller identity required"))
+		return
+	}
 	var input queries.ReaderInput
 	if len(r.URL.RawQuery) > a.options.HTTP.MaxQueryBytes {
 		a.publish(w, r, 413, queries.FromError[any](id, &queries.ReadError{Malformed: true}))
@@ -93,12 +100,20 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 			}
 		}
 	}
+	// Spoofed caller-identity keys, in either spelling and any case, are dropped before any reader
+	// validates them, so they can neither reach the query nor fail the request.
+	if known {
+		registration.StripCallerIdentityQuery(values)
+	}
 	input.Query = values
 	if method != "GET" {
 		body, status, err := httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
 		if err != nil {
 			a.publish(w, r, status, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 			return
+		}
+		if known {
+			body = registration.StripCallerIdentityJSON(body, "arguments")
 		}
 		input.Body = body
 	}

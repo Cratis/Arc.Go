@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/observable"
 	"github.com/cratis/arc.go/serialization"
@@ -29,7 +30,8 @@ type Registration struct {
 	toSource                                      func(any) (observationSource, error)
 	enumerable                                    bool
 	parameters                                    []Parameter
-	bind                                          func(Request, bool) (any, error)
+	bind                                          func(Request, bool, identity.Principal) (any, error)
+	callerIdentity                                []callerIdentityField
 	invoke                                        func(context.Context, *Invocation, any) (any, error)
 	validators                                    []validatorEntry
 	withoutModel                                  bool
@@ -123,7 +125,7 @@ func register[M, A, O any](r Registrar, name string, p Performer[A, O], emission
 		return fail(ErrUnsupportedObservable)
 	}
 	c.descriptor.Observable = source != nil
-	bindings, parameters, err := compileArguments(c.arguments)
+	bindings, parameters, callers, err := compileArguments(c.arguments)
 	if err != nil {
 		return fail(err)
 	}
@@ -155,8 +157,9 @@ func register[M, A, O any](r Registrar, name string, p Performer[A, O], emission
 		}
 	}
 	registration := Registration{emissionType: emission, toSource: source, enumerable: c.enumerable, descriptor: copyDescriptor(c.descriptor), descriptorSet: c.descriptorSet, argumentType: reflect.TypeFor[A](), returnType: output, dataType: data, modelType: m, parameters: parameters, validators: c.validators, withoutModel: c.withoutModel, dependencies: slices.Clone(c.dependencies), renderer: c.renderer, page: page, identity: c.identity}
-	registration.bind = func(request Request, localized bool) (any, error) {
-		return bindArguments(request, bindings, localized)
+	registration.callerIdentity = callers
+	registration.bind = func(request Request, localized bool, principal identity.Principal) (any, error) {
+		return bindArguments(request, bindings, callers, principal, localized)
 	}
 	registration.invoke = func(ctx context.Context, inv *Invocation, a any) (any, error) { return p.call(ctx, inv, a.(A)) }
 	return r.RegisterQuery(registration)

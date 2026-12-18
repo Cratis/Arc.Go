@@ -6,6 +6,7 @@ package artifacts
 import (
 	"fmt"
 	"go/types"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -24,7 +25,23 @@ func (w *wireAnalyzer) fields(t types.Type, arguments bool) ([]FieldDescriptor, 
 	}
 	var fields []FieldDescriptor
 	seenArgs := map[string]bool{}
+	if arguments {
+		if err := w.checkCallerIdentity(t, members); err != nil {
+			return nil, err
+		}
+	}
 	for _, member := range members {
+		if arguments {
+			// A caller-identity argument is filled from the principal on the server, so it never reaches
+			// the wire, a proxy, the metadata artifacts or OpenAPI. Any other spelling is refused.
+			skip, err := w.callerIdentityMember(t, member)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
+				continue
+			}
+		}
 		field, err := w.describeField(t, member, arguments, seenArgs)
 		if err != nil {
 			return nil, err
@@ -300,4 +317,144 @@ func (w *wireAnalyzer) validateQueryDefault(t types.Type, member wireMember, fie
 		return w.fail(t, "query parameter %q has unsupported server default: %v", member.Name, err)
 	}
 	return nil
+}
+
+// callerIdentityMember reports whether member is a valid caller-identity argument, which the wire omits.
+// A marker in any other spelling or on any other type fails generation and never falls through as ordinary.
+func (w *wireAnalyzer) callerIdentityMember(t types.Type, member wireMember) (bool, error) {
+	tag := member.Tag.Get("query")
+	if !strings.Contains(strings.ToLower(tag), "calleridentity") {
+		return false, nil
+	}
+	if tag != "callerIdentity=id" && tag != "callerIdentity=userName" {
+		return false, w.fail(t, "caller identity parameter %s must use exactly query:\"callerIdentity=id\" or query:\"callerIdentity=userName\"", member.Name)
+	}
+	if basic, ok := types.Unalias(member.Type).(*types.Basic); !ok || basic.Kind() != types.String {
+		return false, w.fail(t, "caller identity parameter %s must be a string", member.Name)
+	}
+	return true, nil
+}
+
+// hostReadKeys are lower-cased request keys the host reads besides the query pipeline's own;
+// a caller-identity parameter may not use them under either spelling.
+var hostReadKeys = append(append([]string{}, reservedQueryParameters...), "tenantid", "rehearsal", "purpose", "ui-culture", "_cratisuiculture", ".aspnetcore.culture")
+
+// checkCallerIdentity validates every caller-identity declaration of an arguments type, including
+// members the wire never selects (hidden, unexported, nested, collection or shadowed). Detection
+// never fails open: an unrecognised or misplaced marker fails generation naming the parameter.
+func (w *wireAnalyzer) checkCallerIdentity(t types.Type, members []wireMember) error {
+	accepted := map[string]bool{}
+	taken := map[string]string{}
+	var callers []wireMember
+	for _, member := range members {
+		if !strings.Contains(strings.ToLower(member.Tag.Get("query")), "calleridentity") {
+			continue
+		}
+		if _, err := w.callerIdentityMember(t, member); err != nil {
+			return err
+		}
+		accepted[fmt.Sprint(member.Index)] = true
+		callers = append(callers, member)
+		for _, name := range []string{member.Name, goFieldName(t, member.Index)} {
+			key := strings.ToLower(name)
+			if slices.Contains(hostReadKeys, key) {
+				return w.fail(t, "caller identity parameter %s: name %q is read by the host", member.Name, name)
+			}
+			if other, ok := taken[key]; ok && other != member.Name {
+				return w.fail(t, "caller identity parameter %s: name %q is already used by %s", member.Name, name, other)
+			}
+			taken[key] = member.Name
+		}
+	}
+	for _, member := range members {
+		if accepted[fmt.Sprint(member.Index)] {
+			continue
+		}
+		for _, name := range []string{member.Name, goFieldName(t, member.Index)} {
+			if other, ok := taken[strings.ToLower(name)]; ok {
+				return w.fail(t, "caller identity parameter %s: an ordinary parameter %q has the same name", other, name)
+			}
+		}
+	}
+	return w.strayCallerIdentity(t, callers)
+}
+
+func goFieldName(root types.Type, index []int) string {
+	current := root
+	name := ""
+	for _, i := range index {
+		current = types.Unalias(current)
+		if pointer, ok := current.(*types.Pointer); ok {
+			current = types.Unalias(pointer.Elem())
+		}
+		st, ok := current.Underlying().(*types.Struct)
+		if !ok || i >= st.NumFields() {
+			return name
+		}
+		name, current = st.Field(i).Name(), st.Field(i).Type()
+	}
+	return name
+}
+
+// strayCallerIdentity walks the whole arguments type and refuses a marker on anything but an
+// accepted direct member. It terminates by visited-type tracking, never by a depth limit.
+func (w *wireAnalyzer) strayCallerIdentity(root types.Type, callers []wireMember) error {
+	acceptedVars := map[*types.Var]bool{}
+	for _, c := range callers {
+		if v := fieldVar(root, c.Index); v != nil {
+			acceptedVars[v] = true
+		}
+	}
+	visited := map[types.Type]bool{}
+	var walk func(t types.Type) error
+	walk = func(t types.Type) error {
+		t = types.Unalias(t)
+		switch u := t.(type) {
+		case *types.Pointer:
+			return walk(u.Elem())
+		case *types.Slice:
+			return walk(u.Elem())
+		case *types.Array:
+			return walk(u.Elem())
+		case *types.Map:
+			if err := walk(u.Key()); err != nil {
+				return err
+			}
+			return walk(u.Elem())
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok || visited[t] {
+			return nil
+		}
+		visited[t] = true
+		for i := range st.NumFields() {
+			field := st.Field(i)
+			if strings.Contains(strings.ToLower(reflect.StructTag(st.Tag(i)).Get("query")), "calleridentity") && !acceptedVars[field] {
+				return w.fail(root, "caller identity parameter %s: only a string argument field may carry callerIdentity=id|userName", field.Name())
+			}
+			if err := walk(field.Type()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root)
+}
+
+func fieldVar(root types.Type, index []int) *types.Var {
+	current := root
+	var field *types.Var
+	for _, i := range index {
+		current = types.Unalias(current)
+		if pointer, ok := current.(*types.Pointer); ok {
+			current = types.Unalias(pointer.Elem())
+		}
+		st, ok := current.Underlying().(*types.Struct)
+		if !ok || i >= st.NumFields() {
+			return nil
+		}
+		field = st.Field(i)
+		current = field.Type()
+	}
+	return field
 }

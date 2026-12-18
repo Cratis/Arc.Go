@@ -5,10 +5,12 @@ package arc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/cratis/arc.go/identity"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
@@ -176,6 +178,22 @@ func (a *Application) readWebSocket(c *hubConnection, socket *websockettransport
 		body, err := socket.Read(c.ctx)
 		if err != nil {
 			return err
+		}
+		if hub {
+			var peek struct {
+				Type    string `json:"type"`
+				QueryID string `json:"queryId"`
+			}
+			_ = json.Unmarshal(body, &peek)
+			if registration, requires := a.hubCallerIdentityQuery(body, "payload"); requires && strings.EqualFold(peek.Type, "Subscribe") {
+				if !registration.CallerIdentityAvailable(c.ctx) {
+					if err := a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID}, false); err != nil {
+						return err
+					}
+					continue
+				}
+				body = registration.StripCallerIdentityJSON(body, "payload", "arguments")
+			}
 		}
 		control, err := streaming.ParseWSControl(body, hub)
 		if err != nil {

@@ -5,6 +5,7 @@ package arc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -139,6 +140,15 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		w.WriteHeader(status)
 		return
 	}
+	if subscribe {
+		registration, requires := a.hubCallerIdentityQuery(body, "request")
+		if requires {
+			if a.refuseHubCallerIdentity(w, r, registration, body) {
+				return
+			}
+			body = registration.StripCallerIdentityJSON(body, "request", "arguments")
+		}
+	}
 	control, err := streaming.ParseSSEControl(body, subscribe)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -256,6 +266,12 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 		admitted <- http.StatusOK
 		return
 	}
+	// Defence in depth: the control request already refused an unidentified caller with 403.
+	if registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(input.QueryName)); known && !registration.CallerIdentityAvailable(ctx) {
+		admitted <- http.StatusForbidden
+		_ = a.sendHub(c, operation, streaming.Message{Type: "Unauthorized"}, true)
+		return
+	}
 	request, mode, err := hubRequest(input)
 	if err != nil {
 		admitted <- http.StatusBadRequest
@@ -326,4 +342,51 @@ func (a *Application) sendHub(c *hubConnection, operation *streaming.Operation, 
 		return c.writer.DeliverTerminal(ctx, body, operation)
 	}
 	return c.writer.Deliver(ctx, body, operation)
+}
+
+// hubCallerIdentityQuery leniently reads the query a hub control names, under envelope (request for
+// SSE, payload for WebSocket), and reports its registration when it takes caller-identity parameters.
+// The strict parser still validates everything afterwards; this only decides the earlier refusal.
+func (a *Application) hubCallerIdentityQuery(body []byte, envelope string) (queries.Registration, bool) {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(body, &raw) != nil {
+		return queries.Registration{}, false
+	}
+	for key, value := range raw {
+		if !strings.EqualFold(key, envelope) {
+			continue
+		}
+		var request struct {
+			QueryName string `json:"queryName"`
+		}
+		if json.Unmarshal(value, &request) != nil {
+			return queries.Registration{}, false
+		}
+		registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(request.QueryName))
+		return registration, known && registration.RequiresCallerIdentity()
+	}
+	return queries.Registration{}, false
+}
+
+// refuseHubCallerIdentity answers 403 and an Unauthorized hub message to an unidentified SSE
+// subscriber before any argument is parsed or counted. It acts only for a connection the caller owns.
+func (a *Application) refuseHubCallerIdentity(w http.ResponseWriter, r *http.Request, registration queries.Registration, body []byte) bool {
+	var peek struct {
+		ConnectionID string `json:"connectionId"`
+		QueryID      string `json:"queryId"`
+	}
+	if json.Unmarshal(body, &peek) != nil || peek.ConnectionID == "" || peek.QueryID == "" {
+		return false
+	}
+	owner, _, err := a.hubOwner(r, peek.ConnectionID, false)
+	if err != nil {
+		return false
+	}
+	c := a.resolveHub(peek.ConnectionID, owner)
+	if c == nil || c.websocket || registration.CallerIdentityAvailable(hubSubscriptionContext(c.ctx, r.Context(), "")) {
+		return false
+	}
+	_ = a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID}, false)
+	w.WriteHeader(http.StatusForbidden)
+	return true
 }

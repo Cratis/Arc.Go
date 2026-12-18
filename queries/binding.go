@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/internal/modelshape"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/serialization"
@@ -94,29 +95,41 @@ func BindArgument[A, T any](name string, set func(*A, T), o ArgumentOptions[T]) 
 	return a
 }
 
-func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter, error) {
+func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter, []callerIdentityField, error) {
 	t := reflect.TypeFor[A]()
 	if t.Kind() != reflect.Struct || t.Name() == "" {
-		return nil, nil, ErrInvalidArguments
+		return nil, nil, nil, ErrInvalidArguments
 	}
 	if err := serialization.ValidateType(t); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	fields, err := modelshape.Fields(t)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	explicitNames := make([]string, len(explicit))
+	for i, a := range explicit {
+		explicitNames[i] = a.parameter.Name
+	}
+	callers, err := compileCallerIdentity(t, fields, explicitNames)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	callerKeys := map[string]bool{}
+	for _, f := range callers {
+		callerKeys[strings.ToLower(f.wire)] = true
 	}
 	overrides := map[string]Argument[A]{}
 	for _, a := range explicit {
 		key := strings.ToLower(a.parameter.Name)
 		if a.err != nil {
-			return nil, nil, a.err
+			return nil, nil, nil, a.err
 		}
 		if a.set == nil || key == "" || reserved(key) {
-			return nil, nil, ErrInvalidArguments
+			return nil, nil, nil, ErrInvalidArguments
 		}
 		if _, ok := overrides[key]; ok {
-			return nil, nil, ErrDuplicate
+			return nil, nil, nil, ErrDuplicate
 		}
 		overrides[key] = a
 	}
@@ -124,11 +137,14 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 	seen := map[string]bool{}
 	for _, field := range fields {
 		if _, err := validation.ParseTags(field.Tag.Get("validate")); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		key := strings.ToLower(field.Name)
+		if callerKeys[key] {
+			continue
+		}
 		if seen[key] || reserved(key) {
-			return nil, nil, ErrInvalidArguments
+			return nil, nil, nil, ErrInvalidArguments
 		}
 		seen[key] = true
 		if a, ok := overrides[key]; ok {
@@ -137,17 +153,17 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 			continue
 		}
 		if err := validateInputType(field.Type, false); err != nil {
-			return nil, nil, fmt.Errorf("argument %s: %w", field.Name, err)
+			return nil, nil, nil, fmt.Errorf("argument %s: %w", field.Name, err)
 		}
 		tags, err := metadata.ParseQueryTags(field.Tag.Get("query"))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		a := Argument[A]{parameter: Parameter{Name: field.Name, Type: field.Type, Required: tags.Required, HasDefault: tags.HasDefault}, preserve: tags.PreservePresence, hasDefault: tags.HasDefault}
 		if tags.HasDefault {
 			a.defaultValue, err = convertRaw(tags.Default, field.Type, directInput, false)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		a.decode = func(raw any, source provenance) (reflect.Value, error) {
@@ -179,17 +195,21 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 	for i, a := range bindings {
 		parameters[i] = a.parameter
 	}
-	return bindings, parameters, nil
+	return bindings, parameters, callers, nil
 }
-func bindArguments[A any](request Request, bindings []Argument[A], localized bool) (any, error) {
+func bindArguments[A any](request Request, bindings []Argument[A], callers []callerIdentityField, principal identity.Principal, localized bool) (any, error) {
+	var target A
 	if request.hasTyped {
 		value, ok := request.typed.(A)
 		if !ok {
 			return nil, ErrInvalidArguments
 		}
-		return value, nil
+		target = value
+		return target, fillCallerIdentity(&target, callers, principal)
 	}
-	var target A
+	if err := fillCallerIdentity(&target, callers, principal); err != nil {
+		return nil, err
+	}
 	var failures []error
 	for _, a := range bindings {
 		raw, present := request.arguments.Get(a.parameter.Name)

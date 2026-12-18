@@ -298,6 +298,23 @@ type QueryTags struct {
 	HasDefault bool
 	// PreservePresence retains missing/null/empty distinctions.
 	PreservePresence bool
+	// CallerIdentity is CallerIdentityID or CallerIdentityUserName when the field is filled from
+	// the authenticated principal instead of the request; empty for an ordinary argument.
+	CallerIdentity string
+}
+
+const (
+	// CallerIdentityID marks a field filled from the authenticated principal's sub claim.
+	CallerIdentityID = "id"
+	// CallerIdentityUserName marks a field filled from preferred_username, else the principal name.
+	CallerIdentityUserName = "userName"
+)
+
+// HasCallerIdentityMarker reports whether a query tag mentions the caller-identity option in any
+// spelling. It is deliberately broader than ParseQueryTags so a malformed or misspelled marker is
+// refused at registration instead of being treated as an ordinary argument.
+func HasCallerIdentityMarker(text string) bool {
+	return strings.Contains(strings.ToLower(text), "calleridentity")
 }
 
 // ParseQueryTags accepts required, default=value and preservePresence. Options
@@ -327,12 +344,20 @@ func ParseQueryTags(text string) (QueryTags, error) {
 				return QueryTags{}, ErrInvalidModel
 			}
 			tags.HasDefault, tags.Default = true, option.Value
+		case "callerIdentity":
+			if option.Value != CallerIdentityID && option.Value != CallerIdentityUserName {
+				return QueryTags{}, fmt.Errorf("%w: callerIdentity must be %q or %q", ErrInvalidModel, CallerIdentityID, CallerIdentityUserName)
+			}
+			tags.CallerIdentity = option.Value
 		default:
 			return QueryTags{}, fmt.Errorf("%w: unknown query option %q", ErrInvalidModel, option.Name)
 		}
 	}
 	if tags.HasDefault && tags.Required {
 		return QueryTags{}, ErrInvalidModel
+	}
+	if tags.CallerIdentity != "" && (tags.HasDefault || tags.Required || tags.PreservePresence) {
+		return QueryTags{}, fmt.Errorf("%w: callerIdentity cannot be combined with other query options", ErrInvalidModel)
 	}
 	return tags, nil
 }

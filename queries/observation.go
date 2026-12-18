@@ -273,13 +273,20 @@ func (p *queryPipeline) admitObservation(ctx context.Context, name FullyQualifie
 		return failure(err)
 	}
 	result = NewResult(Details{CorrelationID: id, Ready: true, Authorized: true}, serialization.Optional[any]{})
+	// A caller-identity query is refused before any request input is read and is stripped of spoofed keys.
+	if !q.CallerIdentityAvailable(ctx) {
+		result = Merge(result, Unauthorized[any](id, "caller identity required"))
+		return failure(nil)
+	}
+	request = q.stripCallerIdentity(request)
 	localized := localization.DescriptorsEnabled(ctx)
 	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
 		result = Merge(result, WithValidationResults[any](id, findings...))
 		return failure(nil)
 	}
+	principal, _ := identity.PrincipalFrom(ctx)
 	var a any
-	if err := boundary.Call(ctx, func(context.Context) error { var err error; a, err = q.bind(request, localized); return err }); err != nil {
+	if err := boundary.Call(ctx, func(context.Context) error { var err error; a, err = q.bind(request, localized, principal); return err }); err != nil {
 		return failure(err)
 	}
 	prepared, err := p.options.Authorization.Prepare(ctx, authorization.Target{Kind: authorization.Query, Identity: string(name)})
@@ -287,7 +294,7 @@ func (p *queryPipeline) admitObservation(ctx context.Context, name FullyQualifie
 		return failure(err)
 	}
 	c := QueryContext{name: name, correlationID: id, receivedAt: receipt.Round(0).UTC(), arguments: request.arguments, parameters: request.parameters}
-	c.principal, _ = identity.PrincipalFrom(ctx)
+	c.principal = principal
 	c.tenant, _ = tenancy.TenantFrom(ctx)
 	if p.options.RequireTenant {
 		if err := tenancy.Require(c.tenant); err != nil {

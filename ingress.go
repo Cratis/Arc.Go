@@ -158,6 +158,14 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 	}
 	principal, _ := result.Principal()
 	ctx = identity.WithPrincipal(ctx, principal)
+	// A caller-identity query refuses an unidentified caller first: before tenant selection,
+	// rehearsal admission, availability and authorization. Other queries are unaffected.
+	if known && matched && e.Method != "POST" && !strings.HasPrefix(e.Identity, "/.cratis/") {
+		if registration, ok := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity)); ok && !registration.CallerIdentityAvailable(ctx) {
+			a.publish(w, r.WithContext(ctx), http.StatusForbidden, queries.Unauthorized[any](correlation.FromContext(ctx), "caller identity required"))
+			return
+		}
+	}
 	var tenant tenancy.ID
 	err = boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
