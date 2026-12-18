@@ -68,6 +68,29 @@ func withinRoot(base, path string) bool {
 	return filepath.Join(base, relative) == path
 }
 
+// rejectModuleOutputRoot compares directories after safeOutputPath has checked
+// for symlinks. Distinct spellings can name the same directory on disk.
+func rejectModuleOutputRoot(moduleRoot, outputRoot string) error {
+	output, err := os.Lstat(outputRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !output.IsDir() {
+		return nil
+	}
+	module, err := os.Stat(moduleRoot)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(module, output) {
+		return fmt.Errorf("TypeScript output root must not be the module root")
+	}
+	return nil
+}
+
 // safeOutputPath checks for symlinks and non-directory ancestors up to the
 // filesystem root, but checks for case collisions only below the trusted base.
 // The output roots must be in a trusted, exclusively controlled workspace.
@@ -257,15 +280,17 @@ func publishOwnedFiles(ctx context.Context, moduleRoot, tsRoot string, typescrip
 	if err != nil {
 		return err
 	}
-	if typescript && tsRoot == moduleRoot {
-		return fmt.Errorf("TypeScript output root must not be the module root")
-	}
 	tsBase := tsRoot
 	if withinRoot(moduleRoot, tsRoot) {
 		tsBase = moduleRoot
 	}
 	if err := safeOutputPath(tsBase, tsRoot); err != nil {
 		return err
+	}
+	if typescript {
+		if err := rejectModuleOutputRoot(moduleRoot, tsRoot); err != nil {
+			return err
+		}
 	}
 	packages := make([]string, 0, len(graph.Packages))
 	for _, pkg := range graph.Packages {

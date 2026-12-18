@@ -155,6 +155,55 @@ func publication(t *testing.T) (string, string, ApplicationProfile, *Graph, []ow
 	outputs := []ownedOutput{{filepath.Join(module, Filename), []byte(Header + "package shop\n")}, {filepath.Join(root, "A.ts"), []byte(Header + "export class A {}\n")}, {filepath.Join(root, "nested", "B.ts"), []byte(Header + "export class B {}\n")}}
 	return module, root, profile, graph, outputs
 }
+
+func TestOwnedPublicationRefusesModuleRootCaseAlias(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(parent, "module-ς")
+	if err := os.Mkdir(module, 0755); err != nil {
+		t.Fatal(err)
+	}
+	moduleInfo, err := os.Stat(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// APFS folds the final sigma to capital sigma, which strings.ToLower
+	// does not fold back to final sigma. Exercise that alias so the graph's
+	// lowercase collision check cannot mask a missing module-root check.
+	root := filepath.Join(parent, "MODULE-Σ")
+	rootInfo, err := os.Stat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		root = filepath.Join(parent, "MODULE-ς")
+		rootInfo, err = os.Stat(root)
+		if errors.Is(err, os.ErrNotExist) {
+			t.Skip("temporary filesystem is case-sensitive")
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(moduleInfo, rootInfo) {
+		t.Fatalf("output root %q does not alias the module root %q", root, module)
+	}
+
+	profile := ApplicationProfile{FormatVersion: GraphVersion, Name: "test"}
+	graph := &Graph{Fingerprint: "fixture"}
+	outputs := []ownedOutput{{filepath.Join(root, "A.ts"), []byte(Header + "export class A {}\n")}}
+	if err := publishOwned(t.Context(), module, root, profile, graph, "", outputs, false, nil); err == nil {
+		t.Fatal("published TypeScript with the module directory as its output root")
+	}
+	entries, err := os.ReadDir(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("refused publication wrote to the module directory: %v", entries)
+	}
+}
+
 func TestOwnedPublicationInventoryAndNoWriteCheck(t *testing.T) {
 	module, root, profile, graph, outputs := publication(t)
 	publish := func(check bool) error {
