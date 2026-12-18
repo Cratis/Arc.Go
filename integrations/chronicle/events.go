@@ -303,13 +303,7 @@ func (i *Integration) Handle(ctx context.Context, inv *commands.Invocation, valu
 		if entry.Route == (Route{}) {
 			entry.Route = frame.options.Route
 		}
-		if entry.Subject == nil && frame.options.Subject != nil {
-			entry.Subject = frame.options.Subject(inv.CommandContext().Command())
-		}
-		if subject, present := inv.CommandContext().Values().Get("chronicle.subject"); present && entry.Subject == nil {
-			v := subject.(string)
-			entry.Subject = &v
-		}
+		entry.Subject = resolveSubject(entry.Subject, frame.options.Subject, inv.CommandContext())
 		enrollment.Entries = append(enrollment.Entries, entry)
 	}
 	for _, schedule := range batch.schedules {
@@ -320,10 +314,26 @@ func (i *Integration) Handle(ctx context.Context, inv *commands.Invocation, valu
 		if entry.Route == (Route{}) {
 			entry.Route = frame.options.Route
 		}
+		entry.Subject = resolveSubject(entry.Subject, frame.options.Subject, inv.CommandContext())
 		enrollment.Schedules = append(enrollment.Schedules, ScheduledEntry{Key: schedule.key, Due: schedule.due, Entry: entry})
 	}
 	if err := i.stage(ctx, inv, enrollment); err != nil {
 		return success, err
 	}
 	return success, nil
+}
+
+func resolveSubject(explicit *string, configured func(any) *string, command commands.CommandContext) *string {
+	if explicit != nil {
+		return explicit
+	}
+	// A returned subject replaces the command-provided subject in .NET.
+	if subject, present := command.Values().Get("chronicle.subject"); present {
+		value := subject.(string)
+		return &value
+	}
+	if configured != nil {
+		return configured(command.Command())
+	}
+	return nil
 }

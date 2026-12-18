@@ -39,7 +39,7 @@ const (
 	Undeclared
 	// SwitchingNotAllowed means the application lock on rehearsal switching is closed.
 	SwitchingNotAllowed
-	// NotPermitted means the caller does not satisfy the rehearsal's authorization policy, or the
+	// NotPermitted means the caller is not authorized, lacks a configured rehearsal role, or the
 	// rehearsal declares no gate at all. Its wire form is forbidden: ask the application owner.
 	NotPermitted
 	// NotAvailable means the rehearsal is not available to the caller: it holds none of the
@@ -122,6 +122,7 @@ func (r Resolver) policy() Policy {
 //   - A Development host accepts the headers as sent, with the widen permission.
 //   - Any other host needs the application lock (AllowRehearsalSwitching) and the policy for a
 //     rehearsal: its availability first (NotAvailable), then its authorization (NotPermitted).
+//     A configured rehearsal role is also required after the policy allows selection.
 //     Overrides are only applied inside a rehearsal that allows them for the caller; production
 //     runs as declared.
 //
@@ -143,18 +144,14 @@ func (r Resolver) Resolve(ctx context.Context, header http.Header, principal ide
 	if !ok {
 		return Resolution{Refusal: Undeclared, Requested: requested}, nil
 	}
-	if !r.Switching.AllowRehearsalSwitching {
-		return Resolution{Refusal: SwitchingNotAllowed, Requested: requested}, nil
-	}
-	policy := r.policy()
-	access, err := policy.AccessTo(ctx, principal, definition)
+	refusal, err := r.RefusalFor(ctx, principal, definition)
 	if err != nil {
 		return Resolution{}, err
 	}
-	if refusal := access.Refusal(); refusal != Accepted {
+	if refusal != Accepted {
 		return Resolution{Refusal: refusal, Requested: requested}, nil
 	}
-	permission, err := policy.OverridePermissionFor(ctx, principal, definition)
+	permission, err := r.policy().OverridePermissionFor(ctx, principal, definition)
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -201,7 +198,8 @@ func read(header http.Header, name string) (string, bool) {
 }
 
 // RefusalFor decides why the caller may not select the declared rehearsal, or Accepted when it
-// may. The application lock is checked first, except on a Development host, which is always open.
+// may. Outside Development the application lock is checked before the policy, and the configured
+// rehearsal roles can narrow a successful policy decision.
 func (r Resolver) RefusalFor(ctx context.Context, principal identity.Principal, rehearsal Definition) (Refusal, error) {
 	if !r.Development && !r.Switching.AllowRehearsalSwitching {
 		return SwitchingNotAllowed, nil
@@ -210,7 +208,14 @@ func (r Resolver) RefusalFor(ctx context.Context, principal identity.Principal, 
 	if err != nil {
 		return Accepted, err
 	}
-	return access.Refusal(), nil
+	refusal := access.Refusal()
+	if r.Development || refusal != Accepted {
+		return refusal, nil
+	}
+	if !r.Switching.holdsRehearsalRole(principal) {
+		return NotPermitted, nil
+	}
+	return Accepted, nil
 }
 
 // AccessTo decides whether the caller may select the declared rehearsal and, when not, who to

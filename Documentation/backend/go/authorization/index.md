@@ -67,6 +67,14 @@ query. A role that an operation names without a declaration is in it with an emp
 that carries itself and one declared twice with different content fail `Build`. The route is a discovery route, exposed as
 described in [protect discovery endpoints](../introspection/index.md).
 
+## Upgrade notes
+
+When upgrading Arc.Go, use field names in struct literals of
+`authorization.RoleDeclaration` and `authorization.Options`. Both structs gained
+fields, so existing positional literals no longer compile. Rewrite them as keyed
+literals, naming the fields you already set and omitting any new fields whose
+zero values you want to keep.
+
 ## Register and compile direct policies
 
 Policies are borrowed concurrently-callable values or `PolicyFunc` closures, not
