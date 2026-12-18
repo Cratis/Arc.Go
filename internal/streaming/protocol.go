@@ -13,13 +13,14 @@ import (
 
 // Message is the hub wire envelope. Absent optional fields are omitted, not null.
 type Message struct {
-	Type                          string    `json:"type"`
-	QueryID                       string    `json:"queryId,omitempty"`
-	Revision                      *Revision `json:"revision,omitempty"`
-	Payload                       any       `json:"payload,omitempty"`
-	Timestamp                     *int64    `json:"timestamp,omitempty"`
-	KeepAliveIntervalMs           int64     `json:"keepAliveIntervalMs,omitempty"`
-	SupportsSubscriptionRevisions bool      `json:"supportsSubscriptionRevisions,omitempty"`
+	Type                           string    `json:"type"`
+	QueryID                        string    `json:"queryId,omitempty"`
+	Revision                       *Revision `json:"revision,omitempty"`
+	Payload                        any       `json:"payload,omitempty"`
+	Timestamp                      *int64    `json:"timestamp,omitempty"`
+	KeepAliveIntervalMs            int64     `json:"keepAliveIntervalMs,omitempty"`
+	SupportsSubscriptionRevisions  bool      `json:"supportsSubscriptionRevisions,omitempty"`
+	SupportsSingleRequestSubscribe bool      `json:"supportsSingleRequestSubscribe,omitempty"`
 }
 
 // SubscriptionRequest is distinct from the QUERY JSON body. Arguments are text
@@ -67,21 +68,48 @@ func ParseSSEControl(body []byte, subscribe bool) (SSEControl, error) {
 		}
 		control.ConnectionID, control.QueryID, control.Revision = unsubscribe.ConnectionID, unsubscribe.QueryID, unsubscribe.Revision
 	}
-	if control.ConnectionID == "" || len(control.ConnectionID) > 256 || control.QueryID == "" || len(control.QueryID) > 256 {
+	if !validControlID(control.ConnectionID) || !validControlID(control.QueryID) {
 		return SSEControl{}, ErrControl
 	}
-	if subscribe {
-		request := control.Request
-		if request == nil || request.QueryName == "" || len(request.QueryName) > 1024 || len(request.Arguments) > 128 {
-			return SSEControl{}, ErrControl
-		}
-		for name := range request.Arguments {
-			if name == "" {
-				return SSEControl{}, ErrControl
-			}
-		}
+	if subscribe && !validSSESubscription(control.Request) {
+		return SSEControl{}, ErrControl
 	}
 	return control, nil
+}
+
+// ParseInitialSSESubscription reads the subscribe envelope of a hub GET. The
+// connection is owned by the GET; a supplied connectionId is not a control field.
+func ParseInitialSSESubscription(body []byte) (SSEControl, error) {
+	if err := uniqueJSON(body); err != nil {
+		return SSEControl{}, err
+	}
+	var initial struct {
+		QueryID  string               `json:"queryId"`
+		Revision *Revision            `json:"revision"`
+		Request  *SubscriptionRequest `json:"request"`
+	}
+	if err := json.Unmarshal(body, &initial); err != nil {
+		return SSEControl{}, ErrControl
+	}
+	control := SSEControl{QueryID: initial.QueryID, Revision: initial.Revision, Request: initial.Request}
+	if !validControlID(control.QueryID) || !validSSESubscription(control.Request) {
+		return SSEControl{}, ErrControl
+	}
+	return control, nil
+}
+
+func validControlID(id string) bool { return id != "" && len(id) <= 256 }
+
+func validSSESubscription(request *SubscriptionRequest) bool {
+	if request == nil || request.QueryName == "" || len(request.QueryName) > 1024 || len(request.Arguments) > 128 {
+		return false
+	}
+	for name := range request.Arguments {
+		if name == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // WSControl uses payload for subscribe, unlike the SSE request envelope.
