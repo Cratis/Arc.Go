@@ -135,9 +135,7 @@ func (a *Application) Start(ctx context.Context) error {
 	}
 	close(l.startDone)
 	l.mu.Unlock()
-	if err == nil && a.discovery == discoveryAnonymous && a.options.Environment != "Development" && a.options.Logger != nil {
-		a.options.Logger.WarnContext(ctx, "Anonymous Arc discovery enabled outside Development")
-	}
+	a.warnStartupSettings(ctx, err)
 	return err
 }
 func (a *Application) startResult() error {

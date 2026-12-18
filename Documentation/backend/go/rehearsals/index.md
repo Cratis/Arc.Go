@@ -81,6 +81,8 @@ err = builder.WithRehearsal(rehearsals.Definition{
 
 The gates are evaluated with the work in production, so anything they read never sees the rehearsal being decided. Set `Options.SwitchingPolicy` to replace the default, `rehearsals.GatesPolicy`, with your own `AccessTo` and `OverridePermissionFor`. The application lock is checked before the policy is asked. A policy error fails the request with 500; it is never a refusal.
 
+`SwitchingOptions.RehearsalRoles`, `OverridePermission`, and `OverrideRoles` are restored for v0.5.0 source compatibility and are deprecated. Outside Development, `RehearsalRoles` only narrows access: after the rehearsal's gates pass, the caller must hold one of the configured roles. An empty list adds no restriction; Development ignores the list. `OverridePermission` and `OverrideRoles` grant no permissions. Arc warns at startup through `Options.Logger` when either is configured. Use the rehearsal's `Access` and `Overrides` for new configuration.
+
 ### Refusals
 
 A rehearsal that is not allowed is refused with 403, never run in production. The body says who to ask:
@@ -92,7 +94,7 @@ A rehearsal that is not allowed is refused with 403, never run in production. Th
 | `refusal` | Means | Ask |
 | --- | --- | --- |
 | `not-available` | The caller holds none of the audiences the rehearsal is available for | The operator |
-| `forbidden` | The caller does not satisfy the rehearsal's policy, or the rehearsal declares no gate | The application owner |
+| `forbidden` | The caller does not satisfy the rehearsal's policy or configured role restriction, or the rehearsal declares no gate | The application owner |
 | `switching-not-allowed` | The application does not allow rehearsal switching | The application owner |
 | `undeclared` | The application does not declare the rehearsal, or the header is not a rehearsal name or sent more than once | |
 
