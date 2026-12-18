@@ -17,7 +17,8 @@ import (
 )
 
 func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
-	if !a.hubOriginAllowed(r) {
+	initial, _ := r.Context().Value(initialSSESubscriptionKey{}).(*streaming.SSEControl)
+	if initial == nil && !a.hubOriginAllowed(r) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -104,10 +105,9 @@ func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
 			a.hostFailure(ctx, "observable hub writer failed", err)
 		}
 	}()
-	if err := a.sendHub(c, nil, streaming.Message{Type: "Connected", Payload: id, KeepAliveIntervalMs: a.options.Observable.KeepAliveInterval.Milliseconds(), SupportsSubscriptionRevisions: true}, false); err != nil {
+	if err := a.connectSSEHub(c, initial); err != nil {
 		return
 	}
-	close(c.connected)
 	select {
 	case <-ctx.Done():
 	case <-c.writer.Done():
@@ -158,22 +158,30 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		w.WriteHeader(hubControlStatus(c.subscriptions.Unsubscribe(control.QueryID, control.Revision)))
 		return
 	}
-	operation, replaced, worker, err := a.reserveHub(c, control)
-	if err != nil || operation == nil {
+	admitted, err := a.startSSESubscription(c, control, r.Context())
+	if err != nil || admitted == nil {
 		w.WriteHeader(hubControlStatus(err))
 		return
 	}
-	ctx := hubSubscriptionContext(operation.Context(), r.Context(), UILanguage(c.ctx))
-	admitted := make(chan int, 1)
-	// The GET connection retains and joins the worker. POST cancellation affects
-	// only waiting for admission; it never lends its resources to the worker.
-	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, admitted)
 	select {
 	case status := <-admitted:
 		w.WriteHeader(status)
 	case <-r.Context().Done():
 		return
 	}
+}
+
+func (a *Application) startSSESubscription(c *hubConnection, control streaming.SSEControl, request context.Context) (<-chan int, error) {
+	operation, replaced, worker, err := a.reserveHub(c, control)
+	if err != nil || operation == nil {
+		return nil, err
+	}
+	ctx := hubSubscriptionContext(operation.Context(), request, UILanguage(c.ctx))
+	// The GET connection retains and joins the worker. Only POST waits for
+	// admission, so the worker must be able to send even without a reader.
+	admitted := make(chan int, 1)
+	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, admitted)
+	return admitted, nil
 }
 func hubRequest(input streaming.SubscriptionRequest) (queries.Request, queries.TransferMode, error) {
 	var parameters queries.Parameters

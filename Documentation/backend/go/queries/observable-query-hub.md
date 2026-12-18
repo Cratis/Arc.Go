@@ -42,7 +42,7 @@ fully qualified identity is `Task.All`:
 {"type":"Subscribe","queryId":"tasks","revision":1,"payload":{"queryName":"Task.All","arguments":{},"transferMode":"delta"}}
 ```
 
-SSE uses `connectionId` and `request`, not the WebSocket payload envelope:
+An SSE subscribe POST uses `connectionId` and `request`, not the WebSocket payload envelope:
 
 ```json
 {"connectionId":"opaque-connection-id","queryId":"tasks","revision":1,"request":{"queryName":"Task.All","arguments":{},"transferMode":"delta"}}
@@ -99,6 +99,37 @@ or binary controls close the physical connection rather than creating a command
 result. Go rejects case-insensitive duplicate JSON members, including Unicode
 simple-fold equivalents.
 
+## Subscribe in the opening SSE request
+
+Set `Observable.SingleRequestSubscribe` to `true` in your `arc.Options` to enable
+`GET /.cratis/queries/sse?subscribe=<base64url>`. It is off by default. Encode the
+UTF-8 JSON subscribe envelope with base64url, leaving out `connectionId`:
+
+```json
+{"queryId":"tasks","revision":1,"request":{"queryName":"Task.All","arguments":{},"transferMode":"delta"}}
+```
+
+The stream sends `Connected` first with `supportsSingleRequestSubscribe: true`,
+then runs the subscription with the GET's caller, tenant and rehearsal. The
+same query authorization applies as for POST: a denial sends `Unauthorized` for
+the query ID. Closing the stream ends the subscription. Without `subscribe`, the
+GET opens the usual stream. Clients can use the separate POST when the capability
+flag is absent.
+
+Requests with `subscribe` check the origin first, returning 403 for an untrusted
+origin. The origin must be a single HTTP(S) origin with no userinfo, path, query
+or fragment. It must match the request's TLS scheme and Host (including the
+effective port) or an entry in `Observable.AllowedOrigins`. Forwarded headers
+are ignored. A missing `Origin` is allowed unless `Sec-Fetch-Site` is `cross-site`.
+A `"*"` entry trusts any single present origin, including `null`, for this mode
+only. Use exact origins instead of `"*"` for credentialed streams. The server
+returns 400 if the feature is disabled or the parameter is malformed and 414 if
+the encoded value exceeds 4 KiB. Base64url is not encryption: do not send secrets
+in this parameter, and configure proxies and access logging to omit query strings.
+
+This avoids affinity for the initial subscribe only. Any subsequent POST still
+needs to reach the instance that owns the stream.
+
 ## Own SSE controls securely
 
 SSE controls must match the GET's verified subject, authentication state and tenant
@@ -130,9 +161,10 @@ supply verified host/session evidence instead. Parallel connections use differen
 cookie names; eligible later hub responses expire closed cookies.
 
 Same-origin policy uses actual TLS and Host, never untrusted forwarded headers.
-`Observable.AllowedOrigins` adds exact origins, not wildcard credentials or CORS
-middleware. An opaque `Origin: null` requires the literal `"null"` in `AllowedOrigins`. Cross-origin use also needs
-host-owned credentialed CORS/session configuration; built-in Strict cookies target
+For legacy requests, `Observable.AllowedOrigins` adds exact origins, not wildcard
+admission; an opaque `Origin: null` requires the literal `"null"`. The allowlist
+is not CORS middleware. Cross-origin use also needs host-owned credentialed
+CORS/session configuration; built-in Strict cookies target
 the same-origin path. Browser WebSocket/EventSource cannot generally add arbitrary
 credential headers; provide a compatible host authentication mechanism.
 

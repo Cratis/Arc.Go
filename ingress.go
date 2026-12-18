@@ -123,7 +123,6 @@ func (a *Application) prepareHeaders(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	methods, known := a.routeTable[r.URL.Path]
 	e, matched := methods[r.Method]
 	if known && !matched {
@@ -142,6 +141,12 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		}
 		e = metadata.Endpoint{Identity: "/.cratis/raw"}
 	}
+	r, status := a.admitInitialSSESubscription(r)
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	ctx := r.Context()
 	var result authentication.Result
 	err := boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
