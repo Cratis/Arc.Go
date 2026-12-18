@@ -172,11 +172,7 @@ func normalizeOptions(o Options) (Options, error) {
 		routes := *o.Routes
 		o.Routes = &routes
 	}
-	o.Authentication = slices.Clone(o.Authentication)
-	o.ClaimsTransformations = slices.Clone(o.ClaimsTransformations)
-	o.RolesProviders = slices.Clone(o.RolesProviders)
-	o.HTTP.QueryReaders = slices.Clone(o.HTTP.QueryReaders)
-	o.Observable.AllowedOrigins = slices.Clone(o.Observable.AllowedOrigins)
+	copyOptionSlices(&o)
 	for i, origin := range o.Observable.AllowedOrigins {
 		canonical, err := transportOrigin(origin)
 		if err != nil {
@@ -184,7 +180,6 @@ func normalizeOptions(o Options) (Options, error) {
 		}
 		o.Observable.AllowedOrigins[i] = canonical
 	}
-	o.Introspection.Roles = slices.Clone(o.Introspection.Roles)
 	if o.Introspection.Enabled != nil {
 		v := *o.Introspection.Enabled
 		o.Introspection.Enabled = &v
@@ -325,6 +320,18 @@ func normalizeOptions(o Options) (Options, error) {
 		return Options{}, err
 	}
 	return o, nil
+}
+
+//nolint:staticcheck // Snapshot deprecated slices too; their callers may still configure them.
+func copyOptionSlices(o *Options) {
+	o.Authentication = slices.Clone(o.Authentication)
+	o.ClaimsTransformations = slices.Clone(o.ClaimsTransformations)
+	o.RolesProviders = slices.Clone(o.RolesProviders)
+	o.Switching.RehearsalRoles = slices.Clone(o.Switching.RehearsalRoles)
+	o.Switching.OverrideRoles = slices.Clone(o.Switching.OverrideRoles)
+	o.HTTP.QueryReaders = slices.Clone(o.HTTP.QueryReaders)
+	o.Observable.AllowedOrigins = slices.Clone(o.Observable.AllowedOrigins)
+	o.Introspection.Roles = slices.Clone(o.Introspection.Roles)
 }
 
 func headerToken(s string) bool {

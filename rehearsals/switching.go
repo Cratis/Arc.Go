@@ -5,6 +5,7 @@ package rehearsals
 
 import (
 	"context"
+	"strings"
 
 	"github.com/cratis/arc.go/identity"
 )
@@ -18,6 +19,34 @@ type SwitchingOptions struct {
 	AllowTenantSwitching bool
 	// AllowRehearsalSwitching is the application lock on rehearsal selection outside Development.
 	AllowRehearsalSwitching bool
+	// RehearsalRoles requires one of these roles in addition to the rehearsal's gates outside
+	// Development. An empty list adds no restriction.
+	//
+	// Deprecated: Declare access on the rehearsal with [Definition.Access] instead.
+	RehearsalRoles []string
+	// OverridePermission is ignored and reported at startup when it is not [PermissionNone].
+	//
+	// Deprecated: Declare overrides on the rehearsal with [Definition.Overrides] instead.
+	OverridePermission Permission
+	// OverrideRoles is ignored and reported at startup when the list is not empty.
+	//
+	// Deprecated: Declare overrides on the rehearsal with [Definition.Overrides] instead.
+	OverrideRoles []string
+}
+
+func (o SwitchingOptions) holdsRehearsalRole(principal identity.Principal) bool {
+	required := false
+	for _, role := range o.RehearsalRoles {
+		role = strings.TrimSpace(role)
+		if role == "" {
+			continue
+		}
+		if principal.HasRole(role) {
+			return true
+		}
+		required = true
+	}
+	return !required
 }
 
 // SelectionOffered reports whether GET /.cratis/rehearsals/selectable is mapped: when rehearsal
