@@ -5,8 +5,10 @@ package arc_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -236,6 +238,85 @@ func TestObservableHTTPPendingWaitAndHEADDoNotActivateSource(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestObservableHTTPNotReadyResponseIncludesWaitHint(t *testing.T) {
+	a, _ := pendingObservableApp(t)
+	const hint = "No result is available for this request yet. " +
+		"Repeat the request with the query-string parameter 'waitForFirstResult=true' to wait for the first available result " +
+		"('waitForFirstResultTimeout=<seconds>' overrides the 30-second default)."
+	for _, tc := range []struct{ method, body string }{{http.MethodGet, ""}, {"QUERY", `{}`}} {
+		t.Run(tc.method, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, httptest.NewRequest(tc.method, "/observe", strings.NewReader(tc.body)))
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202: %s", w.Code, w.Body)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["isReady"] != false || body["hasExceptions"] != false {
+				t.Fatalf("want pending response without exceptions, got %v", body)
+			}
+			if body["notReadyHint"] != hint {
+				t.Fatalf("notReadyHint = %q, want %q", body["notReadyHint"], hint)
+			}
+			if _, exists := body["data"]; exists {
+				t.Fatalf("pending response must omit data: %v", body)
+			}
+		})
+	}
+}
+
+func TestObservableHTTPWaitResultOmitsWaitHint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, state := pendingObservableApp(t)
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/observe?waitForFirstResult=true", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.ServeHTTP(w, r)
+		}()
+		synctest.Wait()
+		if err := state.Publish(t.Context(), builderModel{Name: "first"}); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := body["data"].(map[string]any)
+		if body["isReady"] != true || data["name"] != "first" {
+			t.Fatalf("want the ready first result, got %v", body)
+		}
+		if _, exists := body["notReadyHint"]; exists {
+			t.Fatalf("ready response must omit notReadyHint: %v", body)
+		}
+	})
+}
+
+func pendingObservableApp(t *testing.T) (*arc.Application, *observable.State[builderModel]) {
+	t.Helper()
+	state, err := observable.NewPendingState(observable.SubjectOptions[builderModel]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := arc.NewBuilder(arc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerAppObservation(t, b, state)
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, state
 }
 
 func TestObservableHTTPEnumerableMessageAndHEAD(t *testing.T) {

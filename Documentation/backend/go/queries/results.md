@@ -23,10 +23,9 @@ exception messages. Standard status selection is **200**, **403**, **400**, **20
 (not ready), then **500**, in that order. Like C#'s helper, a contradictory not-ready
 exception result still selects 202; normal producers should not construct that state.
 
-HTTP hosting separately selects **401** for credential rejection and **400** for
-QUERY reader failures, even when they carry exceptions. First-result waits and
-**408** remain unsupported; snapshot reads never pretend to wait. `StatusCode()` is not a universal HTTP
-error mapper.
+HTTP hosting separately selects **401** for credential rejection, **400** for
+QUERY reader failures, and **408** when a wait for the first observable result
+expires. `StatusCode()` is not a universal HTTP error mapper.
 
 ## Paging and change sets
 
@@ -49,9 +48,11 @@ Query envelopes always include correlation, flags, required validation/exception
 arrays, stack string and paging. Unlike commands, they include
 `authorizationFailureReason` only for an availability denial (`NotAvailable` or
 `Suspended`, see `queries.UnavailableDenial`); authorization denials stay silent
-because their reasons are free text. `isRetryable` is included only when true. Null
-`data` and `changeSet` are omitted; scalar zeros and empty non-nil collections are
-preserved.
+because their reasons are free text. `isRetryable` is included only when true.
+The optional string `notReadyHint` appears only on a plain-HTTP observable query's
+**202 Accepted** response. It explains how to wait for the first result and
+is omitted on other responses, including SSE and WebSocket messages. Null `data`
+and `changeSet` are omitted; scalar zeros and empty non-nil collections are preserved.
 
 Constructors and `Details()` copy framework-owned arrays and change-set slices.
 Application data, change-set items and validation state are borrowed; do not mutate

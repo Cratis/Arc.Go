@@ -139,6 +139,9 @@ and `Cratis.Arc.OpenApi` adds ASP.NET Core transformers. Arc.Go instead generate
 an OpenAPI 3.1 file at build time with request and response schemas, and refuses
 shapes it cannot describe. Response envelopes follow the C# HTTP contract; the
 document itself is not a byte-for-byte port of either C# document.
+The query result envelope lists `notReadyHint` as an optional string for
+plain-HTTP observable `202` responses, although this profile does not publish
+observable query operations.
 
 ## See also
 

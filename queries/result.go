@@ -11,6 +11,7 @@ package queries
 
 import (
 	"encoding/json"
+	"net/http"
 
 	"github.com/cratis/arc.go/concepts"
 	"github.com/cratis/arc.go/internal/wire"
@@ -48,8 +49,9 @@ type Details struct {
 // Result is an output-only query envelope. Use NewResult, Success or NotReady.
 // It is safe for concurrent reads if borrowed data and State are not mutated.
 type Result[T any] struct {
-	details Details
-	data    serialization.Optional[T]
+	details      Details
+	data         serialization.Optional[T]
+	notReadyHint string
 }
 
 // NewResult copies details' arrays and borrows data. Like C#, readiness is independent
@@ -58,7 +60,7 @@ func NewResult[T any](details Details, data serialization.Optional[T]) Result[T]
 	details.ValidationResults = wire.Findings(details.ValidationResults)
 	details.ExceptionMessages = wire.Messages(details.ExceptionMessages)
 	details.ChangeSet = cloneChanges(details.ChangeSet)
-	return Result[T]{details, data}
+	return Result[T]{details: details, data: data}
 }
 
 // Success returns a ready, authorized query with data (including a present nil).
@@ -69,6 +71,18 @@ func Success[T any](id concepts.UUID, data T) Result[T] {
 // NotReady returns an authorized query that has not emitted yet (HTTP 202).
 func NotReady[T any](id concepts.UUID) Result[T] {
 	return NewResult(Details{CorrelationID: id, Authorized: true}, serialization.Optional[T]{})
+}
+
+// WithNotReadyHint returns a copy with first-result wait instructions only if the
+// result is pending without errors. Use it when publishing a plain HTTP observable snapshot.
+func (r Result[T]) WithNotReadyHint() Result[T] {
+	if r.HasExceptions() || r.details.Retryable {
+		return r
+	}
+	if r.StatusCode() == http.StatusAccepted {
+		r.notReadyHint = notReadyHint
+	}
+	return r
 }
 
 // Details returns isolated arrays; validation State remains borrowed.
@@ -107,8 +121,8 @@ func (r Result[T]) StatusCode() int {
 	return wire.StatusCode(r.IsSuccess(), r.IsAuthorized(), r.IsValid(), r.IsReady(), r.details.Retryable)
 }
 
-// MarshalJSON emits the Arc QueryResult envelope. The authorization failure reason and the
-// retryable flag are on the wire only when set.
+// MarshalJSON emits the Arc QueryResult envelope. The authorization failure reason,
+// retryable flag and not-ready hint are on the wire only when set.
 func (r Result[T]) MarshalJSON() ([]byte, error) {
 	return serialization.Marshal(r)
 }
@@ -138,6 +152,7 @@ func (r Result[T]) MarshalJSONWith(encode func(any) ([]byte, error)) ([]byte, er
 		Data                json.RawMessage `json:"data,omitempty"`
 		IsSuccess           bool            `json:"isSuccess"`
 		IsReady             bool            `json:"isReady"`
+		NotReadyHint        string          `json:"notReadyHint,omitempty"`
 		IsAuthorized        bool            `json:"isAuthorized"`
 		IsValid             bool            `json:"isValid"`
 		HasExceptions       bool            `json:"hasExceptions"`
@@ -147,5 +162,5 @@ func (r Result[T]) MarshalJSONWith(encode func(any) ([]byte, error)) ([]byte, er
 		ChangeSet           json.RawMessage `json:"changeSet,omitempty"`
 		Reason              string          `json:"authorizationFailureReason,omitempty"`
 		IsRetryable         bool            `json:"isRetryable,omitempty"`
-	}{r.details.Paging, r.details.CorrelationID, data, r.IsSuccess(), r.IsReady(), r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, changes, r.details.AuthorizationFailureReason, r.details.Retryable})
+	}{r.details.Paging, r.details.CorrelationID, data, r.IsSuccess(), r.IsReady(), r.notReadyHint, r.IsAuthorized(), r.IsValid(), r.HasExceptions(), findings, wire.Messages(r.details.ExceptionMessages), r.details.ExceptionStackTrace, changes, r.details.AuthorizationFailureReason, r.details.Retryable})
 }

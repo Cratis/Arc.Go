@@ -112,16 +112,21 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		a.publish(w, r, 400, queries.FromError[any](id, err))
 		return
 	}
-	ctx := httpPipelineContext(r.Context())
 	switch transport {
 	case queryWebSocket:
-		a.directWebSocket(w, r.WithContext(ctx), name, request)
+		a.directWebSocket(w, r.WithContext(httpPipelineContext(r.Context())), name, request)
 		return
 	case querySSE:
-		a.directSSE(w, r.WithContext(ctx), name, request)
+		a.directSSE(w, r.WithContext(httpPipelineContext(r.Context())), name, request)
 		return
 	}
-	if r.Method == "HEAD" {
+	a.publishQuerySnapshot(w, r, name, request)
+}
+
+func (a *Application) publishQuerySnapshot(w http.ResponseWriter, r *http.Request, name queries.FullyQualifiedQueryName, request queries.Request) {
+	ctx := httpPipelineContext(r.Context())
+	probe := r.Method == http.MethodHead
+	if probe {
 		ctx = boundary.WithObservationProbe(ctx)
 	}
 	result, err := a.queries.Perform(ctx, name, request)
@@ -135,7 +140,20 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 	if _, timeout := err.(*queries.WaitTimeoutError); timeout {
 		status = http.StatusRequestTimeout
 	}
+	if err == nil && !probe {
+		result = a.hintPendingSnapshot(name, status, result)
+	}
 	a.publish(w, r, status, result)
+}
+
+func (a *Application) hintPendingSnapshot(name queries.FullyQualifiedQueryName, status int, result queries.Result[any]) queries.Result[any] {
+	if status != http.StatusAccepted {
+		return result
+	}
+	if registration, known := a.queries.Lookup(name); known && registration.Descriptor().Observable {
+		return result.WithNotReadyHint()
+	}
+	return result
 }
 
 type directQueryTransport uint8

@@ -15,6 +15,12 @@ import (
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 )
 
+const defaultWaitForFirstResultTimeout = 30 * time.Second
+
+var notReadyHint = "No result is available for this request yet. " +
+	"Repeat the request with the query-string parameter 'waitForFirstResult=true' to wait for the first available result " +
+	"('waitForFirstResultTimeout=<seconds>' overrides the " + formatSeconds(defaultWaitForFirstResultTimeout) + "-second default)."
+
 // WaitOptions controls subject-equivalent snapshots. Zero disables waiting;
 // Timeout zero/negative uses thirty seconds. The pipeline applies MaximumWait.
 type WaitOptions struct {
@@ -29,7 +35,7 @@ func (r Request) WithWait(options WaitOptions) Request { r.wait = options; retur
 func (r Request) Wait() WaitOptions { return r.wait }
 
 func parseWait(controls map[string]string) WaitOptions {
-	w := WaitOptions{ForFirstResult: strings.EqualFold(strings.TrimSpace(controls["waitforfirstresult"]), "true"), Timeout: 30 * time.Second}
+	w := WaitOptions{ForFirstResult: strings.EqualFold(strings.TrimSpace(controls["waitforfirstresult"]), "true"), Timeout: defaultWaitForFirstResultTimeout}
 	seconds, err := strconv.ParseFloat(strings.TrimSpace(controls["waitforfirstresulttimeout"]), 64)
 	if err == nil && seconds > 0 && !math.IsInf(seconds, 0) && !math.IsNaN(seconds) {
 		ns := seconds * float64(time.Second)
@@ -87,7 +93,7 @@ func (o *Observation) snapshot(ctx context.Context, wait WaitOptions) (output Re
 	if wait.ForFirstResult {
 		timeout := wait.Timeout
 		if timeout <= 0 {
-			timeout = 30 * time.Second
+			timeout = defaultWaitForFirstResultTimeout
 		}
 		if timeout > o.pipeline.options.MaximumWait {
 			timeout = o.pipeline.options.MaximumWait

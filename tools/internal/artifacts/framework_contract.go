@@ -35,7 +35,13 @@ func frameworkContracts(graph *Graph, validationState *WireType) ([]FrameworkCon
 		outputField("exceptionStackTrace", stringWire, true, false),
 	}
 	command := FrameworkContract{Key: "Cratis.CommandResult", Source: "commands/result.go", Fields: append(append([]FieldDescriptor(nil), common...), outputField("authorizationFailureReason", stringWire, true, false)), Payload: "response", PayloadPresence: "success-and-present-nonnull"}
-	query := FrameworkContract{Key: "Cratis.QueryResult", Source: "queries/result.go", Fields: append(append([]FieldDescriptor(nil), common...), outputField("isReady", boolWire, true, false), outputField("paging", WireType{Kind: "framework", Target: "Cratis.PagingInfo"}, true, false)), Payload: "data", PayloadPresence: "present-nonnull-independent-of-readiness"}
+	query := FrameworkContract{
+		Key: "Cratis.QueryResult", Source: "queries/result.go", Payload: "data", PayloadPresence: "present-nonnull-independent-of-readiness",
+		Fields: append(append([]FieldDescriptor(nil), common...),
+			outputField("isReady", boolWire, true, false),
+			outputField("notReadyHint", stringWire, false, false),
+			outputField("paging", WireType{Kind: "framework", Target: "Cratis.PagingInfo"}, true, false)),
+	}
 	validation := FrameworkContract{Key: "Cratis.ValidationResult", Source: "validation/result.go", Fields: []FieldDescriptor{
 		outputField("severity", WireType{Kind: "number", Contract: &WireContract{Scalar: &ScalarContract{GoKind: "int32", Representation: "integer", Bits: 32, Minimum: "-2147483648", Maximum: "2147483647"}}}, true, false),
 		outputField("message", stringWire, true, false), outputField("members", stringsWire, true, false), outputField("reason", stringWire, true, false), outputField("reasonDetail", stringWire, false, false),

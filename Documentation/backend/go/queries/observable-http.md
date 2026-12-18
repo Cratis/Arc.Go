@@ -18,10 +18,13 @@ curl -i 'http://localhost:8080/tasks/all'
 curl -i 'http://localhost:8080/tasks/all?waitForFirstResult=true&waitForFirstResultTimeout=0.25'
 ```
 
-A current value returns a ready QueryResult. A pending feed returns 202 without
-inventing data. Waiting attaches atomically and returns the first candidate that
-passes authorization, interception and guards; suppressed values do not satisfy
-it. A ready nil value omits `data` but is still ready, unlike pending.
+A current value returns a ready QueryResult. A pending feed returns 202 with a
+`notReadyHint` instead of `data`: repeat the request with `waitForFirstResult=true`
+and optionally set `waitForFirstResultTimeout` in seconds to override the 30-second
+default. Ready results, errors, and SSE and WebSocket messages omit the hint.
+Waiting attaches atomically and returns the first candidate that passes
+authorization, interception and guards; suppressed values do not satisfy it.
+A ready nil value omits `data` but is still ready, unlike pending.
 
 | Situation | Status |
 | --- | --- |
