@@ -248,6 +248,8 @@ func isCallerIdentityTag(tag string) bool { return metadata.HasCallerIdentityMar
 // accepted selected fields. It terminates by visited-type tracking, never by a depth cut-off.
 func findStrayCallerIdentity(root reflect.Type, accepted map[string]bool) error {
 	visited := map[reflect.Type]bool{}
+	// Collections are tracked across key and value traversal: a map can name itself in its key type.
+	collections := map[reflect.Type]bool{}
 	var walk func(t reflect.Type, path []int, direct bool, ancestors map[reflect.Type]bool) error
 	walk = func(t reflect.Type, path []int, direct bool, ancestors map[reflect.Type]bool) error {
 		unwrapped := map[reflect.Type]bool{}
@@ -257,6 +259,12 @@ func findStrayCallerIdentity(root reflect.Type, accepted map[string]bool) error 
 				return nil
 			}
 			unwrapped[t] = true
+			if k := t.Kind(); k == reflect.Slice || k == reflect.Array || k == reflect.Map {
+				if collections[t] {
+					return nil
+				}
+				collections[t] = true
+			}
 			switch t.Kind() {
 			case reflect.Pointer:
 				t = t.Elem()

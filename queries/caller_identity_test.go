@@ -412,3 +412,16 @@ func TestCallerIdentityReviewDeclarations(t *testing.T) {
 		})
 	}
 }
+
+type mapLoop map[*mapLoop]string
+type hiddenMapLoop struct {
+	Search string  `json:"search"`
+	Hidden mapLoop `json:"-"`
+}
+
+// A hidden map that names itself in its key type must not exhaust the stack at registration.
+func TestHiddenSelfReferencingMapKeyTerminatesAtRegistration(t *testing.T) {
+	if err := registerIdentity[hiddenMapLoop]("Q"); err != nil {
+		t.Fatal(err)
+	}
+}

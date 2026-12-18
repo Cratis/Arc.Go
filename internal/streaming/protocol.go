@@ -221,3 +221,85 @@ func jsonMembers(decoder *json.Decoder, opening json.Delim, depth int) error {
 	}
 	return nil
 }
+
+// SubscribeRouting is what an SSE subscribe control must reveal before the host may act on it: which
+// connection and subscription it addresses and which query it names. It never decodes arguments.
+type SubscribeRouting struct {
+	ConnectionID string
+	QueryID      string
+	QueryName    string
+}
+
+// shallowObject decodes one JSON object's members without descending into their values and fails
+// on duplicate case-insensitive keys. Argument values are left to the strict parser, which runs after
+// caller-identity keys have been stripped from them.
+func shallowObject(raw []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := decoder.Token(); err != nil || first != json.Delim('{') {
+		return nil, ErrControl
+	}
+	members := map[string]json.RawMessage{}
+	seen := map[string]bool{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, ErrControl
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return nil, ErrControl
+		}
+		lower := strings.ToLower(key)
+		if seen[lower] {
+			return nil, ErrControl
+		}
+		seen[lower] = true
+		members[lower] = value
+	}
+	if last, err := decoder.Token(); err != nil || last != json.Delim('}') {
+		return nil, ErrControl
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, ErrControl
+	}
+	return members, nil
+}
+
+// RejectAmbiguousEnvelope fails a control body whose top level, or whose envelope object, repeats a
+// key case-insensitively. The strict parsers reject the same bodies, so a caller-identity peek that
+// runs this first never routes on a key the strict decode would refuse.
+func RejectAmbiguousEnvelope(body []byte, envelope string) error {
+	members, err := shallowObject(body)
+	if err != nil {
+		return err
+	}
+	if value, ok := members[strings.ToLower(envelope)]; ok && len(value) > 0 && value[0] == '{' {
+		_, err = shallowObject(value)
+	}
+	return err
+}
+
+// PeekSubscribeRouting is the one routing parser for SSE subscribe controls. It rejects ambiguous
+// envelopes first, then reads only the routing fields with the same case-insensitive matching the
+// strict decode uses, so both always name the same query. It never decodes argument values.
+func PeekSubscribeRouting(body []byte) (SubscribeRouting, error) {
+	if err := RejectAmbiguousEnvelope(body, "request"); err != nil {
+		return SubscribeRouting{}, err
+	}
+	var peek struct {
+		ConnectionID string `json:"connectionId"`
+		QueryID      string `json:"queryId"`
+		Request      *struct {
+			QueryName string `json:"queryName"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(body, &peek) != nil {
+		return SubscribeRouting{}, ErrControl
+	}
+	routing := SubscribeRouting{ConnectionID: peek.ConnectionID, QueryID: peek.QueryID}
+	if peek.Request != nil {
+		routing.QueryName = peek.Request.QueryName
+	}
+	return routing, nil
+}

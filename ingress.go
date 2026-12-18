@@ -4,11 +4,8 @@
 package arc
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"github.com/cratis/arc.go/availability"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,11 +15,14 @@ import (
 	"time"
 
 	"github.com/cratis/arc.go/authentication"
+	"github.com/cratis/arc.go/availability"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/internal/httptransport"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
+	"github.com/cratis/arc.go/internal/streaming"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/arc.go/tenancy"
@@ -170,7 +170,15 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 	}
 	// A hub subscription naming a caller-identity query is gated the same way: the control handler
 	// answers an unidentified caller before tenant selection and rehearsal admission.
-	if known && matched && e.Path == hubSSEPath+"/subscribe" && a.hubSubscribeRefusesCaller(r, ctx) {
+	hubMalformed, hubRefused := false, false
+	if known && matched && e.Path == hubSSEPath+"/subscribe" {
+		ctx, hubMalformed, hubRefused = a.hubSubscribeGate(w, r, ctx)
+	}
+	if hubMalformed {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if hubRefused {
 		// The connection owner includes the tenant, so resolve it for ownership only; a tenant that
 		// cannot be resolved cannot own a connection and is refused as unidentified, not as a 400.
 		var tenant tenancy.ID
@@ -335,24 +343,24 @@ func expireLegacyCookie(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// hubSubscribeRefusesCaller peeks at an SSE hub subscribe body, leaving it readable, and reports
-// whether it names a caller-identity query the caller in ctx cannot be identified for.
-func (a *Application) hubSubscribeRefusesCaller(r *http.Request, ctx context.Context) bool {
-	if r.Body == nil {
-		return false
+// hubSubscribeGate runs for an SSE hub subscribe before tenant selection and rehearsal admission.
+// After the origin check it reads the body once through the shared reader, keeping its status, and
+// hands the bytes to the control handler in the returned context. It reports whether the control is
+// ambiguous (rejected 400) or names a caller-identity query the caller cannot be identified for.
+func (a *Application) hubSubscribeGate(w http.ResponseWriter, r *http.Request, ctx context.Context) (context.Context, bool, bool) {
+	if !a.hubOriginAllowed(r) {
+		return ctx, false, false // the control handler refuses it, before it reads anything
 	}
-	limit := a.options.HTTP.MaxBodyBytes
-	if limit <= 0 {
-		limit = 1 << 20
+	var read hubBody
+	read.data, read.status, read.err = httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
+	ctx = context.WithValue(ctx, hubBodyKey{}, read)
+	if read.err != nil {
+		return ctx, false, false // the control handler answers with the read status
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(data), r.Body), r.Body}
-	if err != nil || int64(len(data)) > limit {
-		return false
+	routing, err := streaming.PeekSubscribeRouting(read.data)
+	if err != nil {
+		return ctx, true, false
 	}
-	registration, requires := a.hubCallerIdentityQuery(data, "request")
-	return requires && !registration.CallerIdentityAvailable(ctx)
+	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(routing.QueryName))
+	return ctx, false, known && registration.RequiresCallerIdentity() && !registration.CallerIdentityAvailable(ctx)
 }

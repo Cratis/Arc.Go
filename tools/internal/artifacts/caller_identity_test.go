@@ -117,3 +117,11 @@ func TestCallerIdentityGenerationReviewDeclarations(t *testing.T) {
 		})
 	}
 }
+
+func TestHiddenSelfReferencingMapKeyTerminatesGeneration(t *testing.T) {
+	source := strings.Replace(callerIdentitySource, "\tOwner string `query:\"callerIdentity=id\"`", "\tHidden MapLoop `json:\"-\"`", 1)
+	source = strings.Replace(source, "type Filter struct", "type MapLoop map[*MapLoop]string\ntype Filter struct", 1)
+	if _, err := contractGraph(t, source, contractProfile(), false); err != nil {
+		t.Fatal(err)
+	}
+}

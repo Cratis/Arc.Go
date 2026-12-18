@@ -4,9 +4,12 @@
 package arc_test
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/availability"
@@ -140,3 +143,66 @@ func TestWebSocketHubUnauthorizedEchoesTheRevision(t *testing.T) {
 		t.Fatal(message)
 	}
 }
+
+func hubSubscribeBody(connection, queryID string, requests map[string]string) string {
+	var parts []string
+	for key, name := range requests {
+		parts = append(parts, fmt.Sprintf(`%q:{"queryName":%q,"transferMode":"full"}`, key, name))
+	}
+	return fmt.Sprintf(`{"connectionId":%q,"queryId":%q,"revision":1,%s}`, connection, queryID, strings.Join(parts, ","))
+}
+
+func TestHubSubscribeWithAmbiguousRequestKeysIsRejectedBeforeAnyHostEffect(t *testing.T) {
+	h := suspendedHarness(t)
+	c := openTestHub(t, h.server, nil)
+	// "request" and "Request" name different queries; map order must not decide anything.
+	body := hubSubscribeBody(c.id, "q", map[string]string{"request": h.identity("Watch"), "Request": h.identity("Mine")})
+	for _, headers := range []http.Header{nil, {"X-Cratis-Rehearsal": {"dev"}}, {"X-Cratis-Tenant-Id": {invalidTenant}}} {
+		for range 8 {
+			postHub(t, c.client, c.server, "/subscribe", body, headers, 400)
+		}
+	}
+	if h.calls.Load() != 0 {
+		t.Fatal("the query ran")
+	}
+}
+
+func TestHubSubscribeWithADisallowedOriginIsRefusedBeforeTheBodyIsInspected(t *testing.T) {
+	h := suspendedHarness(t)
+	c := openTestHub(t, h.server, nil)
+	ambiguous := hubSubscribeBody(c.id, "q", map[string]string{"request": h.identity("Watch"), "Request": h.identity("Mine")})
+	postHub(t, c.client, c.server, "/subscribe", ambiguous, http.Header{"Origin": {"https://evil.example"}}, 403)
+}
+
+type failingBody struct{ io.Reader }
+
+func (f failingBody) Close() error { return nil }
+
+type erroringReader struct{ err error }
+
+func (e erroringReader) Read([]byte) (int, error) { return 0, e.err }
+
+// A complete JSON body followed by a transport error must be refused, never replayed as clean input.
+func TestHubSubscribeWithATruncatedBodyIsNeverReplayedAsACleanSubscribe(t *testing.T) {
+	h := newCallerHarness(t)
+	headers := callerHeaders("u1", "ada", "n")
+	c := openTestHub(t, h.server, headers)
+	body := hubSubscribeBody(c.id, "q", map[string]string{"request": h.identity("Watch")})
+	r, err := http.NewRequestWithContext(t.Context(), "POST", h.server.URL+hubSSEPathForTest+"/subscribe", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header = headers.Clone()
+	r.Header.Set("Content-Type", "application/json")
+	r.Body = failingBody{Reader: io.MultiReader(strings.NewReader(body), erroringReader{io.ErrUnexpectedEOF})}
+	r.ContentLength = -1
+	if response, err := c.client.Do(r); err == nil {
+		_ = response.Body.Close()
+	}
+	time.Sleep(300 * time.Millisecond)
+	if h.calls.Load() != 0 {
+		t.Fatal("the truncated body was replayed and the subscription ran")
+	}
+}
+
+const hubSSEPathForTest = "/.cratis/queries/sse"
