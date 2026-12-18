@@ -103,3 +103,40 @@ func TestCallerIdentityIsCheckedBeforeTenancyAndAvailabilityOnEveryEarlyPath(t *
 		}
 	})
 }
+
+func TestAnonymousSSEHubSubscribeIsUnauthorizedBeforeTenantAndRehearsalAndEchoesTheRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+	}{
+		{"invalid tenant", http.Header{"X-Cratis-Tenant-Id": {invalidTenant}}},
+		{"conflicting rehearsal", http.Header{"X-Cratis-Rehearsal": {"dev"}, "X-Cratis-Expected-Rehearsal": {"other"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := suspendedHarness(t)
+			c := openTestHub(t, h.server, nil)
+			request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full"}
+			c.control(t, "/subscribe", "q", 7, request, tc.headers, 403)
+			if tc.name == "invalid tenant" {
+				return // no owner can be proven for an unresolvable tenant: refused 403, never 400
+			}
+			message := readSSEResult(t, c.reader)
+			if message["type"] != "Unauthorized" || message["queryId"] != "q" || message["revision"] != float64(7) || h.calls.Load() != 0 {
+				t.Fatal(message)
+			}
+		})
+	}
+}
+
+func TestWebSocketHubUnauthorizedEchoesTheRevision(t *testing.T) {
+	h := newCallerHarness(t)
+	client, response := openWireWS(t, h.server, wsHub, nil)
+	if response.StatusCode != 101 {
+		t.Fatal(response.StatusCode)
+	}
+	client.message(t)
+	client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": 9, "payload": map[string]any{"queryName": h.identity("Watch"), "transferMode": "full"}})
+	if message := client.message(t); message["type"] != "Unauthorized" || message["revision"] != float64(9) {
+		t.Fatal(message)
+	}
+}

@@ -4,9 +4,11 @@
 package arc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"github.com/cratis/arc.go/availability"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -166,6 +168,23 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	// A hub subscription naming a caller-identity query is gated the same way: the control handler
+	// answers an unidentified caller before tenant selection and rehearsal admission.
+	if known && matched && e.Path == hubSSEPath+"/subscribe" && a.hubSubscribeRefusesCaller(r, ctx) {
+		// The connection owner includes the tenant, so resolve it for ownership only; a tenant that
+		// cannot be resolved cannot own a connection and is refused as unidentified, not as a 400.
+		var tenant tenancy.ID
+		if tenantErr := boundary.Call(ctx, func(ctx context.Context) error {
+			var err error
+			tenant, err = a.options.TenantResolver.Resolve(ctx, r.WithContext(ctx))
+			return err
+		}); tenantErr != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		a.handler.ServeHTTP(w, r.WithContext(tenancy.WithTenant(ctx, tenant)))
+		return
+	}
 	var tenant tenancy.ID
 	err = boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
@@ -314,4 +333,26 @@ func expireLegacyCookie(w http.ResponseWriter, r *http.Request) {
 	if _, err := r.Cookie(".cratis-identity"); err == nil {
 		http.SetCookie(w, &http.Cookie{Name: ".cratis-identity", Path: "/", Value: "", Expires: time.Now().Add(-24 * time.Hour), Secure: !plainHTTPLocalhost(r)})
 	}
+}
+
+// hubSubscribeRefusesCaller peeks at an SSE hub subscribe body, leaving it readable, and reports
+// whether it names a caller-identity query the caller in ctx cannot be identified for.
+func (a *Application) hubSubscribeRefusesCaller(r *http.Request, ctx context.Context) bool {
+	if r.Body == nil {
+		return false
+	}
+	limit := a.options.HTTP.MaxBodyBytes
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(data), r.Body), r.Body}
+	if err != nil || int64(len(data)) > limit {
+		return false
+	}
+	registration, requires := a.hubCallerIdentityQuery(data, "request")
+	return requires && !registration.CallerIdentityAvailable(ctx)
 }

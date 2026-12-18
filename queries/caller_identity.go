@@ -45,6 +45,7 @@ const (
 // callerIdentityField is one argument field filled from the authenticated principal.
 type callerIdentityField struct {
 	declared, wire, part string
+	index                string
 	set                  func(reflect.Value, string)
 }
 
@@ -249,7 +250,13 @@ func findStrayCallerIdentity(root reflect.Type, accepted map[string]bool) error 
 	visited := map[reflect.Type]bool{}
 	var walk func(t reflect.Type, path []int, direct bool, ancestors map[reflect.Type]bool) error
 	walk = func(t reflect.Type, path []int, direct bool, ancestors map[reflect.Type]bool) error {
+		unwrapped := map[reflect.Type]bool{}
 		for {
+			// A named collection can contain itself (type Loop []Loop); stop on a repeat.
+			if unwrapped[t] {
+				return nil
+			}
+			unwrapped[t] = true
 			switch t.Kind() {
 			case reflect.Pointer:
 				t = t.Elem()
@@ -348,9 +355,12 @@ func compileCallerIdentity(root reflect.Type, fields []modelshape.Field, explici
 			return nil, callerIdentityFailure(declared, "the field type must be string, not %s", field.Type)
 		}
 		index := append([]int(nil), field.Index...)
+		if through := pointerOnPath(root, index); through != "" {
+			return nil, callerIdentityFailure(declared, "the field is reached through the pointer %s; a shared pointer would let callers overwrite each other's identity", through)
+		}
 		accepted[fmt.Sprint(index)] = true
 		callerIndex[fmt.Sprint(index)] = true
-		callers = append(callers, callerIdentityField{declared: declared, wire: field.Name, part: tags.CallerIdentity, set: func(target reflect.Value, value string) {
+		callers = append(callers, callerIdentityField{declared: declared, wire: field.Name, index: fmt.Sprint(index), part: tags.CallerIdentity, set: func(target reflect.Value, value string) {
 			v := target
 			for _, i := range index {
 				if v.Kind() == reflect.Pointer {
@@ -367,13 +377,14 @@ func compileCallerIdentity(root reflect.Type, fields []modelshape.Field, explici
 	if err := findStrayCallerIdentity(root, accepted); err != nil {
 		return nil, err
 	}
-	taken := map[string]string{}
-	claim := func(owner, name string) error {
+	type holder struct{ name, index string }
+	taken := map[string]holder{}
+	claim := func(owner callerIdentityField, name string) error {
 		key := strings.ToLower(name)
-		if other, ok := taken[key]; ok && other != owner {
-			return callerIdentityFailure(owner, "name %q is already used by %q", name, other)
+		if other, ok := taken[key]; ok && other.index != owner.index {
+			return callerIdentityFailure(owner.declared, "name %q is already used by %q", name, other.name)
 		}
-		taken[key] = owner
+		taken[key] = holder{owner.declared, owner.index}
 		return nil
 	}
 	for _, c := range callers {
@@ -381,7 +392,7 @@ func compileCallerIdentity(root reflect.Type, fields []modelshape.Field, explici
 			if hostReservedKey(name, nil) {
 				return nil, callerIdentityFailure(c.declared, "name %q collides with a request key read by the host", name)
 			}
-			if err := claim(c.declared, name); err != nil {
+			if err := claim(c, name); err != nil {
 				return nil, err
 			}
 		}
@@ -393,13 +404,13 @@ func compileCallerIdentity(root reflect.Type, fields []modelshape.Field, explici
 		owner := declaredName(root, field)
 		for _, name := range []string{owner, field.Name} {
 			if other, ok := taken[strings.ToLower(name)]; ok {
-				return nil, callerIdentityFailure(other, "an ordinary parameter %q has the same name", owner)
+				return nil, callerIdentityFailure(other.name, "an ordinary parameter %q has the same name", owner)
 			}
 		}
 	}
 	for _, name := range explicit {
 		if other, ok := taken[strings.ToLower(name)]; ok {
-			return nil, callerIdentityFailure(other, "an ordinary parameter %q has the same name", name)
+			return nil, callerIdentityFailure(other.name, "an ordinary parameter %q has the same name", name)
 		}
 	}
 	return callers, nil
@@ -415,4 +426,17 @@ func fillCallerIdentity[A any](target *A, callers []callerIdentityField, princip
 		f.set(value, text)
 	}
 	return nil
+}
+
+// pointerOnPath returns the name of the first pointer-typed member on the way to the last index.
+func pointerOnPath(root reflect.Type, index []int) string {
+	t := root
+	for _, i := range index[:max(len(index)-1, 0)] {
+		f := t.Field(i)
+		if f.Type.Kind() == reflect.Pointer {
+			return f.Name
+		}
+		t = f.Type
+	}
+	return ""
 }

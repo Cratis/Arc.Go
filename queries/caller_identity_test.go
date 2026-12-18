@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/queries"
@@ -321,5 +322,93 @@ func TestDeclarationsWithoutACallerIdentityMarkerStillRegister(t *testing.T) {
 func TestUnexportedMembersAreNeverFilledByTheFramework(t *testing.T) {
 	if (unexportedTag{}).held() != "" || (markerFree{}).held() != "" {
 		t.Fatal("unexported members must stay zero")
+	}
+}
+
+type aliasArgs struct {
+	Search string `json:"search"`
+	Owner  string `json:"owner" query:"callerIdentity=id"`
+}
+
+// A custom binding may target the identity field under another name; the claim must still win.
+func TestCallerIdentityWinsOverAnAliasBindingThatTargetsTheIdentityField(t *testing.T) {
+	var r queries.Registry
+	var captured aliasArgs
+	mustRegister(t, queries.Register[Item](&r, "Alias", queries.Function(func(_ context.Context, a aliasArgs) (Item, error) {
+		captured = a
+		return Item{}, nil
+	}), public[aliasArgs](), queries.WithArguments(
+		queries.BindArgument("alias", func(a *aliasArgs, s string) { a.Owner = s }, queries.ArgumentOptions[string]{DecodeText: func(s string) (string, error) { return s, nil }}),
+	)))
+	p := build(t, &r, queries.PipelineOptions{})
+	arguments, err := queries.NewArguments(map[string]any{"alias": "evil"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := principalWith(true, identity.Claim{Type: "sub", Value: "u1"})
+	if _, err := p.Perform(ctx, "Item.Alias", queries.NewRequest(arguments, queries.Parameters{})); err != nil || captured.Owner != "u1" {
+		t.Fatalf("owner %q, err %v", captured.Owner, err)
+	}
+}
+
+type sharedIdentity struct {
+	Owner string `json:"owner" query:"callerIdentity=id"`
+}
+type pointerEmbedded struct {
+	*sharedIdentity
+	Search string `json:"search"`
+}
+type loop []loop
+type hiddenLoop struct {
+	Search string `json:"search"`
+	Hidden loop   `json:"-"`
+}
+type markedLoop []markedLoopItem
+type markedLoopItem struct {
+	Items markedLoop
+	Owner string `query:"callerIdentity=id"`
+}
+type hiddenMarkedLoop struct {
+	Search string     `json:"search"`
+	Hidden markedLoop `json:"-"`
+}
+type defaultNamedMarker struct {
+	Search string `json:"search" query:"default=callerIdentity"`
+}
+type embeddedA struct {
+	Owner string `json:"ownerA" query:"callerIdentity=id"`
+}
+type embeddedB struct {
+	Owner string `json:"ownerB" query:"callerIdentity=id"`
+}
+type embeddedBoth struct {
+	embeddedA
+	embeddedB
+}
+
+func TestCallerIdentityReviewDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		register func() error
+		fails    bool
+	}{
+		{"pointer embedding on the path is refused", func() error { return registerIdentity[pointerEmbedded]("Q") }, true},
+		{"a hidden self-referencing collection terminates", func() error { return registerIdentity[hiddenLoop]("Q") }, false},
+		{"a marker inside a hidden self-referencing collection is refused", func() error { return registerIdentity[hiddenMarkedLoop]("Q") }, true},
+		{"a marker word in a default value is not a marker", func() error { return registerIdentity[defaultNamedMarker]("Q") }, false},
+		{"same Go name on two embedded paths is a duplicate", func() error { return registerIdentity[embeddedBoth]("Q") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- tc.register() }()
+			select {
+			case err := <-done:
+				if tc.fails != errors.Is(err, queries.ErrInvalidCallerIdentity) && (tc.fails || err != nil) {
+					t.Fatalf("fails=%v, got %v", tc.fails, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("registration hangs")
+			}
+		})
 	}
 }

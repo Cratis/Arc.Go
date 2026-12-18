@@ -93,3 +93,27 @@ func TestGenerationOfArgumentsWithoutACallerIdentityMarkerIsUnchangedByTheStrict
 		t.Fatal(err)
 	}
 }
+
+func TestCallerIdentityGenerationReviewDeclarations(t *testing.T) {
+	const owner = "\tOwner string `query:\"callerIdentity=id\"`"
+	for name, tc := range map[string]struct {
+		replace string
+		decls   string
+		want    string // empty means generation must succeed
+	}{
+		"hidden self-referencing slice terminates": {replace: "\tHidden Loop `json:\"-\"`", decls: "type Loop []Loop\n", want: ""},
+		"marker inside a hidden named slice":       {replace: "\tHidden Marked `json:\"-\"`", decls: "type Marked []MarkedItem\ntype MarkedItem struct { Items Marked; Deep string `query:\"callerIdentity=id\"` }\n", want: "deep"},
+		"marker word inside a default value":       {replace: "\tNote string `query:\"default=callerIdentity\"`", want: ""},
+		"pointer embedding on the path":            {replace: "\t*Shared", decls: "type Shared struct { Owner string `query:\"callerIdentity=id\"` }\n", want: "owner"},
+		"same Go name on two embedded paths":       {replace: "\tEA\n\tEB", decls: "type EA struct { Owner string `json:\"ownerA\" query:\"callerIdentity=id\"` }\ntype EB struct { Owner string `json:\"ownerB\" query:\"callerIdentity=id\"` }\n", want: "owner"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := strings.Replace(callerIdentitySource, owner, tc.replace, 1)
+			source = strings.Replace(source, "type Filter struct", tc.decls+"type Filter struct", 1)
+			_, err := contractGraph(t, source, contractProfile(), false)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want)) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

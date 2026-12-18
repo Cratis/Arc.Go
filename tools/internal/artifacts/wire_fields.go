@@ -323,7 +323,7 @@ func (w *wireAnalyzer) validateQueryDefault(t types.Type, member wireMember, fie
 // A marker in any other spelling or on any other type fails generation and never falls through as ordinary.
 func (w *wireAnalyzer) callerIdentityMember(t types.Type, member wireMember) (bool, error) {
 	tag := member.Tag.Get("query")
-	if !strings.Contains(strings.ToLower(tag), "calleridentity") {
+	if !hasCallerIdentityMarker(tag) {
 		return false, nil
 	}
 	if tag != "callerIdentity=id" && tag != "callerIdentity=userName" {
@@ -344,14 +344,18 @@ var hostReadKeys = append(append([]string{}, reservedQueryParameters...), "tenan
 // never fails open: an unrecognised or misplaced marker fails generation naming the parameter.
 func (w *wireAnalyzer) checkCallerIdentity(t types.Type, members []wireMember) error {
 	accepted := map[string]bool{}
-	taken := map[string]string{}
+	type holder struct{ name, index string }
+	taken := map[string]holder{}
 	var callers []wireMember
 	for _, member := range members {
-		if !strings.Contains(strings.ToLower(member.Tag.Get("query")), "calleridentity") {
+		if !hasCallerIdentityMarker(member.Tag.Get("query")) {
 			continue
 		}
 		if _, err := w.callerIdentityMember(t, member); err != nil {
 			return err
+		}
+		if through := pointerOnPath(t, member.Index); through != "" {
+			return w.fail(t, "caller identity parameter %s is reached through the pointer %s; a shared pointer would let callers overwrite each other's identity", member.Name, through)
 		}
 		accepted[fmt.Sprint(member.Index)] = true
 		callers = append(callers, member)
@@ -360,10 +364,10 @@ func (w *wireAnalyzer) checkCallerIdentity(t types.Type, members []wireMember) e
 			if slices.Contains(hostReadKeys, key) {
 				return w.fail(t, "caller identity parameter %s: name %q is read by the host", member.Name, name)
 			}
-			if other, ok := taken[key]; ok && other != member.Name {
-				return w.fail(t, "caller identity parameter %s: name %q is already used by %s", member.Name, name, other)
+			if other, ok := taken[key]; ok && other.index != fmt.Sprint(member.Index) {
+				return w.fail(t, "caller identity parameter %s: name %q is already used by %s", member.Name, name, other.name)
 			}
-			taken[key] = member.Name
+			taken[key] = holder{member.Name, fmt.Sprint(member.Index)}
 		}
 	}
 	for _, member := range members {
@@ -372,7 +376,7 @@ func (w *wireAnalyzer) checkCallerIdentity(t types.Type, members []wireMember) e
 		}
 		for _, name := range []string{member.Name, goFieldName(t, member.Index)} {
 			if other, ok := taken[strings.ToLower(name)]; ok {
-				return w.fail(t, "caller identity parameter %s: an ordinary parameter %q has the same name", other, name)
+				return w.fail(t, "caller identity parameter %s: an ordinary parameter %q has the same name", other.name, name)
 			}
 		}
 	}
@@ -409,7 +413,14 @@ func (w *wireAnalyzer) strayCallerIdentity(root types.Type, callers []wireMember
 	var walk func(t types.Type) error
 	walk = func(t types.Type) error {
 		t = types.Unalias(t)
-		switch u := t.(type) {
+		// Named collections can contain themselves (type Loop []Loop): mark before descending.
+		if _, named := t.(*types.Named); named {
+			if visited[t] {
+				return nil
+			}
+			visited[t] = true
+		}
+		switch u := t.Underlying().(type) {
 		case *types.Pointer:
 			return walk(u.Elem())
 		case *types.Slice:
@@ -421,24 +432,37 @@ func (w *wireAnalyzer) strayCallerIdentity(root types.Type, callers []wireMember
 				return err
 			}
 			return walk(u.Elem())
-		}
-		st, ok := t.Underlying().(*types.Struct)
-		if !ok || visited[t] {
-			return nil
-		}
-		visited[t] = true
-		for i := range st.NumFields() {
-			field := st.Field(i)
-			if strings.Contains(strings.ToLower(reflect.StructTag(st.Tag(i)).Get("query")), "calleridentity") && !acceptedVars[field] {
-				return w.fail(root, "caller identity parameter %s: only a string argument field may carry callerIdentity=id|userName", field.Name())
-			}
-			if err := walk(field.Type()); err != nil {
-				return err
+		case *types.Struct:
+			for i := range u.NumFields() {
+				field := u.Field(i)
+				if hasCallerIdentityMarker(reflect.StructTag(u.Tag(i)).Get("query")) && !acceptedVars[field] {
+					return w.fail(root, "caller identity parameter %s: only a string argument field may carry callerIdentity=id|userName", field.Name())
+				}
+				if err := walk(field.Type()); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
 	}
 	return walk(root)
+}
+
+// pointerOnPath returns the name of the first pointer-typed member before the last index.
+func pointerOnPath(root types.Type, index []int) string {
+	current := root
+	for _, i := range index[:max(len(index)-1, 0)] {
+		st, ok := types.Unalias(current).Underlying().(*types.Struct)
+		if !ok || i >= st.NumFields() {
+			return ""
+		}
+		field := st.Field(i)
+		if _, isPointer := types.Unalias(field.Type()).Underlying().(*types.Pointer); isPointer {
+			return field.Name()
+		}
+		current = field.Type()
+	}
+	return ""
 }
 
 func fieldVar(root types.Type, index []int) *types.Var {
@@ -457,4 +481,19 @@ func fieldVar(root types.Type, index []int) *types.Var {
 		current = field.Type()
 	}
 	return field
+}
+
+// hasCallerIdentityMarker reports whether a query tag has an option named callerIdentity in any
+// capitalization; a tag that cannot be parsed and mentions the word counts, so it never fails open.
+func hasCallerIdentityMarker(text string) bool {
+	options, err := modelshape.Options(text)
+	if err != nil {
+		return strings.Contains(strings.ToLower(text), "calleridentity")
+	}
+	for _, option := range options {
+		if strings.EqualFold(option.Name, "callerIdentity") {
+			return true
+		}
+	}
+	return false
 }

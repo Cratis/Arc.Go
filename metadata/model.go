@@ -310,11 +310,22 @@ const (
 	CallerIdentityUserName = "userName"
 )
 
-// HasCallerIdentityMarker reports whether a query tag mentions the caller-identity option in any
-// spelling. It is deliberately broader than ParseQueryTags so a malformed or misspelled marker is
-// refused at registration instead of being treated as an ordinary argument.
+// HasCallerIdentityMarker reports whether a query tag has an option named callerIdentity in any
+// capitalization. It is deliberately broader than ParseQueryTags so a misspelled marker is refused
+// at registration instead of being treated as an ordinary argument, but it matches the option name
+// only: a value such as default=callerIdentity is not a marker. A tag that cannot be parsed into
+// options and mentions the word is treated as a marker, so detection never fails open.
 func HasCallerIdentityMarker(text string) bool {
-	return strings.Contains(strings.ToLower(text), "calleridentity")
+	options, err := modelshape.Options(text)
+	if err != nil {
+		return strings.Contains(strings.ToLower(text), "calleridentity")
+	}
+	for _, option := range options {
+		if strings.EqualFold(option.Name, "callerIdentity") {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseQueryTags accepts required, default=value and preservePresence. Options

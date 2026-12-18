@@ -386,7 +386,19 @@ func (a *Application) refuseHubCallerIdentity(w http.ResponseWriter, r *http.Req
 	if c == nil || c.websocket || registration.CallerIdentityAvailable(hubSubscriptionContext(c.ctx, r.Context(), "")) {
 		return false
 	}
-	_ = a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID}, false)
+	_ = a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID, Revision: hubPeekRevision(body)}, false)
 	w.WriteHeader(http.StatusForbidden)
 	return true
+}
+
+// hubPeekRevision returns the subscription revision of a control body when it is valid, else nil, so
+// a refusal that never reaches the strict parser still echoes the revision it was sent for.
+func hubPeekRevision(body []byte) *streaming.Revision {
+	var peek struct {
+		Revision *streaming.Revision `json:"revision"`
+	}
+	if json.Unmarshal(body, &peek) != nil || peek.Revision == nil || !peek.Revision.Valid() {
+		return nil
+	}
+	return peek.Revision
 }

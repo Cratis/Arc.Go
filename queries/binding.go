@@ -207,9 +207,6 @@ func bindArguments[A any](request Request, bindings []Argument[A], callers []cal
 		target = value
 		return target, fillCallerIdentity(&target, callers, principal)
 	}
-	if err := fillCallerIdentity(&target, callers, principal); err != nil {
-		return nil, err
-	}
 	var failures []error
 	for _, a := range bindings {
 		raw, present := request.arguments.Get(a.parameter.Name)
@@ -251,6 +248,10 @@ func bindArguments[A any](request Request, bindings []Argument[A], callers []cal
 	}
 	if len(failures) > 0 {
 		return nil, errors.Join(failures...)
+	}
+	// The claim is injected after every setter, so no alias or custom binding can override it.
+	if err := fillCallerIdentity(&target, callers, principal); err != nil {
+		return nil, err
 	}
 	return target, nil
 }

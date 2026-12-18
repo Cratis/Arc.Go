@@ -187,7 +187,7 @@ func (a *Application) readWebSocket(c *hubConnection, socket *websockettransport
 			_ = json.Unmarshal(body, &peek)
 			if registration, requires := a.hubCallerIdentityQuery(body, "payload"); requires && strings.EqualFold(peek.Type, "Subscribe") {
 				if !registration.CallerIdentityAvailable(c.ctx) {
-					if err := a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID}, false); err != nil {
+					if err := a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID, Revision: hubPeekRevision(body)}, false); err != nil {
 						return err
 					}
 					continue
