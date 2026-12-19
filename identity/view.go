@@ -21,7 +21,8 @@ type View[T any] struct {
 	IsAuthenticated bool `json:"isAuthenticated"`
 	// IsAuthorized describes the details provider's verdict, not operation admission.
 	IsAuthorized bool `json:"isAuthorized"`
-	// Roles is copied from the trusted principal, never inferred from Details.
+	// Roles describes the union of principal and explicit provider display roles,
+	// never inferred from Details or used to authorize operations.
 	Roles []string `json:"roles"`
 	// Details is application-owned display data.
 	Details T `json:"details"`

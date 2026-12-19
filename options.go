@@ -120,12 +120,19 @@ type ObservableOptions struct {
 	// ConnectionLifetime defaults to twelve hours, bounding anonymous cookie lifetime.
 	ConnectionLifetime time.Duration
 	// AllowedOrigins adds exact origins to the default same-origin transport policy.
-	// The literal "null" explicitly permits opaque browser origins. No wildcards.
+	// The literal "null" permits opaque origins on legacy requests only. When
+	// SingleRequestSubscribe is enabled, a "*" entry trusts any single Origin
+	// on an initial SSE subscription only.
 	AllowedOrigins []string
+	// SingleRequestSubscribe allows an SSE hub GET to carry its initial subscription.
+	// It is off by default; opting in limits those requests to trusted origins.
+	SingleRequestSubscribe bool
 	// AnonymousOwner optionally supplies verified session ownership evidence.
 	// It is borrowed, concurrent, panic-protected and never authenticates a user.
 	// Nil uses an independent random HttpOnly cookie per anonymous SSE connection.
 	AnonymousOwner func(context.Context, *http.Request) (string, error)
+
+	initialSSEOrigins []string
 }
 
 // HTTPOptions controls bounded unary HTTP publication and owned-server timeouts.
@@ -173,12 +180,8 @@ func normalizeOptions(o Options) (Options, error) {
 		o.Routes = &routes
 	}
 	copyOptionSlices(&o)
-	for i, origin := range o.Observable.AllowedOrigins {
-		canonical, err := transportOrigin(origin)
-		if err != nil {
-			return Options{}, ErrInvalidOptions
-		}
-		o.Observable.AllowedOrigins[i] = canonical
+	if err := normalizeObservableOrigins(&o.Observable); err != nil {
+		return Options{}, err
 	}
 	if o.Introspection.Enabled != nil {
 		v := *o.Introspection.Enabled
