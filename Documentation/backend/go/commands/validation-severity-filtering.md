@@ -26,4 +26,4 @@ Do not apply that filter after Handle. A singular returned `validation.Result` w
 
 ## Keep ingress separate
 
-Backend allowances are trusted application input. The existing `validation.AllowedFromHeader` parser caps untrusted Error allowance at Warning and rejects malformed or out-of-range header values. Actual HTTP hosting remains a separate slice; the command pipeline does not read headers.
+Backend allowances are trusted application input. The existing `validation.AllowedFromHeader` parser caps untrusted Error allowance at Warning and rejects malformed or out-of-range header values. The command pipeline does not read headers; the Arc HTTP command endpoint reads `X-Allowed-Severity` through that parser and passes the result as `ExecuteOptions.AllowedSeverity`.
