@@ -5,6 +5,7 @@ paths:
   - "**/*.go"
   - "**/go.mod"
   - "**/go.sum"
+audience: engineering
 ---
 <!-- cratis-ai-managed: rules/go-engineering.md -->
 

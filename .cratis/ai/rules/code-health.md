@@ -10,6 +10,7 @@ paths:
   - "**/*.java"
   - "**/*.ex"
   - "**/*.exs"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/code-health.md -->
 

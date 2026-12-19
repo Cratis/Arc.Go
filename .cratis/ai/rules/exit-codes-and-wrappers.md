@@ -6,6 +6,7 @@ paths:
   - "**/scripts/**"
   - "**/.github/workflows/**"
   - "**/.cratis/ai/hooks/**"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/exit-codes-and-wrappers.md -->
 

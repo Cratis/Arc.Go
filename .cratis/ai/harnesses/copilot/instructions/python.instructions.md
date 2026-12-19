@@ -3,6 +3,7 @@ applyTo: "**/*.py,**/pyproject.toml"
 paths:
   - "**/*.py"
   - "**/pyproject.toml"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/python.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

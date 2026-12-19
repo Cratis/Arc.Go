@@ -2,6 +2,7 @@
 applyTo: "**/*"
 paths:
   - "**/*"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/verification-discipline.md -->
 

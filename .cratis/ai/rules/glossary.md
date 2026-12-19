@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/ai/rules/glossary.*"
 paths:
   - "**/.cratis/ai/rules/glossary.*"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/glossary.md -->
 

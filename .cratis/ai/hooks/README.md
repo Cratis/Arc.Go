@@ -308,6 +308,45 @@ an explicit quality-gate tool, Stop gates, SessionStart, SessionEnd,
 and automatic worktree cleanup. Use the repository's explicit verification and cleanup
 workflows; this slice neither provides full hook parity nor completes Codex integration.
 
+## GitHub Copilot shell-command adapter (partial)
+
+`../harnesses/copilot/hooks.json` registers one `preToolUse` command. With the Copilot
+integration in `cratis ai install` or `cratis ai update`, selecting `copilot` links
+`.github/hooks/cratis-ai.json` to this file. If the repository already owns that path,
+the CLI keeps its file and warns that the Cratis guards are not active. Other files in
+`.github/hooks/` are user hooks outside this adapter's control.
+
+Copilot CLI 1.0.128 loaded the symlink only after the folder was trusted. Trust the
+folder interactively, or use `--trust-folder` for one prompt-mode session. No separate
+hook approval was observed. The same version accepted an unknown top-level key, but
+the managed hook file intentionally omits the ownership marker.
+
+Tool names are matched case-insensitively. The adapter checks `bash` (Copilot CLI)
+and recognizes `run_in_terminal` (not yet verified in VS Code). It accepts
+`toolName`/`toolArgs` or `tool_name`/`tool_input`, including arguments encoded as a
+JSON string. Shell calls need a command and an absolute, existing working directory.
+
+The adapter denies `write_bash` and `write_powershell` because interactive shell
+input cannot be reliably checked as a standalone command. It also denies `powershell`,
+`pwsh`, `sh`, `zsh`, `cmd`, the VS Code task tools `run_task` and
+`create_and_run_task` (tasks can run shell commands), and unrecognized tool names
+containing `bash`, `shell`, `pwsh`, `terminal`, `exec`, or `command`. `read_bash`,
+`list_bash`, `stop_bash`, and non-shell tools such as `view` pass without starting the guards. The hook has no Windows `powershell`
+entry, so these guards are not enforced on Windows/PowerShell hosts.
+
+The bridge runs the store-mutation, secrets, PR-body and shell-write guards without
+executing the pending command. Malformed shell input and guard errors fail closed:
+the adapter reports a denial with exit **2**. Warnings go to stderr, not to the hook
+response. Node and Git are required for the configured hook; if either is missing,
+the hook errors and Copilot denies every tool call, not just shell calls.
+
+The native **30-second timeout fails open**. A 2-second stdin deadline, a 16 MiB input
+limit and a shared **20-second guard budget** (with 10 seconds per guard and bounded
+process-group cleanup) reduce the risk of reaching it; they do not guarantee enforcement.
+
+**Not wired:** edit/create protection, Stop gates or verification of the VS Code
+terminal tool. This adapter is a shell guardrail, not full Copilot hook coverage.
+
 ## Cleanup of delivered work
 
 `scripts/cratis-cleanup-worktrees.sh` removes linked worktrees after their work ships. It reports
@@ -543,10 +582,29 @@ Cratis AI repository pins each row with JSON-only invocations (no candidate text
 | Directory resolution | Literal cwd, `cd`, Git `-C`, logical and physical (symlink) path checks | Ambiguous destructive cwd; links resolving into protected or whole-worktree scope | `CDPATH`, unmodeled directory options, symlinks created during execution |
 | Expansion and quoting | Literal and quoted operands; ordinary source globs and bounded literal-prefix probes; archive operands whose first character is a literal other than `-`/`@` (`./?x`, `dir/?x`; a quoted expansion such as `"$x"` never anchors, and `--` is no anchor) or quoting | Archive operands that can expand to options or `@` (above); unresolved destructive operands; over-budget parsing | General shell grammar (bash versus zsh), indirect expansion |
 | Copy option integrity (`cp`, `rsync`) | Both guards check that active globs cannot supply options. A literal `./` or `dir/` prefix keeps the first character from being `-`. Simple unprefixed `*`/`?` source globs can still work in plain commands with known roles and a supplied absolute `cwd`, after a bounded clean filename check. | Globs that can supply an option, even after `--`. The secrets guard does not use the filename check to admit option-value or destination globs. | Changes to filenames after the check |
+| Metadata reader option integrity (`ls`, `stat`, `test`, `[`) | The secrets guard allows the exact metadata options below in a single command naming a protected path. | Unknown options, unreviewed `test` expressions, recursive/dereference flags, and active globs that could supply options even after `--`. | Behavior of shadowing executables or options added by aliases |
 | Wrappers and shell entry points | Modeled wrappers (`env`, `nice`, `sudo`, `timeout`, …) and literal nested `sh -c` bodies | Protected inline-interpreter vocabulary; executable heredocs; uncertain destructive wrapper context | Dynamic code, external scripts, generated stdin, custom wrappers, archive file-list (`-T`) contents |
 
 The copy check does not authorize the transfer. Even with `./`, the secrets guard still checks for
 protected sources, and the shell-write guard independently checks write scope.
+
+The metadata exception is limited to these options and expressions:
+
+- `ls`: short flags `1@aAbBcCdeFfGghiklmnopqQrsStuUvx` (individual or bundled); `--all`, `--almost-all`,
+  `--author`, `--classify`, `--directory`, `--file-type`, `--full-time`, `--human-readable`, `--inode`, `--literal`,
+  `--numeric-uid-gid`, `--reverse`, `--size`, and `--color`/`--colour` (with optional `=always`, `=auto`, or `=never`).
+- `stat`: short flags `fnqrstx` (individual or bundled), `--file-system`, `--terse`, and `-c`,
+  `--format` or `--printf` with a literal format. Attach a format that starts with `-`. BSD `-f` and
+  GNU `-f` parse differently: use an attached BSD format starting with `%` (for example, `stat -f%z .env`)
+  or a separate non-option one (for example, `stat -f '%z' .env`), and prefix
+  dash-leading paths with `./` even after `--`.
+- `test` and `[ … ]`: one non-option operand, one unary predicate from `abcdefghkLNOprSsuwxGnz` (each
+  prefixed with `-`), or a comparison using `-ef`, `-nt`, `-ot`, `=`, `==` or `!=`; optional leading `!`.
+
+For `ls` and `stat`, `--` ends literal option parsing but does not make an otherwise option-shaped glob
+safe. Use an anchored operand such as `./?x` instead. A pattern whose first character is a literal other
+than `-` (such as the zsh group `.(e)nv`) is anchored; one ending in `)` (a zsh glob qualifier), or combining a group with a brace expansion, is not. The exception does not extend to `file`, `du`, `wc`,
+`readlink` or `realpath`; their existing protected-reference checks remain in effect.
 
 Remaining redesign (a command-shape allowlist per tool family, argument-file and dynamic-code handling, a
 recovered #1222 shape inventory) stays on #1223. Shipped hook changes reach a consuming repository through

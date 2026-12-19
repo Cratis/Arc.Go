@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/ai/rules/browser.*"
 paths:
   - "**/.cratis/ai/rules/browser.*"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/browser.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->
