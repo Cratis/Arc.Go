@@ -451,7 +451,9 @@ func (f *frame) fail(err error, filter bool) {
 	if err == nil {
 		return
 	}
-	if filter && nonblockingFindings(boundary.Classify(err), f.policy) {
+	// Classify unconditionally: it calls application-defined error methods.
+	failure := boundary.Classify(err)
+	if filter && nonblockingFindings(failure, f.policy) {
 		// Nonblocking findings are not a failure, even when delivered as an error.
 		return
 	}
