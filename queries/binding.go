@@ -55,7 +55,7 @@ type Argument[A any] struct {
 func BindArgument[A, T any](name string, set func(*A, T), o ArgumentOptions[T]) Argument[A] {
 	t := reflect.TypeFor[T]()
 	a := Argument[A]{parameter: Parameter{Name: name, Type: t, Required: o.Required, HasDefault: o.Default.IsPresent()}, preserve: o.PreservePresence, hasDefault: o.Default.IsPresent(), explicit: true}
-	if set == nil || name == "" || reserved(name) || o.Required && a.hasDefault {
+	if set == nil || !validArgumentDeclaration(name, o.Required, a.hasDefault) {
 		a.err = ErrInvalidArguments
 		return a
 	}
@@ -71,103 +71,64 @@ func BindArgument[A, T any](name string, set func(*A, T), o ArgumentOptions[T]) 
 		a.err = validateInputType(t, false)
 	}
 	a.decode = func(raw any, source provenance) (reflect.Value, error) {
-		if source == getInput && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem() == reflect.TypeFor[json.RawMessage]() {
-			return reflect.Value{}, ErrInvalidArguments
-		}
-		if o.DecodeText != nil {
-			if text, ok := rawText(raw, source); ok {
-				v, e := o.DecodeText(text)
-				return reflect.ValueOf(&v).Elem(), e
-			}
-		}
-		if o.DecodeJSON != nil {
-			data, e := rawJSON(raw)
-			if e != nil {
-				return reflect.Value{}, e
-			}
-			v, e := o.DecodeJSON(data)
-			return reflect.ValueOf(&v).Elem(), e
-		}
-		return convertRaw(raw, t, source, false)
+		return decodeArgument(raw, source, t, o)
 	}
 	a.set = func(target *A, v reflect.Value) { set(target, v.Interface().(T)) }
 	return a
 }
 
+func validArgumentDeclaration(name string, required, hasDefault bool) bool {
+	return validArgumentName(name) && !(required && hasDefault)
+}
+
+func validArgumentName(name string) bool { return name != "" && !reserved(name) }
+
+func decodeArgument[T any](raw any, source provenance, t reflect.Type, o ArgumentOptions[T]) (reflect.Value, error) {
+	if source == getInput && isJSONNodeCollection(t) {
+		return reflect.Value{}, ErrInvalidArguments
+	}
+	if value, handled, err := decodeArgumentText(raw, o.DecodeText); handled {
+		return value, err
+	}
+	if o.DecodeJSON != nil {
+		data, err := rawJSON(raw)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		v, err := o.DecodeJSON(data)
+		return reflect.ValueOf(&v).Elem(), err
+	}
+	return convertRaw(raw, t, source, false)
+}
+
+func isJSONNodeCollection(t reflect.Type) bool {
+	return isCollectionType(t) && t.Elem() == reflect.TypeFor[json.RawMessage]()
+}
+
+func decodeArgumentText[T any](raw any, decode func(string) (T, error)) (reflect.Value, bool, error) {
+	if decode == nil {
+		return reflect.Value{}, false, nil
+	}
+	text, ok := rawText(raw)
+	if !ok {
+		return reflect.Value{}, false, nil
+	}
+	v, err := decode(text)
+	return reflect.ValueOf(&v).Elem(), true, err
+}
+
 func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter, error) {
-	t := reflect.TypeFor[A]()
-	if t.Kind() != reflect.Struct || t.Name() == "" {
-		return nil, nil, ErrInvalidArguments
-	}
-	if err := serialization.ValidateType(t); err != nil {
-		return nil, nil, err
-	}
-	fields, err := modelshape.Fields(t)
+	fields, err := argumentModelFields(reflect.TypeFor[A]())
 	if err != nil {
 		return nil, nil, err
 	}
-	overrides := map[string]Argument[A]{}
-	for _, a := range explicit {
-		key := strings.ToLower(a.parameter.Name)
-		if a.err != nil {
-			return nil, nil, a.err
-		}
-		if a.set == nil || key == "" || reserved(key) {
-			return nil, nil, ErrInvalidArguments
-		}
-		if _, ok := overrides[key]; ok {
-			return nil, nil, ErrDuplicate
-		}
-		overrides[key] = a
+	overrides, err := argumentOverrides(explicit)
+	if err != nil {
+		return nil, nil, err
 	}
-	var bindings []Argument[A]
-	seen := map[string]bool{}
-	for _, field := range fields {
-		if _, err := validation.ParseTags(field.Tag.Get("validate")); err != nil {
-			return nil, nil, err
-		}
-		key := strings.ToLower(field.Name)
-		if seen[key] || reserved(key) {
-			return nil, nil, ErrInvalidArguments
-		}
-		seen[key] = true
-		if a, ok := overrides[key]; ok {
-			bindings = append(bindings, a)
-			delete(overrides, key)
-			continue
-		}
-		if err := validateInputType(field.Type, false); err != nil {
-			return nil, nil, fmt.Errorf("argument %s: %w", field.Name, err)
-		}
-		tags, err := metadata.ParseQueryTags(field.Tag.Get("query"))
-		if err != nil {
-			return nil, nil, err
-		}
-		a := Argument[A]{parameter: Parameter{Name: field.Name, Type: field.Type, Required: tags.Required, HasDefault: tags.HasDefault}, preserve: tags.PreservePresence, hasDefault: tags.HasDefault}
-		if tags.HasDefault {
-			a.defaultValue, err = convertRaw(tags.Default, field.Type, directInput, false)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		a.decode = func(raw any, source provenance) (reflect.Value, error) {
-			return convertRaw(raw, field.Type, source, false)
-		}
-		index := append([]int(nil), field.Index...)
-		a.set = func(target *A, value reflect.Value) {
-			v := reflect.ValueOf(target).Elem()
-			for _, i := range index {
-				if v.Kind() == reflect.Pointer {
-					if v.IsNil() {
-						v.Set(reflect.New(v.Type().Elem()))
-					}
-					v = v.Elem()
-				}
-				v = v.Field(i)
-			}
-			v.Set(value)
-		}
-		bindings = append(bindings, a)
+	bindings, err := compileFieldArguments(fields, overrides)
+	if err != nil {
+		return nil, nil, err
 	}
 	// Preserve explicit declaration order for additional setter-only arguments.
 	for _, a := range explicit {
@@ -181,59 +142,169 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 	}
 	return bindings, parameters, nil
 }
-func bindArguments[A any](request Request, bindings []Argument[A], localized bool) (any, error) {
-	if request.hasTyped {
-		value, ok := request.typed.(A)
-		if !ok {
+
+func argumentModelFields(t reflect.Type) ([]modelshape.Field, error) {
+	if t.Kind() != reflect.Struct || t.Name() == "" {
+		return nil, ErrInvalidArguments
+	}
+	if err := serialization.ValidateType(t); err != nil {
+		return nil, err
+	}
+	return modelshape.Fields(t)
+}
+
+func argumentOverrides[A any](explicit []Argument[A]) (map[string]Argument[A], error) {
+	overrides := map[string]Argument[A]{}
+	for _, a := range explicit {
+		key := strings.ToLower(a.parameter.Name)
+		if a.err != nil {
+			return nil, a.err
+		}
+		if a.set == nil || !validArgumentName(key) {
 			return nil, ErrInvalidArguments
 		}
-		return value, nil
+		if _, ok := overrides[key]; ok {
+			return nil, ErrDuplicate
+		}
+		overrides[key] = a
+	}
+	return overrides, nil
+}
+
+func compileFieldArguments[A any](fields []modelshape.Field, overrides map[string]Argument[A]) ([]Argument[A], error) {
+	var bindings []Argument[A]
+	seen := map[string]bool{}
+	for _, field := range fields {
+		if _, err := validation.ParseTags(field.Tag.Get("validate")); err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(field.Name)
+		if seen[key] || reserved(key) {
+			return nil, ErrInvalidArguments
+		}
+		seen[key] = true
+		if a, ok := overrides[key]; ok {
+			bindings = append(bindings, a)
+			delete(overrides, key)
+			continue
+		}
+		a, err := compileFieldArgument[A](field)
+		if err != nil {
+			return nil, err
+		}
+		bindings = append(bindings, a)
+	}
+	return bindings, nil
+}
+
+func compileFieldArgument[A any](field modelshape.Field) (Argument[A], error) {
+	if err := validateInputType(field.Type, false); err != nil {
+		return Argument[A]{}, fmt.Errorf("argument %s: %w", field.Name, err)
+	}
+	tags, err := metadata.ParseQueryTags(field.Tag.Get("query"))
+	if err != nil {
+		return Argument[A]{}, err
+	}
+	a := Argument[A]{parameter: Parameter{Name: field.Name, Type: field.Type, Required: tags.Required, HasDefault: tags.HasDefault}, preserve: tags.PreservePresence, hasDefault: tags.HasDefault}
+	if tags.HasDefault {
+		a.defaultValue, err = convertRaw(tags.Default, field.Type, directInput, false)
+		if err != nil {
+			return Argument[A]{}, err
+		}
+	}
+	a.decode = func(raw any, source provenance) (reflect.Value, error) {
+		return convertRaw(raw, field.Type, source, false)
+	}
+	index := append([]int(nil), field.Index...)
+	a.set = func(target *A, value reflect.Value) {
+		setArgumentField(reflect.ValueOf(target).Elem(), index, value)
+	}
+	return a, nil
+}
+
+func setArgumentField(target reflect.Value, index []int, value reflect.Value) {
+	for _, i := range index {
+		if target.Kind() == reflect.Pointer {
+			if target.IsNil() {
+				target.Set(reflect.New(target.Type().Elem()))
+			}
+			target = target.Elem()
+		}
+		target = target.Field(i)
+	}
+	target.Set(value)
+}
+
+func bindArguments[A any](request Request, bindings []Argument[A], localized bool) (any, error) {
+	if request.hasTyped {
+		return typedArguments[A](request)
 	}
 	var target A
 	var failures []error
 	for _, a := range bindings {
-		raw, present := request.arguments.Get(a.parameter.Name)
-		effective := present
-		if present && !a.preserve && omittedRaw(raw, request.arguments.source) {
-			if request.arguments.source != directInput || !representsEmptyString(a.parameter.Type) {
-				effective = false
-			}
+		if err := a.bind(&target, request.arguments); err != nil {
+			failures = append(failures, argumentFailure(err, localized))
 		}
-		if !effective {
-			if a.hasDefault {
-				data, err := serialization.Marshal(a.defaultValue.Interface())
-				value := reflect.New(a.parameter.Type)
-				if err == nil {
-					err = serialization.Unmarshal(data, value.Interface())
-				}
-				if err != nil {
-					failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}, localized))
-					continue
-				}
-				a.set(&target, value.Elem())
-				continue
-			}
-			if a.parameter.Required {
-				failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}, localized))
-			}
-			continue
-		}
-		value, err := a.decode(raw, request.arguments.source)
-		if err != nil {
-			failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}, localized))
-			continue
-		}
-		if a.parameter.Required && nullRaw(raw) {
-			failures = append(failures, argumentFailure(&ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}, localized))
-			continue
-		}
-		a.set(&target, value)
 	}
 	if len(failures) > 0 {
 		return nil, errors.Join(failures...)
 	}
 	return target, nil
 }
+
+func typedArguments[A any](request Request) (any, error) {
+	value, ok := request.typed.(A)
+	if !ok {
+		return nil, ErrInvalidArguments
+	}
+	return value, nil
+}
+
+func (a Argument[A]) bind(target *A, inputs Arguments) *ArgumentError {
+	raw, present := inputs.Get(a.parameter.Name)
+	if !a.hasInput(raw, present, inputs.source) {
+		return a.bindOmitted(target)
+	}
+	value, err := a.decode(raw, inputs.source)
+	if err != nil {
+		return &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}
+	}
+	if a.parameter.Required && nullRaw(raw) {
+		return &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}
+	}
+	a.set(target, value)
+	return nil
+}
+
+func (a Argument[A]) hasInput(raw any, present bool, source provenance) bool {
+	if !present {
+		return false
+	}
+	if a.preserve || !omittedRaw(raw, source) {
+		return true
+	}
+	return source == directInput && representsEmptyString(a.parameter.Type)
+}
+
+func (a Argument[A]) bindOmitted(target *A) *ArgumentError {
+	if !a.hasDefault {
+		if a.parameter.Required {
+			return &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Missing: true}
+		}
+		return nil
+	}
+	data, err := serialization.Marshal(a.defaultValue.Interface())
+	value := reflect.New(a.parameter.Type)
+	if err == nil {
+		err = serialization.Unmarshal(data, value.Interface())
+	}
+	if err != nil {
+		return &ArgumentError{Name: a.parameter.Name, Type: a.parameter.Type, Cause: err}
+	}
+	a.set(target, value.Elem())
+	return nil
+}
+
 func nullRaw(raw any) bool {
 	if raw == nil {
 		return true
@@ -301,181 +372,263 @@ func validateInputType(t reflect.Type, collection bool) error {
 	if reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
 		return nil
 	}
+	return validateInputKind(t, collection)
+}
+
+func validateInputKind(t reflect.Type, collection bool) error {
 	switch t.Kind() {
 	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
 		return nil
 	case reflect.Slice, reflect.Array:
-		if collection {
-			return ErrInvalidArguments
+		if !collection {
+			return validateInputType(t.Elem(), true)
 		}
-		return validateInputType(t.Elem(), true)
 	}
 	return ErrInvalidArguments
 }
-func rawText(raw any, source provenance) (string, bool) {
+
+func isCollectionType(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice || t.Kind() == reflect.Array
+}
+
+func rawText(raw any) (string, bool) {
 	switch v := raw.(type) {
 	case string:
 		return v, true
 	case json.RawMessage:
-		var text string
-		if json.Unmarshal(v, &text) == nil {
-			return text, true
-		}
-		trimmed := bytes.TrimSpace(v)
-		if len(trimmed) > 0 && trimmed[0] != '{' && trimmed[0] != '[' && string(trimmed) != "null" {
-			return string(trimmed), true
-		}
+		return jsonScalarText(v)
 	}
 	return "", false
 }
+
+func jsonScalarText(raw json.RawMessage) (string, bool) {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text, true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	switch trimmed[0] {
+	case '{', '[':
+		return "", false
+	}
+	if text := string(trimmed); text != "null" {
+		return text, true
+	}
+	return "", false
+}
+
 func rawJSON(raw any) ([]byte, error) {
 	if b, ok := raw.(json.RawMessage); ok {
 		return b, nil
 	}
 	return serialization.Marshal(raw)
 }
+
 func convertRaw(raw any, t reflect.Type, source provenance, collection bool) (reflect.Value, error) {
 	if nullRaw(raw) {
-		if t.Kind() == reflect.Pointer {
-			return reflect.Zero(t), nil
-		}
-		if _, ok := optionalElement(t); ok {
-			v := reflect.New(t)
-			err := serialization.Unmarshal([]byte("null"), v.Interface())
-			return v.Elem(), err
-		}
-		return reflect.Value{}, ErrInvalidArguments
+		return convertNull(t)
 	}
 	if base, ok := optionalElement(t); ok {
 		value, err := convertRaw(raw, base, source, collection)
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		data, err := serialization.Marshal(value.Interface())
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		v := reflect.New(t)
-		err = serialization.Unmarshal(data, v.Interface())
-		return v.Elem(), err
+		return wrapOptional(t, value)
 	}
 	if t.Kind() == reflect.Pointer {
-		value, err := convertRaw(raw, t.Elem(), source, collection)
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		v := reflect.New(t.Elem())
-		v.Elem().Set(value)
-		return v, nil
+		return convertPointer(raw, t, source, collection)
 	}
-	if source == directInput && raw != nil && reflect.TypeOf(raw) == t {
+	if source == directInput && reflect.TypeOf(raw) == t {
 		return reflect.ValueOf(raw), nil
 	}
-	// Scalar codecs (notably UUID's array representation) take precedence over collections.
+	return convertTextOrCollection(raw, t, source, collection)
+}
+
+func convertNull(t reflect.Type) (reflect.Value, error) {
+	if t.Kind() == reflect.Pointer {
+		return reflect.Zero(t), nil
+	}
+	if _, ok := optionalElement(t); ok {
+		return unmarshalOptional(t, []byte("null"))
+	}
+	return reflect.Value{}, ErrInvalidArguments
+}
+
+func wrapOptional(t reflect.Type, value reflect.Value) (reflect.Value, error) {
+	data, err := serialization.Marshal(value.Interface())
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	return unmarshalOptional(t, data)
+}
+
+func unmarshalOptional(t reflect.Type, data []byte) (reflect.Value, error) {
+	v := reflect.New(t)
+	err := serialization.Unmarshal(data, v.Interface())
+	return v.Elem(), err
+}
+
+func convertPointer(raw any, t reflect.Type, source provenance, collection bool) (reflect.Value, error) {
+	value, err := convertRaw(raw, t.Elem(), source, collection)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	v := reflect.New(t.Elem())
+	v.Elem().Set(value)
+	return v, nil
+}
+
+func convertTextOrCollection(raw any, t reflect.Type, source provenance, collection bool) (reflect.Value, error) {
 	codecRaw := raw
 	if values, ok := raw.([]string); ok {
 		codecRaw = strings.Join(values, ",")
 	}
-	if text, ok := rawText(codecRaw, source); ok {
-		v := reflect.New(t)
-		if unmarshaler, ok := v.Interface().(encoding.TextUnmarshaler); ok {
-			err := unmarshaler.UnmarshalText([]byte(text))
-			return v.Elem(), err
+	text, hasText := rawText(codecRaw)
+	// Scalar codecs (notably UUID's array representation) take precedence over collections.
+	if hasText {
+		if value, handled, err := unmarshalTextArgument(t, text); handled {
+			return value, err
 		}
 	}
-	if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
-		if collection {
-			return reflect.Value{}, ErrInvalidArguments
-		}
-		var elements []any
-		if b, ok := raw.(json.RawMessage); ok && len(bytes.TrimSpace(b)) > 0 && bytes.TrimSpace(b)[0] == '[' {
-			var nodes []json.RawMessage
-			if err := json.Unmarshal(b, &nodes); err != nil {
-				return reflect.Value{}, err
-			}
-			for _, node := range nodes {
-				elements = append(elements, node)
-			}
-		} else {
-			var texts []string
-			switch v := raw.(type) {
-			case []string:
-				texts = v
-			case string:
-				texts = []string{v}
-			case json.RawMessage:
-				var text string
-				if err := json.Unmarshal(v, &text); err != nil {
-					return reflect.Value{}, err
-				}
-				texts = []string{text}
-			default:
-				return reflect.Value{}, ErrInvalidArguments
-			}
-			for _, text := range texts {
-				for _, part := range strings.Split(text, ",") {
-					elements = append(elements, strings.TrimSpace(part))
-				}
-			}
-		}
-		var v reflect.Value
-		if t.Kind() == reflect.Array {
-			if len(elements) != t.Len() {
-				return reflect.Value{}, ErrInvalidArguments
-			}
-			v = reflect.New(t).Elem()
-		} else {
-			v = reflect.MakeSlice(t, len(elements), len(elements))
-		}
-		for i, element := range elements {
-			value, err := convertRaw(element, t.Elem(), source, true)
-			if err != nil {
-				return reflect.Value{}, err
-			}
-			v.Index(i).Set(value)
-		}
-		return v, nil
+	if isCollectionType(t) {
+		return convertCollection(raw, t, source, collection)
 	}
-	if values, ok := raw.([]string); ok {
-		raw = strings.Join(values, ",")
-	}
-	text, ok := rawText(raw, source)
-	if !ok {
+	if !hasText {
 		return reflect.Value{}, ErrInvalidArguments
 	}
+	return convertScalar(t, text)
+}
+
+func unmarshalTextArgument(t reflect.Type, text string) (reflect.Value, bool, error) {
 	v := reflect.New(t)
-	if unmarshaler, ok := v.Interface().(encoding.TextUnmarshaler); ok {
-		err := unmarshaler.UnmarshalText([]byte(text))
-		return v.Elem(), err
+	unmarshaler, ok := v.Interface().(encoding.TextUnmarshaler)
+	if !ok {
+		return reflect.Value{}, false, nil
 	}
-	value := v.Elem()
+	err := unmarshaler.UnmarshalText([]byte(text))
+	return v.Elem(), true, err
+}
+
+func convertCollection(raw any, t reflect.Type, source provenance, collection bool) (reflect.Value, error) {
+	if collection {
+		return reflect.Value{}, ErrInvalidArguments
+	}
+	elements, err := collectionElements(raw)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	v, err := allocateCollection(t, len(elements))
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	for i, element := range elements {
+		value, err := convertRaw(element, t.Elem(), source, true)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		v.Index(i).Set(value)
+	}
+	return v, nil
+}
+
+func allocateCollection(t reflect.Type, length int) (reflect.Value, error) {
+	if t.Kind() != reflect.Array {
+		return reflect.MakeSlice(t, length, length), nil
+	}
+	if length != t.Len() {
+		return reflect.Value{}, ErrInvalidArguments
+	}
+	return reflect.New(t).Elem(), nil
+}
+
+func collectionElements(raw any) ([]any, error) {
+	if b, ok := raw.(json.RawMessage); ok && isJSONArray(b) {
+		return jsonArrayElements(b)
+	}
+	texts, err := collectionTexts(raw)
+	if err != nil {
+		return nil, err
+	}
+	var elements []any
+	for _, text := range texts {
+		for _, part := range strings.Split(text, ",") {
+			elements = append(elements, strings.TrimSpace(part))
+		}
+	}
+	return elements, nil
+}
+
+func isJSONArray(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '['
+}
+
+func jsonArrayElements(raw json.RawMessage) ([]any, error) {
+	var nodes []json.RawMessage
+	if err := json.Unmarshal(raw, &nodes); err != nil {
+		return nil, err
+	}
+	var elements []any
+	for _, node := range nodes {
+		elements = append(elements, node)
+	}
+	return elements, nil
+}
+
+func collectionTexts(raw any) ([]string, error) {
+	switch v := raw.(type) {
+	case []string:
+		return v, nil
+	case string:
+		return []string{v}, nil
+	case json.RawMessage:
+		var text string
+		if err := json.Unmarshal(v, &text); err != nil {
+			return nil, err
+		}
+		return []string{text}, nil
+	default:
+		return nil, ErrInvalidArguments
+	}
+}
+
+func convertScalar(t reflect.Type, text string) (reflect.Value, error) {
+	value := reflect.New(t).Elem()
 	var err error
 	switch t.Kind() {
 	case reflect.String:
 		value.SetString(text)
 	case reflect.Bool:
-		switch strings.ToLower(strings.TrimSpace(text)) {
-		case "true":
-			value.SetBool(true)
-		case "false":
-			value.SetBool(false)
-		default:
-			err = &strconv.NumError{Func: "ParseBool", Num: text, Err: strconv.ErrSyntax}
-		}
+		err = setBoolArgument(value, text)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		var x int64
-		x, err = strconv.ParseInt(text, 10, t.Bits())
+		x, parseErr := strconv.ParseInt(text, 10, t.Bits())
 		value.SetInt(x)
+		err = parseErr
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		var x uint64
-		x, err = strconv.ParseUint(text, 10, t.Bits())
+		x, parseErr := strconv.ParseUint(text, 10, t.Bits())
 		value.SetUint(x)
+		err = parseErr
 	case reflect.Float32, reflect.Float64:
-		var x float64
-		x, err = strconv.ParseFloat(text, t.Bits())
+		x, parseErr := strconv.ParseFloat(text, t.Bits())
 		value.SetFloat(x)
+		err = parseErr
 	default:
 		err = ErrInvalidArguments
 	}
 	return value, err
+}
+
+func setBoolArgument(value reflect.Value, text string) error {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "true":
+		value.SetBool(true)
+	case "false":
+		value.SetBool(false)
+	default:
+		return &strconv.NumError{Func: "ParseBool", Num: text, Err: strconv.ErrSyntax}
+	}
+	return nil
 }
