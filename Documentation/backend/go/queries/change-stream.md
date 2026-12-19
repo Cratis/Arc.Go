@@ -93,6 +93,7 @@ cannot hide an independently detected change. This is conservative correctness,
 not a claimed faster algorithm.
 
 Select authorized rows before paging/counting and apply
-[interception and guards](observable-emission-guards.md) before transfer. Chronicle
-and MongoDB watch adapters are not implemented; do not synthesize authoritative
-read-model watches from command append notifications.
+[interception and guards](observable-emission-guards.md) before transfer. A Chronicle
+watch adapter is not implemented; do not synthesize authoritative read-model
+watches from command append notifications. MongoDB collections can be observed
+through the [MongoDB integration](../mongodb/index.md#observe-an-authorized-collection).
