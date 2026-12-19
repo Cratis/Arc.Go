@@ -86,38 +86,10 @@ func (r *Registry) Build(o PipelineOptions) (Pipeline, error) {
 	if r.frozen {
 		return nil, ErrFrozen
 	}
-	if o.CleanupTimeout < 0 || o.MaximumWait < 0 || o.MaxObservations < 0 || o.ObservationCleanupTimeout < 0 || o.OpenResources != nil && o.ScopeFactory != nil {
+	if !validPipelineOptions(o) {
 		return nil, ErrInvalidRegistration
 	}
-	if o.ScopeFactory != nil && nilValue(o.ScopeFactory) || o.DependencyCatalog != nil && nilValue(o.DependencyCatalog) || o.Membership != nil && nilValue(o.Membership) {
-		return nil, ErrInvalidRegistration
-	}
-	if o.MaximumWait == 0 {
-		o.MaximumWait = 5 * time.Minute
-	}
-	if o.MaxObservations == 0 {
-		o.MaxObservations = 1024
-	}
-	if o.Clock == nil {
-		o.Clock = time.Now
-	}
-	if o.ScopeFactory != nil {
-		o.OpenResources = execution.ResourcesFrom(o.ScopeFactory)
-		if catalog, ok := o.ScopeFactory.(di.Catalog); ok && o.DependencyCatalog == nil {
-			o.DependencyCatalog = catalog
-		}
-	}
-	validateKeys := func(keys []di.Key) error {
-		if len(keys) > 0 && o.DependencyCatalog == nil {
-			return ErrInvalidRegistration
-		}
-		for _, key := range keys {
-			if key.Type() == nil || !o.DependencyCatalog.Contains(key) {
-				return &RegistrationError{Identity: key.String(), Kind: ErrInvalidRegistration}
-			}
-		}
-		return nil
-	}
+	o = withPipelineDefaults(o)
 	if err := o.Validation.CheckDependencies(o.DependencyCatalog); err != nil {
 		return nil, err
 	}
@@ -127,95 +99,193 @@ func (r *Registry) Build(o PipelineOptions) (Pipeline, error) {
 	if _, err := metadata.Resolve(catalog, metadata.DefaultOptions()); err != nil {
 		return nil, err
 	}
+	if err := p.compile(r); err != nil {
+		return nil, err
+	}
+	if err := p.resolveAuthorization(catalog); err != nil {
+		return nil, err
+	}
+	p.registerQueryLabels()
+	r.frozen = true
+	return p, nil
+}
+
+func validPipelineOptions(o PipelineOptions) bool {
+	return !negativePipelineLimits(o) && !conflictingResourceSources(o) && !nilPipelineCollaborators(o)
+}
+
+func negativePipelineLimits(o PipelineOptions) bool {
+	return min(o.CleanupTimeout, o.MaximumWait, o.ObservationCleanupTimeout) < 0 || o.MaxObservations < 0
+}
+
+func conflictingResourceSources(o PipelineOptions) bool {
+	return o.OpenResources != nil && o.ScopeFactory != nil
+}
+
+func nilPipelineCollaborators(o PipelineOptions) bool {
+	return nilInterface(o.ScopeFactory) || nilInterface(o.DependencyCatalog) || nilInterface(o.Membership)
+}
+
+// nilInterface reports a non-nil interface holding a nil implementation.
+func nilInterface(value any) bool { return value != nil && nilValue(value) }
+
+func withPipelineDefaults(o PipelineOptions) PipelineOptions {
+	if o.MaximumWait == 0 {
+		o.MaximumWait = 5 * time.Minute
+	}
+	if o.MaxObservations == 0 {
+		o.MaxObservations = 1024
+	}
+	if o.Clock == nil {
+		o.Clock = time.Now
+	}
+	if o.ScopeFactory == nil {
+		return o
+	}
+	o.OpenResources = execution.ResourcesFrom(o.ScopeFactory)
+	if catalog, ok := o.ScopeFactory.(di.Catalog); ok && o.DependencyCatalog == nil {
+		o.DependencyCatalog = catalog
+	}
+	return o
+}
+
+// dependencyKeys checks declared dependency manifests against the borrowed catalog.
+type dependencyKeys struct{ catalog di.Catalog }
+
+func (d dependencyKeys) validate(keys []di.Key) error {
+	if len(keys) > 0 && d.catalog == nil {
+		return ErrInvalidRegistration
+	}
+	for _, key := range keys {
+		if key.Type() == nil || !d.catalog.Contains(key) {
+			return &RegistrationError{Identity: key.String(), Kind: ErrInvalidRegistration}
+		}
+	}
+	return nil
+}
+
+func (d dependencyKeys) validateEach(manifests ...[]di.Key) error {
+	for _, keys := range manifests {
+		if err := d.validate(keys); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// compile freezes registrations, then checks extension dependency manifests.
+func (p *queryPipeline) compile(r *Registry) error {
+	keys := dependencyKeys{catalog: p.options.DependencyCatalog}
+	if err := p.compileRegistrations(r, keys); err != nil {
+		return err
+	}
+	return p.validateExtensionKeys(r, keys)
+}
+
+func (p *queryPipeline) compileRegistrations(r *Registry, keys dependencyKeys) error {
 	for _, q := range r.registrations {
-		q = r.materialize(q)
-		if q.renderer == nil && !q.page {
-			if entry, ok := r.renderers[q.emissionType]; ok {
-				copy := entry
-				q.renderer = &copy
-				q.dataType = entry.dataType
-			}
-		}
-		if !validModelShape(q.modelType, q.dataType) {
-			return nil, &RegistrationError{q.descriptor.Identity(), ErrResponseType}
-		}
-		if err := serialization.ValidateType(q.dataType); err != nil {
-			return nil, err
-		}
-		var err error
-		q.collection, err = compileCollection(q.dataType, q.identity)
+		q, err := compileRegistration(r, q, keys)
 		if err != nil {
-			return nil, &RegistrationError{q.descriptor.Identity(), err}
-		}
-		if err := validateKeys(q.dependencies); err != nil {
-			return nil, err
-		}
-		for _, v := range q.validators {
-			if err := validateKeys(v.keys); err != nil {
-				return nil, err
-			}
-		}
-		if q.renderer != nil {
-			if err := validateKeys(q.renderer.keys); err != nil {
-				return nil, err
-			}
+			return err
 		}
 		name := FullyQualifiedQueryName(q.descriptor.Identity())
 		if _, exists := p.queries[name]; exists {
-			return nil, ErrDuplicate
+			return ErrDuplicate
 		}
 		p.queries[name] = q
 	}
+	return nil
+}
+
+func compileRegistration(r *Registry, q Registration, keys dependencyKeys) (Registration, error) {
+	q = withRegisteredRenderer(r, r.materialize(q))
+	if !validModelShape(q.modelType, q.dataType) {
+		return q, &RegistrationError{q.descriptor.Identity(), ErrResponseType}
+	}
+	if err := serialization.ValidateType(q.dataType); err != nil {
+		return q, err
+	}
+	var err error
+	q.collection, err = compileCollection(q.dataType, q.identity)
+	if err != nil {
+		return q, &RegistrationError{q.descriptor.Identity(), err}
+	}
+	return q, keys.validateEach(registrationKeys(q)...)
+}
+
+func withRegisteredRenderer(r *Registry, q Registration) Registration {
+	if q.renderer != nil || q.page {
+		return q
+	}
+	if entry, ok := r.renderers[q.emissionType]; ok {
+		copy := entry
+		q.renderer = &copy
+		q.dataType = entry.dataType
+	}
+	return q
+}
+
+// registrationKeys lists manifests in validation order: query, validators, renderer.
+func registrationKeys(q Registration) [][]di.Key {
+	manifests := [][]di.Key{q.dependencies}
+	for _, v := range q.validators {
+		manifests = append(manifests, v.keys)
+	}
+	if q.renderer != nil {
+		manifests = append(manifests, q.renderer.keys)
+	}
+	return manifests
+}
+
+func (p *queryPipeline) validateExtensionKeys(r *Registry, keys dependencyKeys) error {
+	var manifests [][]di.Key
 	for _, entry := range r.renderers {
-		if err := validateKeys(entry.keys); err != nil {
-			return nil, err
-		}
+		manifests = append(manifests, entry.keys)
 	}
 	for _, entry := range p.filters {
-		if err := validateKeys(entry.keys); err != nil {
-			return nil, err
-		}
+		manifests = append(manifests, entry.keys)
 	}
 	for _, entry := range p.interceptors {
-		if err := validateKeys(entry.keys); err != nil {
-			return nil, err
-		}
+		manifests = append(manifests, entry.keys)
 	}
 	for _, entry := range p.guards {
-		if err := validateKeys(entry.keys); err != nil {
-			return nil, err
-		}
+		manifests = append(manifests, entry.keys)
 	}
-	if o.Authorization == nil {
+	return keys.validateEach(manifests...)
+}
+
+// resolveAuthorization compiles an empty policy registry when none is borrowed,
+// never bypassing declarations.
+func (p *queryPipeline) resolveAuthorization(catalog metadata.Catalog) error {
+	if p.options.Authorization == nil {
 		var registry authorization.Registry
 		e, err := registry.Build(catalog, authorization.Options{})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		p.options.Authorization = e
-	} else if err := o.Authorization.CheckCatalog(catalog); err != nil {
-		return nil, err
+	} else if err := p.options.Authorization.CheckCatalog(catalog); err != nil {
+		return err
 	}
-	if err := p.options.Authorization.CheckDependencies(catalog, o.DependencyCatalog); err != nil {
-		return nil, err
+	return p.options.Authorization.CheckDependencies(catalog, p.options.DependencyCatalog)
+}
+
+func (p *queryPipeline) registerQueryLabels() {
+	if p.options.Diagnostics != nil {
+		p.options.Diagnostics.Register(p.queryNames())
 	}
-	if o.Diagnostics != nil {
-		names := make([]string, 0, len(p.queries))
-		for name := range p.queries {
-			names = append(names, string(name))
-		}
-		o.Diagnostics.Register(names)
-	}
-	if o.EnableQueryHealth {
+	if p.options.EnableQueryHealth {
 		p.healthLabels, _ = observability.NewRecorder(observability.Options{})
-		names := make([]string, 0, len(p.queries))
-		for name := range p.queries {
-			names = append(names, string(name))
-		}
-		p.healthLabels.Register(names)
+		p.healthLabels.Register(p.queryNames())
 	}
-	r.frozen = true
-	return p, nil
+}
+
+func (p *queryPipeline) queryNames() []string {
+	names := make([]string, 0, len(p.queries))
+	for name := range p.queries {
+		names = append(names, string(name))
+	}
+	return names
 }
 func (p *queryPipeline) Lookup(name FullyQualifiedQueryName) (Registration, bool) {
 	q, ok := p.queries[name]
@@ -226,14 +296,8 @@ func (p *queryPipeline) Lookup(name FullyQualifiedQueryName) (Registration, bool
 // Perform checks typed result compatibility before invoking application callbacks.
 // Absence remains valid; incompatible known data contracts fail before admission.
 func Perform[R any](ctx context.Context, p Pipeline, name FullyQualifiedQueryName, request Request) (output Result[R], outputErr error) {
-	var id correlation.ID
-	if ctx != nil {
-		id = correlation.FromContext(ctx)
-	}
-	expose := false
-	if concrete, ok := p.(*queryPipeline); ok && concrete != nil {
-		expose = concrete.options.ExposeExceptionDetails
-	}
+	id := contextCorrelation(ctx)
+	expose := exposesExceptionDetails(p)
 	failure := func(err error) (Result[R], error) {
 		return finalize(FromError[R](id, err), expose), err
 	}
@@ -246,14 +310,33 @@ func Perform[R any](ctx context.Context, p Pipeline, name FullyQualifiedQueryNam
 	if !ok {
 		return failure(ErrUnknownQuery)
 	}
-	target := reflect.TypeFor[R]()
-	if q.DataType() == nil || !q.DataType().AssignableTo(target) {
+	if !dataAssignableTo(q, reflect.TypeFor[R]()) {
 		return failure(ErrResponseType)
 	}
 	if ctx == nil {
 		attempt = nil // Preserve callee rejection; nil cannot forward a dispatch token.
 	}
 	result, err := p.Perform(ctx, name, request)
+	return typedResult[R](result, err, expose)
+}
+
+func contextCorrelation(ctx context.Context) correlation.ID {
+	if ctx == nil {
+		return correlation.ID{}
+	}
+	return correlation.FromContext(ctx)
+}
+
+func exposesExceptionDetails(p Pipeline) bool {
+	concrete, ok := p.(*queryPipeline)
+	return ok && concrete != nil && concrete.options.ExposeExceptionDetails
+}
+
+func dataAssignableTo(q Registration, target reflect.Type) bool {
+	return q.DataType() != nil && q.DataType().AssignableTo(target)
+}
+
+func typedResult[R any](result Result[any], err error, expose bool) (Result[R], error) {
 	d := result.Details()
 	data, present := result.Data()
 	if !present {
@@ -268,6 +351,7 @@ func Perform[R any](ctx context.Context, p Pipeline, name FullyQualifiedQueryNam
 	}
 	return NewResult(d, serialization.Some(value)), err
 }
+
 func (p *queryPipeline) Perform(ctx context.Context, name FullyQualifiedQueryName, r Request) (result Result[any], err error) {
 	ctx, attempt := beginDiagnostics(ctx, p, name, observability.SnapshotTransport, observability.Completed)
 	defer func() { finishDiagnostics(attempt, ctx, result, err) }()
@@ -275,7 +359,7 @@ func (p *queryPipeline) Perform(ctx context.Context, name FullyQualifiedQueryNam
 	if q, ok := p.Lookup(name); ok && q.toSource != nil {
 		return p.observableSnapshot(ctx, name, r)
 	}
-	return p.perform(ctx, nil, name, r, false)
+	return p.perform(ctx, scopeSource{}, name, r)
 }
 func (p *queryPipeline) PerformScoped(ctx context.Context, s *execution.Scope, name FullyQualifiedQueryName, r Request) (result Result[any], err error) {
 	ctx, attempt := beginDiagnostics(ctx, p, name, observability.SnapshotTransport, observability.Completed)
@@ -284,217 +368,363 @@ func (p *queryPipeline) PerformScoped(ctx context.Context, s *execution.Scope, n
 	if q, ok := p.Lookup(name); ok && q.toSource != nil {
 		return finalize(FromError[any](correlation.FromContext(ctx), ErrUnsupportedObservable), p.options.ExposeExceptionDetails), ErrUnsupportedObservable
 	}
-	return p.perform(ctx, s, name, r, true)
+	return p.perform(ctx, scopeSource{scope: s, borrowed: true}, name, r)
 }
-func (p *queryPipeline) perform(ctx context.Context, scope *execution.Scope, name FullyQualifiedQueryName, request Request, borrowed bool) (Result[any], error) {
-	var id correlation.ID
-	result := NewResult[any](Details{Ready: true, Authorized: true}, serialization.Optional[any]{})
-	finish := func(err error) (Result[any], error) {
-		if err != nil {
-			fragment := FromError[any](id, err)
-			if p.options.ExposeExceptionDetails {
-				d := fragment.Details()
-				failure := boundary.Classify(err)
-				d.ExceptionMessages = nil
-				for _, exception := range failure.Exceptions {
-					d.ExceptionMessages = append(d.ExceptionMessages, exception.Error())
-				}
-				var panicErr *execution.PanicError
-				if errors.As(err, &panicErr) {
-					d.ExceptionStackTrace = string(panicErr.Stack)
-				}
-				fragment = NewResult(d, serialization.Optional[any]{})
-			}
-			result = Merge(result, fragment)
-			if p.options.Logger != nil {
-				p.options.Logger.ErrorContext(ctx, "query failed", "query", string(name), "error", err)
-			}
+
+// scopeSource selects an owned scope (opened and closed per perform) or a
+// borrowed one whose admission is checked but which is never closed.
+type scopeSource struct {
+	scope    *execution.Scope
+	borrowed bool
+}
+
+// performRun carries the receipt state that a failure merges into the result.
+// ctx follows every enrichment so failure logging sees the latest context.
+type performRun struct {
+	pipeline *queryPipeline
+	ctx      context.Context
+	name     FullyQualifiedQueryName
+	id       correlation.ID
+	result   Result[any]
+}
+
+func (p *queryPipeline) perform(ctx context.Context, source scopeSource, name FullyQualifiedQueryName, request Request) (Result[any], error) {
+	run := &performRun{pipeline: p, ctx: ctx, name: name, result: NewResult[any](Details{Ready: true, Authorized: true}, serialization.Optional[any]{})}
+	q, receipt, err := run.receive()
+	if err != nil {
+		return run.finish(err)
+	}
+	return run.finish(run.execute(q, receipt, source, request))
+}
+
+func (r *performRun) finish(err error) (Result[any], error) {
+	p := r.pipeline
+	if err != nil {
+		r.result = Merge(r.result, p.failureFragment(r.id, err))
+		if p.options.Logger != nil {
+			p.options.Logger.ErrorContext(r.ctx, "query failed", "query", string(r.name), "error", err)
 		}
-		return finalize(result, p.options.ExposeExceptionDetails), err
 	}
-	if ctx == nil {
-		return finish(execution.ErrInvalidArgument)
+	return finalize(r.result, p.options.ExposeExceptionDetails), err
+}
+
+func (p *queryPipeline) failureFragment(id correlation.ID, err error) Result[any] {
+	fragment := FromError[any](id, err)
+	if !p.options.ExposeExceptionDetails {
+		return fragment
 	}
-	if err := ctx.Err(); err != nil {
-		return finish(err)
+	d := fragment.Details()
+	d.ExceptionMessages = exceptionMessages(err)
+	var panicErr *execution.PanicError
+	if errors.As(err, &panicErr) {
+		d.ExceptionStackTrace = string(panicErr.Stack)
 	}
-	q, ok := p.Lookup(name)
+	return NewResult(d, serialization.Optional[any]{})
+}
+
+func exceptionMessages(err error) []string {
+	var messages []string
+	for _, exception := range boundary.Classify(err).Exceptions {
+		messages = append(messages, exception.Error())
+	}
+	return messages
+}
+
+// receive establishes receipt without changing principal/tenant presence or borrowed authority.
+func (r *performRun) receive() (Registration, time.Time, error) {
+	if r.ctx == nil {
+		return Registration{}, time.Time{}, execution.ErrInvalidArgument
+	}
+	if err := r.ctx.Err(); err != nil {
+		return Registration{}, time.Time{}, err
+	}
+	q, ok := r.pipeline.Lookup(r.name)
 	if !ok {
-		return finish(ErrUnknownQuery)
+		return Registration{}, time.Time{}, ErrUnknownQuery
 	}
-	// Establish receipt without changing principal/tenant presence or borrowed authority.
-	id = correlation.FromContext(ctx)
-	if id.IsZero() {
-		var err error
-		id, err = concepts.NewUUID()
-		if err != nil {
-			return finish(err)
-		}
-		ctx = correlation.WithID(ctx, id)
+	if err := r.ensureCorrelation(); err != nil {
+		return Registration{}, time.Time{}, err
 	}
-	ctx, receipt, receiptErr := boundary.Receipt(ctx, p.options.Clock)
-	if receiptErr != nil {
-		return finish(receiptErr)
+	ctx, receipt, err := boundary.Receipt(r.ctx, r.pipeline.options.Clock)
+	r.ctx = ctx
+	if err != nil {
+		return Registration{}, time.Time{}, err
 	}
-	d := result.Details()
-	d.CorrelationID = id
-	result = NewResult(d, serialization.Optional[any]{})
-	localized := localization.DescriptorsEnabled(ctx)
+	d := r.result.Details()
+	d.CorrelationID = r.id
+	r.result = NewResult(d, serialization.Optional[any]{})
+	return q, receipt, nil
+}
+
+func (r *performRun) ensureCorrelation() error {
+	r.id = correlation.FromContext(r.ctx)
+	if !r.id.IsZero() {
+		return nil
+	}
+	var err error
+	r.id, err = concepts.NewUUID()
+	if err != nil {
+		return err
+	}
+	r.ctx = correlation.WithID(r.ctx, r.id)
+	return nil
+}
+
+func (r *performRun) execute(q Registration, receipt time.Time, source scopeSource, request Request) error {
+	p := r.pipeline
+	localized := localization.DescriptorsEnabled(r.ctx)
 	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
-		result = Merge(result, WithValidationResults[any](id, findings...))
-		return finish(nil)
+		r.result = Merge(r.result, WithValidationResults[any](r.id, findings...))
+		return nil
 	}
 	var arguments any
-	if err := boundary.Call(ctx, func(context.Context) error { var err error; arguments, err = q.bind(request, localized); return err }); err != nil {
-		return finish(err)
+	if err := boundary.Call(r.ctx, func(context.Context) error { var err error; arguments, err = q.bind(request, localized); return err }); err != nil {
+		return err
 	}
-	prepared, err := p.options.Authorization.Prepare(ctx, authorization.Target{Kind: authorization.Query, Identity: string(name)})
+	prepared, err := p.options.Authorization.Prepare(r.ctx, authorization.Target{Kind: authorization.Query, Identity: string(r.name)})
 	if err != nil {
-		return finish(err)
+		return err
 	}
-	principal, _ := identity.PrincipalFrom(ctx)
-	tenant, _ := tenancy.TenantFrom(ctx)
-	if p.options.RequireTenant {
-		if err := tenancy.Require(tenant); err != nil {
-			result = Merge(result, Unauthorized[any](id, "tenant required"))
-			return finish(err)
-		}
+	principal, _ := identity.PrincipalFrom(r.ctx)
+	tenant, _ := tenancy.TenantFrom(r.ctx)
+	if err := r.requireTenant(tenant); err != nil {
+		return err
 	}
-	if borrowed {
-		if scope == nil {
-			return finish(execution.ErrInvalidScope)
-		}
-		if p.options.ScopeFactory != nil {
-			owner, ok := p.options.ScopeFactory.(di.ScopeOwner)
-			if !ok {
-				return finish(execution.ErrScopeOwner)
-			}
-			if err := scope.CheckOwner(ctx, owner); err != nil {
-				return finish(err)
-			}
-		}
-	} else {
-		scope, err = execution.OpenScope(ctx, p.options.OpenResources)
-		if err != nil {
-			return finish(err)
-		}
+	scope, err := p.acquireScope(r.ctx, source)
+	if err != nil {
+		return err
 	}
-	c := QueryContext{name: name, correlationID: id, receivedAt: receipt.Round(0).UTC(), principal: principal, tenant: tenant, arguments: request.arguments, parameters: request.parameters}
-	ctx = context.WithValue(ctx, queryContextKey{}, c)
-	err = scope.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+	c := QueryContext{name: r.name, correlationID: r.id, receivedAt: receipt.Round(0).UTC(), principal: principal, tenant: tenant, arguments: request.arguments, parameters: request.parameters}
+	r.ctx = context.WithValue(r.ctx, queryContextKey{}, c)
+	err = scope.Use(r.ctx, func(ctx context.Context, view *execution.Scope) error {
 		var err error
-		result, err = p.core(ctx, view, prepared, q, arguments, c, result)
+		r.result, err = p.core(ctx, view, prepared, q, arguments, c, r.result)
 		return err
 	})
-	if !borrowed {
-		cleanup, cancel, cleanupErr := boundary.CleanupContext(ctx, p.options.CleanupTimeout)
-		if cleanupErr == nil {
-			cleanupErr = scope.Close(cleanup)
-			cancel()
-		}
-		err = errors.Join(err, cleanupErr)
+	if !source.borrowed {
+		err = errors.Join(err, closeOwnedScope(r.ctx, scope, p.options.CleanupTimeout))
 	}
-	return finish(err)
+	return err
 }
+
+func (r *performRun) requireTenant(tenant tenancy.ID) error {
+	if !r.pipeline.options.RequireTenant {
+		return nil
+	}
+	err := tenancy.Require(tenant)
+	if err != nil {
+		r.result = Merge(r.result, Unauthorized[any](r.id, "tenant required"))
+	}
+	return err
+}
+
+func (p *queryPipeline) acquireScope(ctx context.Context, source scopeSource) (*execution.Scope, error) {
+	if !source.borrowed {
+		return execution.OpenScope(ctx, p.options.OpenResources)
+	}
+	if source.scope == nil {
+		return nil, execution.ErrInvalidScope
+	}
+	return source.scope, p.checkScopeOwner(ctx, source.scope)
+}
+
+func (p *queryPipeline) checkScopeOwner(ctx context.Context, scope *execution.Scope) error {
+	if p.options.ScopeFactory == nil {
+		return nil
+	}
+	owner, ok := p.options.ScopeFactory.(di.ScopeOwner)
+	if !ok {
+		return execution.ErrScopeOwner
+	}
+	return scope.CheckOwner(ctx, owner)
+}
+
+func closeOwnedScope(ctx context.Context, scope *execution.Scope, budget time.Duration) error {
+	cleanup, cancel, err := boundary.CleanupContext(ctx, budget)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	return scope.Close(cleanup)
+}
+
 func (p *queryPipeline) core(ctx context.Context, s *execution.Scope, prepared authorization.Prepared, q Registration, a any, c QueryContext, result Result[any]) (Result[any], error) {
 	result, err := p.admitQuery(ctx, s, prepared, q, a, c, result)
 	if err != nil || !verdictSuccess(result) {
 		return result, err
 	}
-	data, err := p.invokeQuery(ctx, s, q, a, c)
+	data, err := q.invokeScoped(ctx, s, a, c)
 	if err != nil {
 		return result, err
 	}
 	return p.renderEmission(ctx, s, prepared, q, data, c, result)
 }
 
+// admission is the per-request input that filters and validators inspect.
+type admission struct {
+	scope     *execution.Scope
+	query     Registration
+	arguments any
+	context   QueryContext
+}
+
 // admitQuery runs input filters and validation once, without activating a source.
 func (p *queryPipeline) admitQuery(ctx context.Context, s *execution.Scope, prepared authorization.Prepared, q Registration, a any, c QueryContext, result Result[any]) (Result[any], error) {
-	if p.options.Membership != nil {
-		var allowed bool
-		err := boundary.Call(ctx, func(ctx context.Context) error {
-			var err error
-			allowed, err = p.options.Membership.Authorize(ctx, c.principal, c.tenant)
-			return err
-		})
-		if err != nil || !allowed {
-			return Merge(result, Unauthorized[any](c.correlationID, "tenant membership required")), err
-		}
+	if allowed, err := p.memberOfTenant(ctx, c); !allowed {
+		return Merge(result, Unauthorized[any](c.correlationID, "tenant membership required")), err
 	}
-	decision, err := prepared.EvaluateScoped(ctx, s, a)
-	if err != nil || !decision.IsAllowed() {
-		return Merge(result, Unauthorized[any](c.correlationID, decision.Reason())), err
+	if reason, allowed, err := authorizeScoped(ctx, s, prepared, a); !allowed {
+		return Merge(result, Unauthorized[any](c.correlationID, reason)), err
 	}
-	for _, auth := range []bool{true, false} {
-		for _, entry := range p.filters {
-			if entry.authorization != auth {
-				continue
-			}
-			var filter Filter
-			err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
-				return boundary.Call(ctx, func(ctx context.Context) error { var err error; filter, err = entry.factory(ctx, view); return err })
-			})
-			if err != nil {
-				return result, err
-			}
-			if nilValue(filter) {
-				return result, ErrInvalidRegistration
-			}
-			var fragment Result[any]
-			err = s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
-				return boundary.Call(ctx, func(ctx context.Context) error {
-					var err error
-					fragment, err = filter.OnPerform(ctx, &Invocation{queryContext: c, scope: view, subscriptionScope: subscriptionScopeFrom(ctx)})
-					return err
-				})
-			})
-			if _, present := fragment.Data(); present || fragment.Details().ChangeSet != nil {
-				return result, errors.Join(err, ErrResponseType)
-			}
-			for _, finding := range fragment.Details().ValidationResults {
-				if finding.Severity < validation.Unknown || finding.Severity > validation.Error {
-					return result, errors.Join(err, &validation.InvocationError{Cause: validation.ErrInvalidSeverity})
-				}
-			}
-			result = Merge(result, fragment)
-			if err != nil || !verdictSuccess(result) {
-				return result, err
-			}
-		}
+	in := admission{scope: s, query: q, arguments: a, context: c}
+	result, stop, err := p.runFilters(ctx, in, result)
+	if stop {
+		return result, err
 	}
-	if !q.withoutModel {
-		findings, err := p.options.Validation.Validate(ctx, s, a)
-		result = Merge(result, WithValidationResults[any](c.correlationID, findings...))
-		if err != nil || !verdictSuccess(result) {
-			return result, err
-		}
+	if result, stop, err = p.validateModel(ctx, in, result); stop {
+		return result, err
 	}
-	for _, validator := range q.validators {
-		var findings []validation.Result
-		err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
-			return boundary.Call(ctx, func(ctx context.Context) error {
-				var err error
-				findings, err = validator.invoke(ctx, view, a)
-				return err
-			})
-		})
-		result = Merge(result, WithValidationResults[any](c.correlationID, findings...))
-		if err != nil || !verdictSuccess(result) {
-			return result, err
-		}
+	if result, stop, err = runValidators(ctx, in, result); stop {
+		return result, err
 	}
 	if err := prepared.Check(ctx); err != nil {
 		return result, err
 	}
 	// Reevaluate declarations immediately before invocation; verdicts are never cached.
-	decision, err = prepared.EvaluateScoped(ctx, s, a)
-	if err != nil || !decision.IsAllowed() {
-		return Merge(result, Unauthorized[any](c.correlationID, decision.Reason())), err
+	if reason, allowed, err := authorizeScoped(ctx, s, prepared, a); !allowed {
+		return Merge(result, Unauthorized[any](c.correlationID, reason)), err
 	}
 	return result, nil
 }
 
-func (p *queryPipeline) invokeQuery(ctx context.Context, s *execution.Scope, q Registration, a any, c QueryContext) (any, error) {
+// memberOfTenant reports false for an error even when membership also answered true.
+func (p *queryPipeline) memberOfTenant(ctx context.Context, c QueryContext) (bool, error) {
+	if p.options.Membership == nil {
+		return true, nil
+	}
+	var allowed bool
+	err := boundary.Call(ctx, func(ctx context.Context) error {
+		var err error
+		allowed, err = p.options.Membership.Authorize(ctx, c.principal, c.tenant)
+		return err
+	})
+	return allowed && err == nil, err
+}
+
+// authorizeScoped reports false for an evaluation error even when the decision allows.
+func authorizeScoped(ctx context.Context, s *execution.Scope, prepared authorization.Prepared, a any) (string, bool, error) {
+	decision, err := prepared.EvaluateScoped(ctx, s, a)
+	return decision.Reason(), err == nil && decision.IsAllowed(), err
+}
+
+// orderedFilters places authorization filters before the others, keeping registration order.
+func (p *queryPipeline) orderedFilters() []filterEntry {
+	ordered := make([]filterEntry, 0, len(p.filters))
+	for _, auth := range []bool{true, false} {
+		for _, entry := range p.filters {
+			if entry.authorization == auth {
+				ordered = append(ordered, entry)
+			}
+		}
+	}
+	return ordered
+}
+
+func (p *queryPipeline) runFilters(ctx context.Context, in admission, result Result[any]) (Result[any], bool, error) {
+	for _, entry := range p.orderedFilters() {
+		next, stop, err := runFilter(ctx, in, entry, result)
+		if stop {
+			return next, true, err
+		}
+		result = next
+	}
+	return result, false, nil
+}
+
+// runFilter reports stop when admission must end with the returned result.
+func runFilter(ctx context.Context, in admission, entry filterEntry, result Result[any]) (Result[any], bool, error) {
+	filter, err := createFilter(ctx, in.scope, entry)
+	if err != nil {
+		return result, true, err
+	}
+	fragment, err := performFilter(ctx, in, filter)
+	if invalid := invalidFilterFragment(fragment); invalid != nil {
+		return result, true, errors.Join(err, invalid)
+	}
+	result = Merge(result, fragment)
+	return result, err != nil || !verdictSuccess(result), err
+}
+
+func createFilter(ctx context.Context, s *execution.Scope, entry filterEntry) (Filter, error) {
+	var filter Filter
+	err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+		return boundary.Call(ctx, func(ctx context.Context) error { var err error; filter, err = entry.factory(ctx, view); return err })
+	})
+	if err != nil {
+		return nil, err
+	}
+	if nilValue(filter) {
+		return nil, ErrInvalidRegistration
+	}
+	return filter, nil
+}
+
+func performFilter(ctx context.Context, in admission, filter Filter) (Result[any], error) {
+	var fragment Result[any]
+	err := in.scope.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+		return boundary.Call(ctx, func(ctx context.Context) error {
+			var err error
+			fragment, err = filter.OnPerform(ctx, &Invocation{queryContext: in.context, scope: view, subscriptionScope: subscriptionScopeFrom(ctx)})
+			return err
+		})
+	})
+	return fragment, err
+}
+
+// invalidFilterFragment rejects filter output that carries data, a change set or
+// a severity outside the validation range.
+func invalidFilterFragment(fragment Result[any]) error {
+	if _, present := fragment.Data(); present || fragment.Details().ChangeSet != nil {
+		return ErrResponseType
+	}
+	if slices.ContainsFunc(fragment.Details().ValidationResults, invalidSeverity) {
+		return &validation.InvocationError{Cause: validation.ErrInvalidSeverity}
+	}
+	return nil
+}
+
+func invalidSeverity(finding validation.Result) bool {
+	return finding.Severity < validation.Unknown || finding.Severity > validation.Error
+}
+
+func (p *queryPipeline) validateModel(ctx context.Context, in admission, result Result[any]) (Result[any], bool, error) {
+	if in.query.withoutModel {
+		return result, false, nil
+	}
+	findings, err := p.options.Validation.Validate(ctx, in.scope, in.arguments)
+	result = Merge(result, WithValidationResults[any](in.context.correlationID, findings...))
+	return result, err != nil || !verdictSuccess(result), err
+}
+
+func runValidators(ctx context.Context, in admission, result Result[any]) (Result[any], bool, error) {
+	for _, validator := range in.query.validators {
+		var findings []validation.Result
+		err := in.scope.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+			return boundary.Call(ctx, func(ctx context.Context) error {
+				var err error
+				findings, err = validator.invoke(ctx, view, in.arguments)
+				return err
+			})
+		})
+		result = Merge(result, WithValidationResults[any](in.context.correlationID, findings...))
+		if err != nil || !verdictSuccess(result) {
+			return result, true, err
+		}
+	}
+	return result, false, nil
+}
+
+func (q Registration) invokeScoped(ctx context.Context, s *execution.Scope, a any, c QueryContext) (any, error) {
 	var data any
 	err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
 		return boundary.Call(ctx, func(ctx context.Context) error {
@@ -509,41 +739,17 @@ func (p *queryPipeline) invokeQuery(ctx context.Context, s *execution.Scope, q R
 // renderEmission is shared by unary and observable deliveries. Admission and
 // invocation remain separate so input filters are never rerun per emission.
 func (p *queryPipeline) renderEmission(ctx context.Context, s *execution.Scope, prepared authorization.Prepared, q Registration, data any, c QueryContext, result Result[any]) (Result[any], error) {
-	var err error
-	var total int64
-	if nilValue(data) {
-		// A nil provider output is ready-null, not a renderer invocation.
-		data = nil
-	} else if q.page {
-		data, total = data.(pageValue).pageData()
-	} else if q.renderer != nil {
-		err = s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
-			var err error
-			data, total, err = q.renderer.invoke(ctx, view, data, c)
-			return err
-		})
-		if err != nil {
-			return result, err
-		}
-	} else if observed, ok := data.(observedCollection); ok {
-		data = observed.collectionItems()
+	data, total, err := q.emissionData(ctx, s, data, c)
+	if err != nil {
+		return result, err
 	}
-	if q.toSource != nil {
-		if err := boundary.Call(ctx, func(context.Context) error { var err error; data, err = detachValue(data); return err }); err != nil {
-			return result, err
-		}
+	if data, err = q.detachEmission(ctx, data); err != nil {
+		return result, err
 	}
 	c.totalItems = total
 	ctx = context.WithValue(ctx, queryContextKey{}, c)
-	if !nilValue(data) {
-		err = s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
-			var err error
-			data, err = intercept(ctx, view, data, q.dataType, p.interceptors)
-			return err
-		})
-		if err != nil {
-			return result, err
-		}
+	if data, err = p.interceptEmission(ctx, s, q, data); err != nil {
+		return result, err
 	}
 	if err := prepared.Check(ctx); err != nil {
 		return result, err
@@ -551,11 +757,63 @@ func (p *queryPipeline) renderEmission(ctx context.Context, s *execution.Scope, 
 	if err := s.CheckContext(ctx); err != nil {
 		return result, err
 	}
-	d := result.Details()
-	if (q.page || q.renderer != nil) && c.parameters.Paging.IsPaged {
+	return NewResult(emissionDetails(result.Details(), q, c, total), serialization.Some(data)), nil
+}
+
+// emissionData turns provider output into the rendered emission and its total.
+// A nil provider output is ready-null, not a renderer invocation.
+func (q Registration) emissionData(ctx context.Context, s *execution.Scope, data any, c QueryContext) (any, int64, error) {
+	switch {
+	case nilValue(data):
+		return nil, 0, nil
+	case q.page:
+		items, total := data.(pageValue).pageData()
+		return items, total, nil
+	case q.renderer != nil:
+		return q.renderData(ctx, s, data, c)
+	}
+	if observed, ok := data.(observedCollection); ok {
+		return observed.collectionItems(), 0, nil
+	}
+	return data, 0, nil
+}
+
+func (q Registration) renderData(ctx context.Context, s *execution.Scope, data any, c QueryContext) (any, int64, error) {
+	var total int64
+	err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+		var err error
+		data, total, err = q.renderer.invoke(ctx, view, data, c)
+		return err
+	})
+	return data, total, err
+}
+
+func (q Registration) detachEmission(ctx context.Context, data any) (any, error) {
+	if q.toSource == nil {
+		return data, nil
+	}
+	err := boundary.Call(ctx, func(context.Context) error { var err error; data, err = detachValue(data); return err })
+	return data, err
+}
+
+func (p *queryPipeline) interceptEmission(ctx context.Context, s *execution.Scope, q Registration, data any) (any, error) {
+	if nilValue(data) {
+		return data, nil
+	}
+	err := s.Use(ctx, func(ctx context.Context, view *execution.Scope) error {
+		var err error
+		data, err = intercept(ctx, view, data, q.dataType, p.interceptors)
+		return err
+	})
+	return data, err
+}
+
+func emissionDetails(d Details, q Registration, c QueryContext, total int64) Details {
+	rendersPage := q.page || q.renderer != nil
+	if rendersPage && c.parameters.Paging.IsPaged {
 		d.Paging = PagingInfo{Page: int32(c.parameters.Paging.Page), Size: int32(c.parameters.Paging.Size), TotalItems: total}
 	}
-	return NewResult(d, serialization.Some(data)), nil
+	return d
 }
 func verdictSuccess(r Result[any]) bool { return r.IsAuthorized() && r.IsValid() && !r.HasExceptions() }
 
