@@ -237,11 +237,15 @@ func registrationKeys(q Registration) [][]di.Key {
 	return manifests
 }
 
+// validateExtensionKeys checks renderers against the live registry map, then the
+// filters, interceptors and guards the pipeline cloned.
 func (p *queryPipeline) validateExtensionKeys(r *Registry, keys dependencyKeys) error {
-	var manifests [][]di.Key
 	for _, entry := range r.renderers {
-		manifests = append(manifests, entry.keys)
+		if err := keys.validate(entry.keys); err != nil {
+			return err
+		}
 	}
+	var manifests [][]di.Key
 	for _, entry := range p.filters {
 		manifests = append(manifests, entry.keys)
 	}
@@ -544,8 +548,9 @@ func closeOwnedScope(ctx context.Context, scope *execution.Scope, budget time.Du
 	if err != nil {
 		return err
 	}
-	defer cancel()
-	return scope.Close(cleanup)
+	err = scope.Close(cleanup)
+	cancel() // Explicit: an abnormal Close exit leaves cleanup live until its deadline.
+	return err
 }
 
 func (p *queryPipeline) core(ctx context.Context, s *execution.Scope, prepared authorization.Prepared, q Registration, a any, c QueryContext, result Result[any]) (Result[any], error) {
