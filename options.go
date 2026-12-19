@@ -121,12 +121,19 @@ type ObservableOptions struct {
 	// ConnectionLifetime defaults to twelve hours, bounding anonymous cookie lifetime.
 	ConnectionLifetime time.Duration
 	// AllowedOrigins adds exact origins to the default same-origin transport policy.
-	// The literal "null" explicitly permits opaque browser origins. No wildcards.
+	// The literal "null" permits opaque origins on legacy requests only. When
+	// SingleRequestSubscribe is enabled, a "*" entry trusts any single Origin
+	// on an initial SSE subscription only.
 	AllowedOrigins []string
+	// SingleRequestSubscribe allows an SSE hub GET to carry its initial subscription.
+	// It is off by default; opting in limits those requests to trusted origins.
+	SingleRequestSubscribe bool
 	// AnonymousOwner optionally supplies verified session ownership evidence.
 	// It is borrowed, concurrent, panic-protected and never authenticates a user.
 	// Nil uses an independent random HttpOnly cookie per anonymous SSE connection.
 	AnonymousOwner func(context.Context, *http.Request) (string, error)
+
+	initialSSEOrigins []string
 }
 
 // HTTPOptions controls bounded unary HTTP publication and owned-server timeouts.
@@ -194,7 +201,7 @@ func snapshotOptions(o *Options) error {
 		o.Routes = &routes
 	}
 	copyOptionSlices(o)
-	if err := normalizeAllowedOrigins(o.Observable.AllowedOrigins); err != nil {
+	if err := normalizeObservableOrigins(&o.Observable); err != nil {
 		return err
 	}
 	if o.Introspection.Enabled != nil {
@@ -208,17 +215,6 @@ func snapshotOptions(o *Options) error {
 	if o.Authorization.Fallback != nil {
 		c := cloneCatalog(metadata.Catalog{Version: metadata.Version, Commands: []metadata.Command{{Authorization: o.Authorization.Fallback}}})
 		o.Authorization.Fallback = c.Commands[0].Authorization
-	}
-	return nil
-}
-
-func normalizeAllowedOrigins(origins []string) error {
-	for i, origin := range origins {
-		canonical, err := transportOrigin(origin)
-		if err != nil {
-			return ErrInvalidOptions
-		}
-		origins[i] = canonical
 	}
 	return nil
 }

@@ -41,7 +41,7 @@ arbitrary claim or forwarded header.
 | `id`, `name` | Display context |
 | `isAuthenticated` | Trusted principal |
 | `isAuthorized` | Details provider's verdict, not command/query admission |
-| `roles` | Copied explicit principal roles; nil emits `[]` |
+| `roles` | Union of principal roles and explicit provider display roles; empty emits `[]` |
 | `details` | Unwrapped application Value, including null |
 
 `MarshalJSON` uses Arc's bounded traversal and camelCase model serialization.
@@ -50,7 +50,16 @@ with its own `roles` or `isAuthenticated` fields stays under `details` and canno
 change top-level roles or trusted context metadata. View itself is mutable
 caller-owned output, never a principal you should install for authentication.
 
-For operation permission use [authorization policies](../authorization/index.md).
+To add display roles, return `identity.DetailsWithRoles[T]` from an
+`identity.DetailsWithRolesProviderFunc[T]` and register it like any other details
+provider. Put the additional roles in its `Roles` field, not in `Details.Value`.
+The successful view omits blank entries, removes exact duplicates, and sorts
+case-sensitively in ordinal order. Nonblank roles keep their whitespace. For
+example, principal roles `["Z", "a", "", "Z"]` and provider roles
+`["a", "A", "B", " \t"]` produce `["A", "B", "Z", "a"]`.
+
+Display roles never change `Principal.Roles()`, `HasRole`, or command and query
+permissions. For operation permission use [authorization policies](../authorization/index.md).
 For the immutable trusted snapshot use [execution metadata](../core/execution-context.md).
 
 ## Register a hosted provider

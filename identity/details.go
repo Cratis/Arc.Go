@@ -4,10 +4,13 @@
 package identity
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -71,9 +74,34 @@ func (f DetailsProviderFunc[T]) Provide(ctx context.Context, value Context) (Det
 	return f(ctx, value)
 }
 
+// DetailsWithRoles is opt-in provider output with additional display roles.
+// The zero value denies the identity view, like Details.
+type DetailsWithRoles[T any] struct {
+	Details[T]
+	// Roles adds to View.Roles only. It never changes the principal or operation
+	// authorization. A nil slice adds nothing; the returned View owns its roles.
+	Roles []string
+}
+
+// DetailsWithRolesProviderFunc adapts a role-aware callback to DetailsProvider.
+// The callback has the same cancellation and concurrency contract as DetailsProvider.
+type DetailsWithRolesProviderFunc[T any] func(context.Context, Context) (DetailsWithRoles[T], error)
+
+// Provide invokes f and returns the base details. Use ProvideDetails to include
+// display roles in the view.
+func (f DetailsWithRolesProviderFunc[T]) Provide(ctx context.Context, value Context) (Details[T], error) {
+	result, err := f(ctx, value)
+	return result.Details, err
+}
+
+func (f DetailsWithRolesProviderFunc[T]) provideWithRoles(ctx context.Context, value Context) (DetailsWithRoles[T], error) {
+	return f(ctx, value)
+}
+
 // ProvideDetails suppresses providers for anonymous callers, invokes freshly on
 // every authenticated call and rejects provider denial. Errors remain inspectable;
-// panics belong to the hosting boundary. Roles always come from Principal.
+// panics belong to the hosting boundary. The view unions principal and opt-in
+// display roles without modifying the principal.
 func ProvideDetails[T any](ctx context.Context, provider DetailsProvider[T]) (View[T], error) {
 	if ctx == nil {
 		return View[T]{}, ErrInvalidProvider
@@ -96,7 +124,7 @@ func ProvideDetails[T any](ctx context.Context, provider DetailsProvider[T]) (Vi
 		}
 	}
 	value := ContextFor(principal)
-	details, err := provider.Provide(ctx, value)
+	details, err := provideDetailsResult(ctx, value, provider)
 	if canceled := ctx.Err(); canceled != nil {
 		return View[T]{}, canceled
 	}
@@ -106,9 +134,53 @@ func ProvideDetails[T any](ctx context.Context, provider DetailsProvider[T]) (Vi
 	if !details.IsUserAuthorized {
 		return View[T]{}, ErrDetailsDenied
 	}
-	roles := principal.Roles()
-	if roles == nil {
-		roles = []string{}
-	}
+	roles := normalizeDisplayRoles(append(principal.Roles(), details.Roles...))
 	return View[T]{ID: value.ID(), Name: value.Name(), IsAuthenticated: true, IsAuthorized: true, Roles: roles, Details: details.Value}, nil
+}
+
+func provideDetailsResult[T any](ctx context.Context, value Context, provider DetailsProvider[T]) (DetailsWithRoles[T], error) {
+	if roleAware, ok := provider.(interface {
+		provideWithRoles(context.Context, Context) (DetailsWithRoles[T], error)
+	}); ok {
+		return roleAware.provideWithRoles(ctx, value)
+	}
+	details, err := provider.Provide(ctx, value)
+	return DetailsWithRoles[T]{Details: details}, err
+}
+
+func normalizeDisplayRoles(roles []string) []string {
+	roles = slices.DeleteFunc(roles, func(role string) bool { return strings.TrimSpace(role) == "" })
+	if len(roles) == 0 {
+		return []string{}
+	}
+	slices.SortFunc(roles, compareOrdinal)
+	return slices.Compact(roles)
+}
+
+func compareOrdinal(left, right string) int {
+	rest := right
+	for _, l := range left {
+		if rest == "" {
+			return 1
+		}
+		r, width := utf8.DecodeRuneInString(rest)
+		if l != r {
+			return cmp.Compare(ordinalRank(l), ordinalRank(r))
+		}
+		rest = rest[width:]
+	}
+	if rest != "" {
+		return -1
+	}
+	// Keep distinct Go strings with invalid UTF-8 ordered too.
+	return strings.Compare(left, right)
+}
+
+func ordinalRank(r rune) rune {
+	// .NET compares UTF-16 code units. The high surrogates for supplementary
+	// characters sort before BMP characters at U+E000 and above.
+	if r >= 0xE000 && r <= 0xFFFF {
+		return r + utf8.MaxRune
+	}
+	return r
 }

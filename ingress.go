@@ -146,12 +146,17 @@ func (a *Application) privateIngressEndpoint(e metadata.Endpoint) bool {
 }
 
 func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	e, authenticate := a.ingressEndpoint(r)
 	if !authenticate {
 		a.handler.ServeHTTP(w, r)
 		return
 	}
+	r, status := a.admitInitialSSESubscription(r)
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	ctx := r.Context()
 	result, err := a.authenticateIngress(ctx, r)
 	if err != nil {
 		a.ingressFailure(w, r, e, err, 500)
