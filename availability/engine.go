@@ -5,9 +5,7 @@ package availability
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -151,7 +149,7 @@ func (d Decision) Reason() string {
 // must open. It returns a [*Failure] when the decision cannot be made.
 func Decide(ctx context.Context, part Part, environment Environment) (Decision, error) {
 	for _, suspended := range environment.Suspended {
-		if Covers(suspended, part.Path(), part.Name) || (part.Owner != "" && Covers(suspended, part.ownerPath(), part.Owner)) {
+		if part.isCoveredBy(suspended) {
 			return Decision{Suspended: true}, nil
 		}
 	}
@@ -172,138 +170,19 @@ func Decide(ctx context.Context, part Part, environment Environment) (Decision, 
 	return Decision{Causes: causes}, nil
 }
 
+func (p Part) isCoveredBy(suspension string) bool {
+	if Covers(suspension, p.Path(), p.Name) {
+		return true
+	}
+	return p.Owner != "" && Covers(suspension, p.ownerPath(), p.Owner)
+}
+
 type evaluation struct {
 	environment Environment
 	held        map[string]bool
 	heldRead    bool
 	undecided   bool
 	values      map[string]any
-}
-
-func (e *evaluation) audiences(ctx context.Context) (map[string]bool, error) {
-	if !e.heldRead {
-		e.heldRead = true
-		names := []string{}
-		if e.environment.Audiences != nil {
-			var err error
-			if names, err = e.environment.Audiences(ctx); err != nil {
-				return nil, &Failure{Message: "The audiences could not be read", Cause: err}
-			}
-		}
-		if names == nil {
-			e.undecided = true
-		} else {
-			// Real grants, then the rehearsal preset, then the caller's overrides: off wins.
-			e.held = make(map[string]bool, len(names))
-			for _, layer := range [][]string{names, e.environment.Grants, e.environment.Overrides.EnabledAudiences} {
-				for _, name := range layer {
-					e.held[name] = true
-				}
-			}
-			for _, name := range e.environment.Overrides.DisabledAudiences {
-				delete(e.held, name)
-			}
-		}
-	}
-	if e.undecided {
-		return nil, nil
-	}
-	return e.held, nil
-}
-
-func (e *evaluation) read(ctx context.Context, path string) (any, error) {
-	trimmed := strings.TrimPrefix(path, "$context.")
-	segments := strings.Split(trimmed, ".")
-	head, rest := segments[0], segments[1:]
-	var value any
-	switch {
-	case hasKey(e.environment.Ambient, head):
-		value = e.environment.Ambient[head]
-	case hasKey(e.values, head):
-		value = e.values[head]
-	case e.environment.Values[head] != nil:
-		provided, err := e.environment.Values[head](ctx, e.environment.Ambient)
-		if err != nil {
-			var failure *Failure
-			if errors.As(err, &failure) {
-				return nil, err
-			}
-			return nil, &Failure{Message: fmt.Sprintf("The context value '%s' could not be read", head), Cause: err}
-		}
-		if provided == nil {
-			provided = Absent
-		}
-		e.values[head] = provided
-		value = provided
-	default:
-		return Absent, nil
-	}
-	if value == Absent {
-		return Absent, nil
-	}
-	return navigate(value, rest), nil
-}
-
-func hasKey(values map[string]any, key string) bool {
-	_, present := values[key]
-	return present
-}
-
-func navigate(value any, segments []string) any {
-	current := value
-	for _, segment := range segments {
-		next, ok := member(current, segment)
-		if !ok {
-			return Absent
-		}
-		current = next
-	}
-	if current == nil && len(segments) > 0 {
-		return Absent
-	}
-	return current
-}
-
-// member reads a field of a map or struct by name, case-insensitively as a last resort.
-func member(value any, name string) (any, bool) {
-	reflected := reflect.ValueOf(value)
-	for reflected.IsValid() && (reflected.Kind() == reflect.Pointer || reflected.Kind() == reflect.Interface) {
-		if reflected.IsNil() {
-			return nil, false
-		}
-		reflected = reflected.Elem()
-	}
-	if !reflected.IsValid() {
-		return nil, false
-	}
-	switch reflected.Kind() {
-	case reflect.Map:
-		if reflected.Type().Key().Kind() != reflect.String {
-			return nil, false
-		}
-		if found := reflected.MapIndex(reflect.ValueOf(name).Convert(reflected.Type().Key())); found.IsValid() {
-			return found.Interface(), true
-		}
-		for _, key := range reflected.MapKeys() {
-			if strings.EqualFold(key.String(), name) {
-				return reflected.MapIndex(key).Interface(), true
-			}
-		}
-	case reflect.Struct:
-		for i := range reflected.NumField() {
-			field := reflected.Type().Field(i)
-			if field.IsExported() && (strings.EqualFold(field.Name, name) || strings.EqualFold(jsonName(field), name)) {
-				return reflected.Field(i).Interface(), true
-			}
-		}
-	default:
-	}
-	return nil, false
-}
-
-func jsonName(field reflect.StructField) string {
-	tag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-	return tag
 }
 
 func (e *evaluation) eval(ctx context.Context, expression Expression, chain []string) (Outcome, []string, error) {
@@ -313,23 +192,9 @@ func (e *evaluation) eval(ctx context.Context, expression Expression, chain []st
 	case Not:
 		return e.audience(ctx, x.Audience, "not", false)
 	case When:
-		outcome, err := e.condition(ctx, x.Condition)
-		if err != nil {
-			return Unknown, nil, err
-		}
-		if outcome == Available {
-			return outcome, nil, nil
-		}
-		return outcome, []string{"when " + describe(x.Condition)}, nil
+		return e.evaluateWhen(ctx, x)
 	case With:
-		if slices.Contains(chain, x.Block) {
-			return Unknown, nil, &Failure{Message: "Blocks refer to each other: " + strings.Join(append(slices.Clone(chain), x.Block), " -> ")}
-		}
-		gate, ok := e.environment.Blocks[x.Block]
-		if !ok {
-			return Unknown, []string{"with " + x.Block}, nil
-		}
-		return e.eval(ctx, gate, append(slices.Clone(chain), x.Block))
+		return e.evaluateBlock(ctx, x, chain)
 	case All:
 		return e.all(ctx, x.Items, chain)
 	case Any:
@@ -339,233 +204,62 @@ func (e *evaluation) eval(ctx context.Context, expression Expression, chain []st
 	}
 }
 
-func (e *evaluation) audience(ctx context.Context, name, kind string, holds bool) (Outcome, []string, error) {
-	cause := kind + " " + name
-	held, err := e.audiences(ctx)
+func (e *evaluation) evaluateWhen(ctx context.Context, when When) (Outcome, []string, error) {
+	outcome, err := e.condition(ctx, when.Condition)
 	if err != nil {
 		return Unknown, nil, err
 	}
-	if held == nil {
-		return Unknown, []string{cause}, nil
+	if outcome == Available {
+		return outcome, nil, nil
 	}
-	if held[name] == holds {
-		return Available, nil, nil
+	return outcome, []string{"when " + describe(when.Condition)}, nil
+}
+
+func (e *evaluation) evaluateBlock(ctx context.Context, with With, chain []string) (Outcome, []string, error) {
+	if slices.Contains(chain, with.Block) {
+		return Unknown, nil, &Failure{Message: "Blocks refer to each other: " + strings.Join(append(slices.Clone(chain), with.Block), " -> ")}
 	}
-	return Unavailable, []string{cause}, nil
+	gate, ok := e.environment.Blocks[with.Block]
+	if !ok {
+		return Unknown, []string{"with " + with.Block}, nil
+	}
+	return e.eval(ctx, gate, append(slices.Clone(chain), with.Block))
 }
 
 // all is unavailable as soon as one item is, otherwise unknown when any is. An empty all holds.
 func (e *evaluation) all(ctx context.Context, items []Expression, chain []string) (Outcome, []string, error) {
-	outcome := Available
+	return e.evaluateGroup(ctx, items, chain, Unavailable)
+}
+
+// any is available as soon as one item is, otherwise unknown when any is. An empty any holds nothing.
+func (e *evaluation) any(ctx context.Context, items []Expression, chain []string) (Outcome, []string, error) {
+	return e.evaluateGroup(ctx, items, chain, Available)
+}
+
+func (e *evaluation) evaluateGroup(ctx context.Context, items []Expression, chain []string, stop Outcome) (Outcome, []string, error) {
+	outcome := decided(stop == Unavailable)
 	var causes []string
 	for _, item := range items {
 		result, itemCauses, err := e.eval(ctx, item, chain)
 		if err != nil {
 			return Unknown, nil, err
 		}
-		if result == Unavailable {
-			return result, itemCauses, nil
+		if result == stop {
+			return result, decisiveCauses(result, itemCauses), nil
 		}
 		if result == Unknown {
 			outcome = Unknown
+		}
+		if stop == Available || result == Unknown {
 			causes = append(causes, itemCauses...)
 		}
 	}
 	return outcome, causes, nil
 }
 
-// any is available as soon as one item is, otherwise unknown when any is. An empty any holds nothing.
-func (e *evaluation) any(ctx context.Context, items []Expression, chain []string) (Outcome, []string, error) {
-	outcome := Unavailable
-	var causes []string
-	for _, item := range items {
-		result, itemCauses, err := e.eval(ctx, item, chain)
-		if err != nil {
-			return Unknown, nil, err
-		}
-		if result == Available {
-			return result, nil, nil
-		}
-		if result == Unknown {
-			outcome = Unknown
-		}
-		causes = append(causes, itemCauses...)
+func decisiveCauses(outcome Outcome, causes []string) []string {
+	if outcome == Available {
+		return nil
 	}
-	return outcome, causes, nil
-}
-
-func (e *evaluation) condition(ctx context.Context, condition Condition) (Outcome, error) {
-	switch x := condition.(type) {
-	case AllOf:
-		return e.group(ctx, x.Items, Unavailable, Available)
-	case AnyOf:
-		return e.group(ctx, x.Items, Available, Unavailable)
-	case Compare:
-		value, err := e.read(ctx, x.Path)
-		if err != nil {
-			return Unknown, err
-		}
-		if value == Absent {
-			return Unknown, nil
-		}
-		return compare(x.Operator, value, x.Operands), nil
-	case Named:
-		named, ok := e.environment.Conditions[x.Name]
-		if !ok {
-			return Unknown, nil
-		}
-		outcome, err := named.Evaluate(ctx, func(path string) (any, error) { return e.read(ctx, path) })
-		if err != nil {
-			var failure *Failure
-			if errors.As(err, &failure) {
-				return Unknown, err
-			}
-			return Unknown, &Failure{Message: fmt.Sprintf("The condition '%s' failed", x.Name), Cause: err}
-		}
-		if outcome != Available && outcome != Unavailable {
-			return Unknown, nil
-		}
-		return outcome, nil
-	default:
-		return Unknown, nil
-	}
-}
-
-func (e *evaluation) group(ctx context.Context, items []Condition, stop, start Outcome) (Outcome, error) {
-	outcome := start
-	for _, item := range items {
-		result, err := e.condition(ctx, item)
-		if err != nil {
-			return Unknown, err
-		}
-		if result == stop {
-			return stop, nil
-		}
-		if result == Unknown {
-			outcome = Unknown
-		}
-	}
-	return outcome, nil
-}
-
-func describe(condition Condition) string {
-	switch x := condition.(type) {
-	case Compare:
-		if x.Operator == IsTrue {
-			return x.Path
-		}
-		operands := make([]string, len(x.Operands))
-		for i, operand := range x.Operands {
-			operands[i] = fmt.Sprint(operand)
-		}
-		return fmt.Sprintf("%s %s %s", x.Path, x.Operator, strings.Join(operands, ", "))
-	case Named:
-		return x.Name
-	case AllOf:
-		return "all(" + describeAll(x.Items) + ")"
-	case AnyOf:
-		return "any(" + describeAll(x.Items) + ")"
-	default:
-		return ""
-	}
-}
-
-func describeAll(items []Condition) string {
-	described := make([]string, len(items))
-	for i, item := range items {
-		described[i] = describe(item)
-	}
-	return strings.Join(described, ", ")
-}
-
-func number(value any) (float64, bool) {
-	reflected := reflect.ValueOf(value)
-	switch reflected.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return float64(reflected.Int()), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return float64(reflected.Uint()), true
-	case reflect.Float32, reflect.Float64:
-		return reflected.Float(), true
-	default:
-		return 0, false
-	}
-}
-
-func equal(a, b any) bool {
-	if x, ok := number(a); ok {
-		if y, ok := number(b); ok {
-			return x == y
-		}
-		return false
-	}
-	if _, ok := number(b); ok {
-		return false
-	}
-	if reflect.TypeOf(a) != reflect.TypeOf(b) {
-		return false
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-func order(a, b any, holds func(int) bool) Outcome {
-	if x, ok := number(a); ok {
-		if y, ok := number(b); ok {
-			switch {
-			case x < y:
-				return decided(holds(-1))
-			case x > y:
-				return decided(holds(1))
-			default:
-				return decided(holds(0))
-			}
-		}
-	}
-	if x, ok := a.(string); ok {
-		if y, ok := b.(string); ok {
-			return decided(holds(strings.Compare(x, y)))
-		}
-	}
-	// A value that cannot be ordered against the operand cannot open the gate.
-	return Unknown
-}
-
-func decided(holds bool) Outcome {
-	if holds {
-		return Available
-	}
-	return Unavailable
-}
-
-func compare(operator Operator, value any, operands []any) Outcome {
-	if operator == IsTrue {
-		return decided(value == true)
-	}
-	if operator != In && operator != NotIn && len(operands) == 0 {
-		return Unknown
-	}
-	var first any
-	if len(operands) > 0 {
-		first = operands[0]
-	}
-	switch operator {
-	case Equal:
-		return decided(equal(value, first))
-	case NotEqual:
-		return decided(!equal(value, first))
-	case In:
-		return decided(slices.ContainsFunc(operands, func(operand any) bool { return equal(value, operand) }))
-	case NotIn:
-		return decided(!slices.ContainsFunc(operands, func(operand any) bool { return equal(value, operand) }))
-	case GreaterThan:
-		return order(value, first, func(c int) bool { return c > 0 })
-	case GreaterThanOrEqual:
-		return order(value, first, func(c int) bool { return c >= 0 })
-	case LessThan:
-		return order(value, first, func(c int) bool { return c < 0 })
-	case LessThanOrEqual:
-		return order(value, first, func(c int) bool { return c <= 0 })
-	default:
-		return Unknown
-	}
+	return causes
 }
