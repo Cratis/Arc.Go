@@ -332,7 +332,7 @@ func (p *queryPipeline) admitObservation(ctx context.Context, name FullyQualifie
 			if !activate {
 				return nil
 			}
-			value, err := p.invokeQuery(ctx, view, q, a, c)
+			value, err := q.invokeScoped(ctx, view, a, c)
 			if err != nil {
 				return err
 			}

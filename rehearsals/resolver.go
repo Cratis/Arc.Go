@@ -49,37 +49,35 @@ const (
 
 // String returns the name of the refusal.
 func (r Refusal) String() string {
-	switch r {
-	case Malformed:
-		return "Malformed"
-	case Undeclared:
-		return "Undeclared"
-	case SwitchingNotAllowed:
-		return "SwitchingNotAllowed"
-	case NotPermitted:
-		return "NotPermitted"
-	case NotAvailable:
-		return "NotAvailable"
-	default:
-		return "Accepted"
+	if name, ok := refusalNames[r]; ok {
+		return name
 	}
+	return "Accepted"
+}
+
+var refusalNames = map[Refusal]string{
+	Malformed:           "Malformed",
+	Undeclared:          "Undeclared",
+	SwitchingNotAllowed: "SwitchingNotAllowed",
+	NotPermitted:        "NotPermitted",
+	NotAvailable:        "NotAvailable",
 }
 
 // Wire returns the wire form of a refusal: not-available, forbidden, switching-not-allowed or
 // undeclared; empty for Accepted.
 func (r Refusal) Wire() string {
-	switch r {
-	case Accepted:
-		return ""
-	case NotAvailable:
-		return WireNotAvailable
-	case SwitchingNotAllowed:
-		return WireSwitchingNotAllowed
-	case Undeclared, Malformed:
-		return WireUndeclared
-	default:
-		return WireForbidden
+	if wire, ok := refusalWires[r]; ok {
+		return wire
 	}
+	return WireForbidden
+}
+
+var refusalWires = map[Refusal]string{
+	Accepted:            "",
+	NotAvailable:        WireNotAvailable,
+	SwitchingNotAllowed: WireSwitchingNotAllowed,
+	Undeclared:          WireUndeclared,
+	Malformed:           WireUndeclared,
 }
 
 // Resolution is what a request asked for and what it was given.
@@ -131,34 +129,50 @@ func (r Resolver) policy() Policy {
 func (r Resolver) Resolve(ctx context.Context, header http.Header, principal identity.Principal) (Resolution, error) {
 	requested, malformed := read(header, Header)
 	overrides, overridesMalformed := read(header, AvailabilityOverridesHeader)
-	if malformed || requested != "" && !ValidName(requested) {
+	sent := sentHeaders{requested: requested, overrides: overrides, overridesMalformed: overridesMalformed}
+	invalidName := requested != "" && !ValidName(requested)
+	if malformed || invalidName {
 		return Resolution{Refusal: Malformed, Requested: requested}, nil
 	}
 	if r.Development {
-		return r.accept(requested, overrides, PermissionWiden, TrustDevelopment, overridesMalformed), nil
+		return r.accept(sent, PermissionWiden, TrustDevelopment), nil
 	}
 	if requested == "" {
 		return Resolution{OverridesDropped: overrides != "" || overridesMalformed}, nil
 	}
-	definition, ok := r.Rehearsals.Lookup(requested)
+	return r.resolveDeclared(ctx, principal, sent)
+}
+
+// sentHeaders are the well-formed rehearsal and availability overrides headers of a request.
+type sentHeaders struct {
+	requested          string
+	overrides          string
+	overridesMalformed bool
+}
+
+// resolveDeclared resolves a named rehearsal outside Development: it must be declared, the caller
+// must pass its policy, and the policy decides the override permission.
+func (r Resolver) resolveDeclared(ctx context.Context, principal identity.Principal, sent sentHeaders) (Resolution, error) {
+	definition, ok := r.Rehearsals.Lookup(sent.requested)
 	if !ok {
-		return Resolution{Refusal: Undeclared, Requested: requested}, nil
+		return Resolution{Refusal: Undeclared, Requested: sent.requested}, nil
 	}
 	refusal, err := r.RefusalFor(ctx, principal, definition)
 	if err != nil {
 		return Resolution{}, err
 	}
 	if refusal != Accepted {
-		return Resolution{Refusal: refusal, Requested: requested}, nil
+		return Resolution{Refusal: refusal, Requested: sent.requested}, nil
 	}
 	permission, err := r.policy().OverridePermissionFor(ctx, principal, definition)
 	if err != nil {
 		return Resolution{}, err
 	}
-	return r.accept(requested, overrides, permission, TrustPolicy, overridesMalformed), nil
+	return r.accept(sent, permission, TrustPolicy), nil
 }
 
-func (r Resolver) accept(requested, overrides string, permission Permission, trust Trust, dropped bool) Resolution {
+func (r Resolver) accept(sent sentHeaders, permission Permission, trust Trust) Resolution {
+	requested, overrides, dropped := sent.requested, sent.overrides, sent.overridesMalformed
 	resolution := Resolution{Requested: requested}
 	if requested != "" {
 		definition, ok := r.Rehearsals.Lookup(requested)
@@ -252,18 +266,9 @@ func (r Resolver) Models(ctx context.Context, principal identity.Principal) ([]M
 // the requested rehearsal, if any, it carries how far the caller may override availability inside
 // it, or why the caller may not select it.
 func (r Resolver) Selectable(ctx context.Context, principal identity.Principal, requested string) (SelectableRehearsals, error) {
-	selectable := SelectableRehearsals{Rehearsals: []string{}, OverridePermission: PermissionNone.String()}
-	refusals := map[string]Refusal{}
-	for _, definition := range r.Rehearsals.All() {
-		refusal, err := r.RefusalFor(ctx, principal, definition)
-		if err != nil {
-			return SelectableRehearsals{}, err
-		}
-		if refusal == Accepted {
-			selectable.Rehearsals = append(selectable.Rehearsals, string(definition.Name))
-		} else {
-			refusals[strings.ToLower(string(definition.Name))] = refusal
-		}
+	selectable, refusals, err := r.decideAll(ctx, principal)
+	if err != nil {
+		return SelectableRehearsals{}, err
 	}
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
@@ -286,6 +291,25 @@ func (r Resolver) Selectable(ctx context.Context, principal identity.Principal, 
 	return selectable, nil
 }
 
+// decideAll returns the rehearsals the caller may select and, by lower-cased name, why it may not
+// select the others.
+func (r Resolver) decideAll(ctx context.Context, principal identity.Principal) (SelectableRehearsals, map[string]Refusal, error) {
+	selectable := SelectableRehearsals{Rehearsals: []string{}, OverridePermission: PermissionNone.String()}
+	refusals := map[string]Refusal{}
+	for _, definition := range r.Rehearsals.All() {
+		refusal, err := r.RefusalFor(ctx, principal, definition)
+		if err != nil {
+			return SelectableRehearsals{}, nil, err
+		}
+		if refusal == Accepted {
+			selectable.Rehearsals = append(selectable.Rehearsals, string(definition.Name))
+		} else {
+			refusals[strings.ToLower(string(definition.Name))] = refusal
+		}
+	}
+	return selectable, refusals, nil
+}
+
 // Describe returns what the caller may switch, as GET /.cratis/me reports it, for a request
 // running in current. User switching is selectable only in Development; it is never possible in
 // production. Outside Development, overrides are only possible inside a rehearsal, with the
@@ -303,18 +327,28 @@ func (r Resolver) Describe(ctx context.Context, principal identity.Principal, cu
 		}
 		return status, nil
 	}
-	if r.Rehearsals.Len() > 0 {
-		selectable, err := r.Selectable(ctx, principal, "")
-		if err != nil {
-			return SwitchingStatus{}, err
-		}
-		status.Rehearsal = StateNotAllowed
-		if len(selectable.Rehearsals) > 0 {
-			status.Rehearsal = StateSelectable
-		}
+	rehearsal, err := r.rehearsalState(ctx, principal)
+	if err != nil {
+		return SwitchingStatus{}, err
 	}
+	status.Rehearsal = rehearsal
 	if !current.IsProduction() {
 		status.Overrides = current.OverridePermission.String()
 	}
 	return status, nil
+}
+
+// rehearsalState is fixed without rehearsals, otherwise whether the caller may select one of them.
+func (r Resolver) rehearsalState(ctx context.Context, principal identity.Principal) (string, error) {
+	if r.Rehearsals.Len() == 0 {
+		return StateFixed, nil
+	}
+	selectable, err := r.Selectable(ctx, principal, "")
+	if err != nil {
+		return "", err
+	}
+	if len(selectable.Rehearsals) > 0 {
+		return StateSelectable, nil
+	}
+	return StateNotAllowed, nil
 }
