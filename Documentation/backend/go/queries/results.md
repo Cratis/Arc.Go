@@ -26,7 +26,7 @@ exception result still selects 202; normal producers should not construct that s
 HTTP hosting separately selects **401** for credential rejection, **400** for
 QUERY reader failures, even when they carry exceptions, and **408** when an
 observable first-result wait expires (see [observable HTTP](observable-http.md)).
-Snapshot reads never wait. `StatusCode()` is not a universal HTTP error mapper.
+Snapshot reads do not wait by default; an observable snapshot waits for its first result only when the request asks for it. `StatusCode()` is not a universal HTTP error mapper.
 
 ## Paging and change sets
 
