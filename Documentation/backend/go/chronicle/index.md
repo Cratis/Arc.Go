@@ -341,7 +341,7 @@ failure retains the original error and a `Committed` completion, with persisted
 kernel readback; it cannot be rolled back by the later failure.
 
 This bounded consumer uses Chronicle SDK
-`v0.30.3`, Arc `v0.6.0`, Fundamentals `v0.3.3`
+`v0.33.0`, Arc `v0.6.0`, Fundamentals `v0.3.3`
 and Go 1.26 minimum. The SDK baseline includes fail-closed profile changes beyond
 two-phase construction and admits classified models to protected decision reads. It does not establish general compliance,
 watch or replay safety. Legacy watch/window/local-reducer release ownership is
