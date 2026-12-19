@@ -78,7 +78,7 @@ func BindArgument[A, T any](name string, set func(*A, T), o ArgumentOptions[T]) 
 }
 
 func validArgumentDeclaration(name string, required, hasDefault bool) bool {
-	return validArgumentName(name) && !(required && hasDefault)
+	return validArgumentName(name) && (!required || !hasDefault)
 }
 
 func validArgumentName(name string) bool { return name != "" && !reserved(name) }
