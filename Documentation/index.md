@@ -82,7 +82,7 @@ POST /api/tasks/registration/register-task
 
 ## Publication
 
-The root module has tags `v0.1.0` through `v0.1.3`; install it with
+The root module has tags `v0.1.0` through `v0.13.0`; install it with
 `go get github.com/cratis/arc.go@latest`. Arc.Go is experimental v0 software;
 APIs may change between minor releases. See the [contribution guide](../CONTRIBUTING.md) and
 [release policy](releases.md). Foundation fixtures and Go-owned hosting tests do not certify full-product,
