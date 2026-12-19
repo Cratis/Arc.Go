@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/**"
 paths:
   - "**/.cratis/**"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/ai-distribution.md -->
 

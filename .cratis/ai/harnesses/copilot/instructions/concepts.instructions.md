@@ -10,6 +10,7 @@ paths:
   - "**/*.go"
   - "**/*.ex"
   - "**/*.exs"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/concepts.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

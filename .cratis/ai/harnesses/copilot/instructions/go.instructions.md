@@ -4,6 +4,7 @@ paths:
   - "**/*.go"
   - "**/go.mod"
   - "**/go.sum"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/go.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

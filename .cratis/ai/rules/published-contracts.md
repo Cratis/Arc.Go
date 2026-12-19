@@ -6,6 +6,7 @@ paths:
   - "**/*vectors*.json"
   - "**/*.proto"
   - "**/*.schema.json"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/published-contracts.md -->
 

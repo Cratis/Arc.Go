@@ -10,6 +10,8 @@ paths:
   - "**/tools/**"
   - "**/.github/workflows/**"
   - "**/.cratis/ai/hooks/**"
+profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/scripting.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

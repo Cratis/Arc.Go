@@ -9,6 +9,7 @@ paths:
   - "**/src/pages/**/*.html"
   - "**/src/content/**/*.md"
   - "**/src/content/**/*.mdx"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/discoverability.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->
