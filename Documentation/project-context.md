@@ -74,13 +74,12 @@ Repeat the Go gates independently from `tools/`, `integrations/chronicle/`,
 `integrations/mongodb/`, and `recipes/`,
 using the root lint configuration. The root `./...` pattern does not cross nested
 module boundaries. Chronicle integration tags use `integrations/chronicle/vX.Y.Z`;
-its initial develop pins are not a release or a publication authorization.
+its pins are not a release or a publication authorization.
 MongoDB reserves `integrations/mongodb/vX.Y.Z`; independent no-database gates
 cover bindings/codecs, snapshot boundaries and bounded observation, while a separate Linux Go 1.27
 lane covers task-owned MongoDB 8.0.15 replica-set/HTTP snapshot and change-stream contracts.
 These do not prove real Chronicle sink compatibility, transparent watch resume or gap-free delivery.
-It pins pushed Arc revision `d4fec76` as `v0.0.0-20261003154536-d4fec76875ae`
-(including failure-paging retraction) and released Fundamentals `v0.1.0`. Tooling tags
+Both integration modules pin released root `v0.6.0` and Fundamentals.Go `v0.3.3`. Tooling tags
 would use `tools/vX.Y.Z`, but publication remains deferred pending
 [Fundamentals.Go#16](https://github.com/Cratis/Fundamentals.Go/issues/16); the root
 release workflow still publishes only root-module tags.

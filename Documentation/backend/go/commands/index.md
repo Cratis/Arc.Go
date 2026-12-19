@@ -25,4 +25,4 @@ There is no runtime source discovery or reflective invocation. Source directives
 
 ## Know the boundary
 
-This is a backend command library, not an HTTP host. It preserves the command result envelope, but does not create endpoints or proxies. Chronicle operation participation and durable delivery remain separate integration slices; the manual flat operation core does not establish provider compatibility. Returning an event-shaped struct does not append it automatically. A failed result is not proof that an external write did not commit.
+The `commands` package is a backend command library, not an HTTP host. It preserves the command result envelope, but does not create endpoints or proxies; the root `arc` application serves registered commands over HTTP. Chronicle operation participation and durable delivery remain separate integration slices; the manual flat operation core does not establish provider compatibility. Returning an event-shaped struct does not append it automatically. A failed result is not proof that an external write did not commit.
