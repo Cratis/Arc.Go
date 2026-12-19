@@ -4,6 +4,7 @@
 package arc
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"net/http"
@@ -157,14 +158,34 @@ type IntrospectionOptions struct {
 type IdentityOptions struct{ DetailsProvider string }
 
 func normalizeOptions(o Options) (Options, error) {
-	var healthErr error
-	o.QueryHealth, healthErr = copyQueryHealthOptions(o.QueryHealth)
-	if healthErr != nil {
-		return Options{}, healthErr
+	if err := snapshotOptions(&o); err != nil {
+		return Options{}, err
 	}
-	if o.Environment == "" {
-		o.Environment = "Production"
+	if err := normalizeExecutionOptions(&o); err != nil {
+		return Options{}, err
 	}
+	if err := normalizeObservableOptions(&o.Observable); err != nil {
+		return Options{}, err
+	}
+	if err := normalizeHTTPOptions(&o.HTTP); err != nil {
+		return Options{}, err
+	}
+	if err := normalizeOptionCollaborators(&o); err != nil {
+		return Options{}, err
+	}
+	if err := validateAuthenticationOptions(&o); err != nil {
+		return Options{}, err
+	}
+	return o, nil
+}
+
+func snapshotOptions(o *Options) error {
+	var err error
+	o.QueryHealth, err = copyQueryHealthOptions(o.QueryHealth)
+	if err != nil {
+		return err
+	}
+	o.Environment = cmp.Or(o.Environment, "Production")
 	if o.Routes == nil {
 		routes := metadata.DefaultOptions()
 		o.Routes = &routes
@@ -172,13 +193,9 @@ func normalizeOptions(o Options) (Options, error) {
 		routes := *o.Routes
 		o.Routes = &routes
 	}
-	copyOptionSlices(&o)
-	for i, origin := range o.Observable.AllowedOrigins {
-		canonical, err := transportOrigin(origin)
-		if err != nil {
-			return Options{}, ErrInvalidOptions
-		}
-		o.Observable.AllowedOrigins[i] = canonical
+	copyOptionSlices(o)
+	if err := normalizeAllowedOrigins(o.Observable.AllowedOrigins); err != nil {
+		return err
 	}
 	if o.Introspection.Enabled != nil {
 		v := *o.Introspection.Enabled
@@ -192,134 +209,152 @@ func normalizeOptions(o Options) (Options, error) {
 		c := cloneCatalog(metadata.Catalog{Version: metadata.Version, Commands: []metadata.Command{{Authorization: o.Authorization.Fallback}}})
 		o.Authorization.Fallback = c.Commands[0].Authorization
 	}
-	if o.OpenResources != nil && o.ScopeFactory != nil || o.CleanupTimeout < 0 || o.CommandOperations.CompensationTimeout < 0 || o.TenantResolver != nil && o.Tenancy != (tenancy.Options{}) {
-		return Options{}, ErrInvalidOptions
+	return nil
+}
+
+func normalizeAllowedOrigins(origins []string) error {
+	for i, origin := range origins {
+		canonical, err := transportOrigin(origin)
+		if err != nil {
+			return ErrInvalidOptions
+		}
+		origins[i] = canonical
+	}
+	return nil
+}
+
+func normalizeExecutionOptions(o *Options) error {
+	switch {
+	case o.OpenResources != nil && o.ScopeFactory != nil,
+		o.CleanupTimeout < 0,
+		o.CommandOperations.CompensationTimeout < 0,
+		o.TenantResolver != nil && o.Tenancy != (tenancy.Options{}):
+		return ErrInvalidOptions
 	}
 	if o.Clock == nil {
 		o.Clock = time.Now
 	}
-	if o.CleanupTimeout == 0 {
-		o.CleanupTimeout = 30 * time.Second
+	o.CleanupTimeout = cmp.Or(o.CleanupTimeout, 30*time.Second)
+	return nil
+}
+
+func normalizeObservableOptions(o *ObservableOptions) error {
+	if hasNegativeOption(int64(o.MaxObservations), int64(o.MaximumWait), int64(o.CloseGrace), int64(o.WriteTimeout)) {
+		return ErrInvalidOptions
 	}
-	observable := &o.Observable
-	if observable.MaxObservations < 0 || observable.MaximumWait < 0 || observable.CloseGrace < 0 || observable.WriteTimeout < 0 {
-		return Options{}, ErrInvalidOptions
-	}
-	if observable.MaxObservations == 0 {
-		observable.MaxObservations = 1024
-	}
-	if observable.MaximumWait == 0 {
-		observable.MaximumWait = 5 * time.Minute
-	}
-	if observable.CloseGrace == 0 {
-		observable.CloseGrace = 5 * time.Second
-	}
-	if observable.WriteTimeout == 0 {
-		observable.WriteTimeout = 10 * time.Second
-	}
+	o.MaxObservations = cmp.Or(o.MaxObservations, 1024)
+	o.MaximumWait = cmp.Or(o.MaximumWait, 5*time.Minute)
+	o.CloseGrace = cmp.Or(o.CloseGrace, 5*time.Second)
+	o.WriteTimeout = cmp.Or(o.WriteTimeout, 10*time.Second)
 	for _, limit := range []struct {
 		value    *int
 		fallback int
 	}{
-		{&observable.MaxConnections, 256}, {&observable.MaxConnectionsPerOwner, 8},
-		{&observable.MaxSubscriptions, 64}, {&observable.MaxOpenings, 32},
-		{&observable.MaxOpeningsPerConnection, 4}, {&observable.MaxQueryIDs, 1024},
-		{&observable.MaxOutboundJobs, 64},
+		{&o.MaxConnections, 256}, {&o.MaxConnectionsPerOwner, 8},
+		{&o.MaxSubscriptions, 64}, {&o.MaxOpenings, 32},
+		{&o.MaxOpeningsPerConnection, 4}, {&o.MaxQueryIDs, 1024},
+		{&o.MaxOutboundJobs, 64},
 	} {
 		if *limit.value < 0 {
-			return Options{}, ErrInvalidOptions
+			return ErrInvalidOptions
 		}
-		if *limit.value == 0 {
-			*limit.value = limit.fallback
+		*limit.value = cmp.Or(*limit.value, limit.fallback)
+	}
+	if hasNegativeOption(o.MaxQueuedBytes, o.MaxStreamingBytes, int64(o.KeepAliveInterval), int64(o.ConnectionLifetime)) {
+		return ErrInvalidOptions
+	}
+	o.MaxQueuedBytes = cmp.Or(o.MaxQueuedBytes, 32<<20)
+	o.MaxStreamingBytes = cmp.Or(o.MaxStreamingBytes, 256<<20)
+	o.KeepAliveInterval = cmp.Or(o.KeepAliveInterval, 30*time.Second)
+	o.ConnectionLifetime = cmp.Or(o.ConnectionLifetime, 12*time.Hour)
+	if o.KeepAliveInterval < time.Millisecond || o.ConnectionLifetime < time.Second {
+		return ErrInvalidOptions
+	}
+	return nil
+}
+
+func hasNegativeOption(values ...int64) bool {
+	for _, value := range values {
+		if value < 0 {
+			return true
 		}
 	}
-	if observable.MaxQueuedBytes < 0 || observable.MaxStreamingBytes < 0 || observable.KeepAliveInterval < 0 || observable.ConnectionLifetime < 0 {
-		return Options{}, ErrInvalidOptions
+	return false
+}
+
+func normalizeHTTPOptions(h *HTTPOptions) error {
+	if hasNegativeOption(h.MaxBodyBytes, int64(h.MaxQueryBytes), h.MaxResponseBytes, int64(h.MaxHeaderBytes),
+		int64(h.ReadHeaderTimeout), int64(h.ReadTimeout), int64(h.WriteTimeout), int64(h.IdleTimeout), int64(h.ShutdownTimeout)) {
+		return ErrInvalidOptions
 	}
-	if observable.MaxQueuedBytes == 0 {
-		observable.MaxQueuedBytes = 32 << 20
+	h.MaxBodyBytes = cmp.Or(h.MaxBodyBytes, 1<<20)
+	h.MaxQueryBytes = cmp.Or(h.MaxQueryBytes, 8<<10)
+	h.MaxResponseBytes = cmp.Or(h.MaxResponseBytes, 16<<20)
+	h.MaxHeaderBytes = cmp.Or(h.MaxHeaderBytes, 1<<20)
+	h.ReadHeaderTimeout = cmp.Or(h.ReadHeaderTimeout, 5*time.Second)
+	h.ReadTimeout = cmp.Or(h.ReadTimeout, 30*time.Second)
+	h.WriteTimeout = cmp.Or(h.WriteTimeout, 30*time.Second)
+	h.IdleTimeout = cmp.Or(h.IdleTimeout, 60*time.Second)
+	h.ShutdownTimeout = cmp.Or(h.ShutdownTimeout, 30*time.Second)
+	h.CorrelationHeader = cmp.Or(h.CorrelationHeader, correlation.DefaultHeader)
+	if !headerToken(h.CorrelationHeader) || controlledCorrelationHeader(h.CorrelationHeader) {
+		return ErrInvalidOptions
 	}
-	if observable.MaxStreamingBytes == 0 {
-		observable.MaxStreamingBytes = 256 << 20
-	}
-	if observable.KeepAliveInterval == 0 {
-		observable.KeepAliveInterval = 30 * time.Second
-	}
-	if observable.ConnectionLifetime == 0 {
-		observable.ConnectionLifetime = 12 * time.Hour
-	}
-	if observable.KeepAliveInterval < time.Millisecond || observable.ConnectionLifetime < time.Second {
-		return Options{}, ErrInvalidOptions
-	}
-	h := &o.HTTP
-	if h.MaxBodyBytes < 0 || h.MaxQueryBytes < 0 || h.MaxResponseBytes < 0 || h.MaxHeaderBytes < 0 || h.ReadHeaderTimeout < 0 || h.ReadTimeout < 0 || h.WriteTimeout < 0 || h.IdleTimeout < 0 || h.ShutdownTimeout < 0 {
-		return Options{}, ErrInvalidOptions
-	}
-	if h.MaxBodyBytes == 0 {
-		h.MaxBodyBytes = 1 << 20
-	}
-	if h.MaxQueryBytes == 0 {
-		h.MaxQueryBytes = 8 << 10
-	}
-	if h.MaxResponseBytes == 0 {
-		h.MaxResponseBytes = 16 << 20
-	}
-	if h.MaxHeaderBytes == 0 {
-		h.MaxHeaderBytes = 1 << 20
-	}
-	if h.ReadHeaderTimeout == 0 {
-		h.ReadHeaderTimeout = 5 * time.Second
-	}
-	if h.ReadTimeout == 0 {
-		h.ReadTimeout = 30 * time.Second
-	}
-	if h.WriteTimeout == 0 {
-		h.WriteTimeout = 30 * time.Second
-	}
-	if h.IdleTimeout == 0 {
-		h.IdleTimeout = 60 * time.Second
-	}
-	if h.ShutdownTimeout == 0 {
-		h.ShutdownTimeout = 30 * time.Second
-	}
-	if h.CorrelationHeader == "" {
-		h.CorrelationHeader = correlation.DefaultHeader
-	}
-	if !headerToken(h.CorrelationHeader) {
-		return Options{}, ErrInvalidOptions
-	}
+	return nil
+}
+
+func controlledCorrelationHeader(header string) bool {
 	for _, controlled := range []string{"Content-Type", "Content-Length", "Cache-Control", "Vary", "Allow", "Set-Cookie", "Authorization", "X-Allowed-Severity", "x-cratis-tenant-id", "Content-Encoding", "Connection", "Transfer-Encoding", "Host"} {
-		if strings.EqualFold(h.CorrelationHeader, controlled) {
-			return Options{}, ErrInvalidOptions
+		if strings.EqualFold(header, controlled) {
+			return true
 		}
 	}
+	return false
+}
+
+func normalizeOptionCollaborators(o *Options) error {
 	if o.TenantResolver == nil {
 		var err error
 		o.TenantResolver, err = tenancy.NewResolver(o.Tenancy)
 		if err != nil {
-			return Options{}, err
+			return err
 		}
 	}
-	if o.ScopeFactory != nil {
-		if nilValue(o.ScopeFactory) {
-			return Options{}, ErrInvalidOptions
-		}
-		o.OpenResources = execution.ResourcesFrom(o.ScopeFactory)
-		if o.DependencyCatalog == nil {
-			o.DependencyCatalog, _ = o.ScopeFactory.(di.Catalog)
-		}
+	if err := configureOptionScopeFactory(o); err != nil {
+		return err
 	}
-	if nilValue(o.TenantResolver) || o.Membership != nil && nilValue(o.Membership) || o.DependencyCatalog != nil && nilValue(o.DependencyCatalog) {
-		return Options{}, ErrInvalidOptions
+	switch {
+	case nilValue(o.TenantResolver), typedNilOption(o.Membership), typedNilOption(o.DependencyCatalog):
+		return ErrInvalidOptions
 	}
+	return nil
+}
+
+func configureOptionScopeFactory(o *Options) error {
+	if o.ScopeFactory == nil {
+		return nil
+	}
+	if nilValue(o.ScopeFactory) {
+		return ErrInvalidOptions
+	}
+	o.OpenResources = execution.ResourcesFrom(o.ScopeFactory)
+	if o.DependencyCatalog == nil {
+		o.DependencyCatalog, _ = o.ScopeFactory.(di.Catalog)
+	}
+	return nil
+}
+
+func typedNilOption(value any) bool {
+	return value != nil && nilValue(value)
+}
+
+func validateAuthenticationOptions(o *Options) error {
 	chain, err := authentication.New(o.Authentication...)
 	if err != nil {
-		return Options{}, err
+		return err
 	}
-	if _, err := chain.WithEnrichment(authentication.Enrichment{Transformations: o.ClaimsTransformations, RolesProviders: o.RolesProviders}); err != nil {
-		return Options{}, err
-	}
-	return o, nil
+	_, err = chain.WithEnrichment(authentication.Enrichment{Transformations: o.ClaimsTransformations, RolesProviders: o.RolesProviders})
+	return err
 }
 
 //nolint:staticcheck // Snapshot deprecated slices too; their callers may still configure them.
@@ -339,10 +374,9 @@ func headerToken(s string) bool {
 		return false
 	}
 	for _, c := range s {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", c) {
-			continue
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~", c) {
+			return false
 		}
-		return false
 	}
 	return http.CanonicalHeaderKey(s) != ""
 }
