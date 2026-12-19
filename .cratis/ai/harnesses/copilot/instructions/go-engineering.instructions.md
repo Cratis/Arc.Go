@@ -5,6 +5,7 @@ paths:
   - "**/*.go"
   - "**/go.mod"
   - "**/go.sum"
+audience: engineering
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/go-engineering.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

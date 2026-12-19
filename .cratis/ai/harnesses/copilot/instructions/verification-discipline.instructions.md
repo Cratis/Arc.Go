@@ -2,6 +2,7 @@
 applyTo: "**/*"
 paths:
   - "**/*"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/verification-discipline.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

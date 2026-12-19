@@ -22,13 +22,13 @@ Use this route when a complete written spec names the actors, rules and concrete
 
 ## Complete example
 
-Names are illustrative. Save the whole block as `rooms.play` in a folder containing only this model. Registration generates the room ID. Setting a fallback reads both the selected room and the candidate by ID. Retiring a room removes its view and releases the name.
+Start a new application with `screenplay init <folder>` as described in `cratis-screenplay-onboard-workspace`. For this standalone example only, save the whole block as `rooms.play` in a folder containing only this model. Names are illustrative. Registration generates the room ID. Setting a fallback reads both the selected room and the candidate by ID. Retiring a room removes its view and releases the name.
 
 ```screenplay
 domain Example.Training
 command reads protected
 
-concept RoomId : Uuid
+concept RoomId   : Uuid
 concept RoomName : String
   validate
     not empty message "Enter a room name"
@@ -45,16 +45,16 @@ module Training
   feature Rooms
     slice StateChange RegisterRoom
       command RegisterRoom
-        id RoomId generated identifier
-        name RoomName
+        id              RoomId generated identifier
+        name            RoomName
         acceptsFallback AcceptsFallbackBookings
         produces RoomRegistered
           for id
-          name = name
+          name            = name
           acceptsFallback = acceptsFallback
         returns id
       event RoomRegistered
-        name RoomName
+        name            RoomName
         acceptsFallback AcceptsFallbackBookings
       constraint OneRoomPerName
         unique name on RoomRegistered
@@ -63,17 +63,17 @@ module Training
       specification RegistersARoom
         when RegisterRoom
           for "11111111-1111-4111-8111-111111111111"
-          name = "Cedar"
+          name            = "Cedar"
           acceptsFallback = true
         then RoomRegistered
           for "11111111-1111-4111-8111-111111111111"
-          name = "Cedar"
+          name            = "Cedar"
           acceptsFallback = true
         then returns "11111111-1111-4111-8111-111111111111"
 
     slice StateChange SetFallback
       command SetFallback
-        id RoomId identifier
+        id         RoomId identifier
         fallbackId RoomId
         reads Room as source
         reads Room as fallback by fallbackId
@@ -88,16 +88,16 @@ module Training
       event FallbackSelected
         fallbackId RoomId
       example ChooseBirch : SetFallback
-        id = "11111111-1111-4111-8111-111111111111"
+        id         = "11111111-1111-4111-8111-111111111111"
         fallbackId = "22222222-2222-4222-8222-222222222222"
       specification SelectsAnEligibleRoom
         given RoomRegistered
           for "11111111-1111-4111-8111-111111111111"
-          name = "Cedar"
+          name            = "Cedar"
           acceptsFallback = true
         given RoomRegistered
           for "22222222-2222-4222-8222-222222222222"
-          name = "Birch"
+          name            = "Birch"
           acceptsFallback = true
         when ChooseBirch
         then FallbackSelected
@@ -106,11 +106,11 @@ module Training
       specification RefusesARoomThatDoesNotAcceptFallbacks
         given RoomRegistered
           for "11111111-1111-4111-8111-111111111111"
-          name = "Cedar"
+          name            = "Cedar"
           acceptsFallback = true
         given RoomRegistered
           for "22222222-2222-4222-8222-222222222222"
-          name = "Birch"
+          name            = "Birch"
           acceptsFallback = false
         when ChooseBirch
         then error "The chosen room does not accept fallback bookings"
@@ -125,10 +125,10 @@ module Training
 
     slice StateView RoomList
       readmodel Room
-        id RoomId key
-        name RoomName
+        id              RoomId key
+        name            RoomName
         acceptsFallback AcceptsFallbackBookings
-        fallbackId RoomId optional
+        fallbackId      RoomId optional
       projection RoomProjection => Room
         from RoomRegistered
           id = $eventSourceId
@@ -154,7 +154,7 @@ module Training
       specification ShowsTheSelectedFallback
         given RoomRegistered
           for "11111111-1111-4111-8111-111111111111"
-          name = "Cedar"
+          name            = "Cedar"
           acceptsFallback = true
         given FallbackSelected
           for "11111111-1111-4111-8111-111111111111"
@@ -163,7 +163,7 @@ module Training
           arguments
             id = "11111111-1111-4111-8111-111111111111"
           result
-            id = "11111111-1111-4111-8111-111111111111"
+            id         = "11111111-1111-4111-8111-111111111111"
             fallbackId = "22222222-2222-4222-8222-222222222222"
 ```
 
@@ -177,7 +177,7 @@ screenplay specs rooms.play
 cratis screenplay validate rooms.play --executable --target cratis --name TrainingRooms -o plain --min-severity warning
 ```
 
-`-o plain --min-severity warning` keeps a loop's output to the errors and warnings that matter (CLI 3.169.0 or newer; on an older CLI drop both flags). It changes only what is printed, not validation or the exit code.
+`-o plain --min-severity warning` keeps a loop's output to the errors and warnings that matter. It changes only what is printed, not validation or the exit code.
 
 Require zero compiler errors and warnings, all specifications passed with none unsupported, and passed target admission. Screen and form declarations are deferred by the backend specification runner; passing specs do not prove the UI. If any check fails, fix the reported model error or record the unsupported capability before trying to start Stage.
 

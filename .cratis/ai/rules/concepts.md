@@ -10,6 +10,7 @@ paths:
   - "**/*.go"
   - "**/*.ex"
   - "**/*.exs"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/concepts.md -->
 

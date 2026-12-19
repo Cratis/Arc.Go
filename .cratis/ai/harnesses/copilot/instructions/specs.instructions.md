@@ -3,6 +3,7 @@ applyTo: "**/for_*/**/*.*, **/when_*/**/*.*"
 paths:
   - "**/for_*/**/*.*"
   - "**/when_*/**/*.*"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/specs.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

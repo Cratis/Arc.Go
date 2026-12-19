@@ -9,6 +9,7 @@ paths:
   - "**/src/pages/**/*.html"
   - "**/src/content/**/*.md"
   - "**/src/content/**/*.mdx"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/discoverability.md -->
 

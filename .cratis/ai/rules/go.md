@@ -4,6 +4,7 @@ paths:
   - "**/*.go"
   - "**/go.mod"
   - "**/go.sum"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/go.md -->
 
