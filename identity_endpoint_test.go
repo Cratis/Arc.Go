@@ -2,14 +2,21 @@ package arc_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/authentication"
+	"github.com/cratis/arc.go/authorization"
+	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/metadata"
+	"github.com/cratis/arc.go/queries"
 )
 
 func TestIdentityFreshUnwrappedAndLegacyCookieExpired(t *testing.T) {
@@ -55,6 +62,116 @@ func TestIdentityFreshUnwrappedAndLegacyCookieExpired(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+func TestHostedIdentityDisplayRolesDoNotAuthorizeOperations(t *testing.T) {
+	a := buildDisplayRolesApp(t)
+	caller := identity.NewPrincipal(identity.PrincipalData{ID: "caller", AuthenticationType: "verified", Roles: []string{"Z", "a", "", "Z"}})
+	withRole := identity.NewPrincipal(identity.PrincipalData{ID: caller.ID(), AuthenticationType: "verified", Roles: []string{"B"}})
+
+	t.Run("shared example and legacy cookie", func(t *testing.T) {
+		w := send(a, http.MethodGet, "/.cratis/me", &caller, "Cookie", ".cratis-identity=stale")
+		requireDisplayRolesView(t, w)
+		requireExpiredIdentityCookie(t, w.Result())
+	})
+
+	t.Run("provider denial", func(t *testing.T) {
+		denied := identity.NewPrincipal(identity.PrincipalData{ID: "denied", AuthenticationType: "verified"})
+		w := send(a, http.MethodGet, "/.cratis/me", &denied)
+		if w.Code != http.StatusForbidden || w.Body.Len() != 0 {
+			t.Fatalf("denied identity status = %d, body = %s", w.Code, w.Body)
+		}
+	})
+
+	for _, operation := range []struct{ name, method string }{{"command", http.MethodPost}, {"query", http.MethodGet}} {
+		t.Run(operation.name, func(t *testing.T) {
+			w := send(a, operation.method, "/protected", &caller)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"isAuthorized":false`) {
+				t.Fatalf("details-only role must be denied, got %d: %s", w.Code, w.Body)
+			}
+			w = send(a, operation.method, "/protected", &withRole)
+			if w.Code != http.StatusOK {
+				t.Fatalf("trusted role must be allowed, got %d: %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+type displayRolesProfile struct{ Roles []string }
+
+func buildDisplayRolesApp(t *testing.T) *arc.Application {
+	t.Helper()
+	b, err := arc.NewBuilder(arc.Options{Authentication: []authentication.Handler{authentication.HostPrincipal()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := identity.DetailsWithRolesProviderFunc[displayRolesProfile](func(_ context.Context, caller identity.Context) (identity.DetailsWithRoles[displayRolesProfile], error) {
+		return identity.DetailsWithRoles[displayRolesProfile]{
+			Details: identity.Details[displayRolesProfile]{IsUserAuthorized: caller.ID() != "denied", Value: displayRolesProfile{Roles: []string{"NestedOnly"}}},
+			Roles:   []string{"a", "A", "B", " \t"},
+		}, nil
+	})
+	if err := arc.RegisterIdentityDetails(b, "display", provider); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Policies().Register("RequiresB", authorization.PolicyFunc(func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+		if value.Principal.HasRole("B") {
+			return authorization.Allow(), nil
+		}
+		return authorization.Deny("missing role"), nil
+	}), authorization.PolicyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	commandAccess := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"B"}}}}
+	if err := commands.Register[builderCommand](b, commands.WithPath[builderCommand]("/protected"), commands.WithAuthorization[builderCommand](commandAccess)); err != nil {
+		t.Fatal(err)
+	}
+	queryAccess := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "RequiresB"}}}
+	if err := queries.Register[builderModel](b, "All", queries.Function(func(context.Context, queries.NoArguments) ([]builderModel, error) {
+		return []builderModel{}, nil
+	}), queries.WithPath[queries.NoArguments]("/protected"), queries.WithAuthorization[queries.NoArguments](queryAccess)); err != nil {
+		t.Fatal(err)
+	}
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func requireDisplayRolesView(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("identity status = %d, body = %s", w.Code, w.Body)
+	}
+	var view identity.View[displayRolesProfile]
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"A", "B", "Z", "a"}; !slices.Equal(view.Roles, want) {
+		t.Fatalf("roles = %q, want %q", view.Roles, want)
+	}
+	if want := []string{"NestedOnly"}; !slices.Equal(view.Details.Roles, want) {
+		t.Fatalf("details.roles = %q, want %q", view.Details.Roles, want)
+	}
+}
+
+func requireExpiredIdentityCookie(t *testing.T, response *http.Response) {
+	t.Helper()
+	cookies := response.Cookies()
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cookies) != 1 {
+		t.Fatalf("expected only legacy cookie expiry, got %v", cookies)
+	}
+	cookie := cookies[0]
+	if cookie.Name != ".cratis-identity" || cookie.Value != "" {
+		t.Fatalf("expected empty legacy cookie, got %v", cookie)
+	}
+	if cookie.Expires.IsZero() || !cookie.Expires.Before(time.Now()) {
+		t.Fatalf("expected expired legacy cookie, got %v", cookie)
+	}
+}
+
 func TestLegacyCookieExpiryPreservesRemovalAttributesWithSecureDefault(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{})
 	if err != nil {

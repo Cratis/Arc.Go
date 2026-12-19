@@ -165,7 +165,7 @@ func (b *boundPipeline) run(ctx context.Context, scope *execution.Scope, command
 		return b.rejected(ctx, ErrExecutionMismatch, validate)
 	}
 	ctx = context.WithValue(ctx, commandContextKey{}, b.invocation.CommandContext())
-	result, err = b.pipeline.run(ctx, scope, command, validate, b.frame, options)
+	result, err = b.pipeline.run(ctx, commandRun{borrowed: scope, command: command, validationOnly: validate, parent: b.frame, options: options})
 	if !result.IsSuccess() && (!validate || b.frame.snapshot.validationOnly) {
 		b.record(result, err)
 	}

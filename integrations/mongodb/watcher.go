@@ -91,12 +91,12 @@ type watchSubscriber struct {
 	opening bool
 }
 
-// NewWatcher validates options without I/O or goroutines. lifetime must be an
-// application-owned context. client is borrowed and is never disconnected here.
-func NewWatcher(lifetime context.Context, client *mongo.Client, config WatcherOptions) (*Watcher, error) {
-	if lifetime == nil || client == nil || config.MaxDatabases < 0 || config.MaxSubscribers < 0 || config.MaxSubscribersPerQuery < 0 || config.Buffer < 0 || config.MaxFilterBytes < 0 || config.OpenTimeout < 0 || config.CleanupTimeout < 0 {
-		return nil, ErrConfiguration
-	}
+func (config WatcherOptions) hasNegativeValue() bool {
+	return config.MaxDatabases < 0 || config.MaxSubscribers < 0 || config.MaxSubscribersPerQuery < 0 ||
+		config.Buffer < 0 || config.MaxFilterBytes < 0 || config.OpenTimeout < 0 || config.CleanupTimeout < 0
+}
+
+func (config WatcherOptions) withDefaults() WatcherOptions {
 	defaults := []struct {
 		value    *int
 		fallback int
@@ -115,7 +115,19 @@ func NewWatcher(lifetime context.Context, client *mongo.Client, config WatcherOp
 	if config.CleanupTimeout == 0 {
 		config.CleanupTimeout = 5 * time.Second
 	}
-	w := &Watcher{lifetime: lifetime, client: client, options: config, databases: make(map[string]*databaseWatch), subscribers: make(map[*watchSubscriber]struct{})}
+	return config
+}
+
+// NewWatcher validates options without I/O or goroutines. lifetime must be an
+// application-owned context. client is borrowed and is never disconnected here.
+func NewWatcher(lifetime context.Context, client *mongo.Client, config WatcherOptions) (*Watcher, error) {
+	if lifetime == nil || client == nil {
+		return nil, ErrConfiguration
+	}
+	if config.hasNegativeValue() {
+		return nil, ErrConfiguration
+	}
+	w := &Watcher{lifetime: lifetime, client: client, options: config.withDefaults(), databases: make(map[string]*databaseWatch), subscribers: make(map[*watchSubscriber]struct{})}
 	w.open = func(ctx context.Context, database string) (snapshotCursor, error) {
 		// Database.Watch hides automatic resume inside Next. An ordinary public
 		// aggregate cursor gives this owner strict terminal-on-loss semantics.
@@ -228,22 +240,7 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		if !ready {
 			close(d.ready)
 		}
-		// Only this reader touches/disposes the cursor. Cancellation is not a
-		// join, and even an over-budget driver must finish before done closes.
-		var cleanupErr error
-		if cursor != nil {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), w.options.CleanupTimeout)
-			cleanupErr = closeWatchCursor(cleanup, cursor)
-			cancel()
-		}
-		d.cancel()
-		w.mu.Lock()
-		d.cleanupErr = cleanupErr
-		if cleanupErr == nil {
-			d.cursor = nil
-		}
-		close(d.done)
-		w.mu.Unlock()
+		w.finishDatabaseRead(d, cursor)
 	}()
 	opening, cancel := context.WithTimeout(d.ctx, w.options.OpenTimeout)
 	var err error
@@ -258,14 +255,7 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		return
 	}
 	w.mu.Lock()
-	if d.ctx.Err() == nil && d.failure == nil {
-		d.live = true
-		for s := range d.subs {
-			if s.live() {
-				w.enqueue(s)
-			}
-		}
-	}
+	w.markDatabaseLive(d)
 	close(d.ready)
 	ready = true
 	w.mu.Unlock()
@@ -273,6 +263,42 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 		w.failDatabase(d, observable.ErrClosed)
 		return
 	}
+	w.readDatabaseEvents(d, cursor)
+}
+
+func (w *Watcher) finishDatabaseRead(d *databaseWatch, cursor snapshotCursor) {
+	// Only this reader touches/disposes the cursor. Cancellation is not a
+	// join, and even an over-budget driver must finish before done closes.
+	var cleanupErr error
+	if cursor != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), w.options.CleanupTimeout)
+		cleanupErr = closeWatchCursor(cleanup, cursor)
+		cancel()
+	}
+	d.cancel()
+	w.mu.Lock()
+	d.cleanupErr = cleanupErr
+	if cleanupErr == nil {
+		d.cursor = nil
+	}
+	close(d.done)
+	w.mu.Unlock()
+}
+
+// markDatabaseLive requires w.mu.
+func (w *Watcher) markDatabaseLive(d *databaseWatch) {
+	if d.ctx.Err() != nil || d.failure != nil {
+		return
+	}
+	d.live = true
+	for s := range d.subs {
+		if s.live() {
+			w.enqueue(s)
+		}
+	}
+}
+
+func (w *Watcher) readDatabaseEvents(d *databaseWatch, cursor snapshotCursor) {
 	for cursor.next(d.ctx) {
 		if d.ctx.Err() != nil {
 			break
@@ -287,19 +313,23 @@ func (w *Watcher) readDatabase(d *databaseWatch) {
 			w.failDatabase(d, ErrResnapshotRequired)
 			return
 		}
-		w.mu.Lock()
-		for s := range d.subs {
-			if s.acceptsInvalidation(event, d.name) {
-				w.enqueue(s)
-			}
-		}
-		w.mu.Unlock()
+		w.fanOutInvalidation(d, event)
 	}
 	if d.ctx.Err() != nil {
 		w.failDatabase(d, observable.ErrClosed)
 	} else {
 		w.failDatabase(d, errors.Join(ErrResnapshotRequired, &operationError{"watch cursor", cursor.err()}))
 	}
+}
+
+func (w *Watcher) fanOutInvalidation(d *databaseWatch, event namespaceEvent) {
+	w.mu.Lock()
+	for s := range d.subs {
+		if s.acceptsInvalidation(event, d.name) {
+			w.enqueue(s)
+		}
+	}
+	w.mu.Unlock()
 }
 
 func closeWatchCursor(ctx context.Context, cursor snapshotCursor) (err error) {
@@ -330,16 +360,21 @@ func watchEvent(raw bson.Raw) (namespaceEvent, error) {
 	case "drop", "rename", "dropDatabase", "invalidate":
 		return namespaceEvent{terminal: true}, nil
 	case "insert", "update", "replace", "delete":
-		db, dbOK := raw.Lookup("ns", "db").StringValueOK()
-		collection, collOK := raw.Lookup("ns", "coll").StringValueOK()
-		if !dbOK || !collOK || db == "" || collection == "" {
-			return namespaceEvent{}, ErrValue
-		}
-		return namespaceEvent{database: db, collection: collection}, nil
+		return decodeEventNamespace(raw)
 	default:
 		// Unknown operation semantics cannot certify continuity.
 		return namespaceEvent{}, ErrValue
 	}
+}
+
+func decodeEventNamespace(raw bson.Raw) (namespaceEvent, error) {
+	db, dbOK := raw.Lookup("ns", "db").StringValueOK()
+	collection, collOK := raw.Lookup("ns", "coll").StringValueOK()
+	validNamespace := dbOK && collOK && db != "" && collection != ""
+	if !validNamespace {
+		return namespaceEvent{}, ErrValue
+	}
+	return namespaceEvent{database: db, collection: collection}, nil
 }
 
 func waitWatch(ctx context.Context, done <-chan struct{}) error {
@@ -361,9 +396,25 @@ func waitWatch(ctx context.Context, done <-chan struct{}) error {
 // wait timeout with a fresh context; ownership is retained and disposal is not
 // repeated. A cursor disposal failure remains inspectable on subsequent calls.
 func (w *Watcher) Close(ctx context.Context) error {
-	if w == nil || ctx == nil || w.lifetime == nil {
+	invalid := w == nil || ctx == nil || w.lifetime == nil
+	if invalid {
 		return ErrConfiguration
 	}
+	databases, active := w.beginClose()
+	result, joined := w.cancelAndJoinDatabases(ctx, databases)
+	if !joined {
+		return result
+	}
+	for _, done := range active {
+		if err := waitWatch(ctx, done); err != nil {
+			return errors.Join(result, err)
+		}
+	}
+	w.removeClosedSubscribers()
+	return result
+}
+
+func (w *Watcher) beginClose() ([]*databaseWatch, []<-chan struct{}) {
 	w.mu.Lock()
 	w.closing = true
 	databases := make([]*databaseWatch, 0, len(w.databases))
@@ -379,23 +430,27 @@ func (w *Watcher) Close(ctx context.Context) error {
 		}
 	}
 	w.mu.Unlock()
+	return databases, active
+}
+
+// cancelAndJoinDatabases reports whether all readers joined, even if cursor cleanup failed.
+func (w *Watcher) cancelAndJoinDatabases(ctx context.Context, databases []*databaseWatch) (error, bool) {
 	for _, d := range databases {
 		d.cancel()
 	}
 	var result error
 	for _, d := range databases {
 		if err := waitWatch(ctx, d.done); err != nil {
-			return errors.Join(result, err)
+			return errors.Join(result, err), false
 		}
 		w.mu.Lock()
 		result = errors.Join(result, d.cleanupErr)
 		w.mu.Unlock()
 	}
-	for _, done := range active {
-		if err := waitWatch(ctx, done); err != nil {
-			return errors.Join(result, err)
-		}
-	}
+	return result, true
+}
+
+func (w *Watcher) removeClosedSubscribers() {
 	w.mu.Lock()
 	for s := range w.subscribers {
 		for _, d := range s.watches {
@@ -405,5 +460,4 @@ func (w *Watcher) Close(ctx context.Context) error {
 		delete(w.subscribers, s)
 	}
 	w.mu.Unlock()
-	return result
 }
