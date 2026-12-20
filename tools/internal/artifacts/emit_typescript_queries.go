@@ -41,7 +41,7 @@ type tsQuery struct {
 // family. It delegates transport and hooks to the locked Arc runtime, and never
 // publishes outputs or infers a provider's paging/sorting contract.
 func renderTypeScriptQueries(graph *Graph) ([]typescriptOutput, error) {
-	if graph == nil || graph.FormatVersion != GraphVersion && graph.FormatVersion != ContractGraphVersion {
+	if !supportsQueryGraph(graph) {
 		return nil, fmt.Errorf("unsupported query graph format")
 	}
 	if err := validateProfile(graph.Profile); err != nil {
@@ -51,7 +51,28 @@ func renderTypeScriptQueries(graph *Graph) ([]typescriptOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	nodes, paths := map[string]TypeDescriptor{}, map[string]string{}
+	queries, err := renderQueryFiles(graph)
+	if err != nil {
+		return nil, err
+	}
+	outputs := append(queryModuleFiles(base), queries...)
+	return appendQueryBarrels(outputs)
+}
+
+func supportsQueryGraph(graph *Graph) bool {
+	if graph == nil {
+		return false
+	}
+	return graph.FormatVersion == GraphVersion || graph.FormatVersion == ContractGraphVersion
+}
+
+type queryModels struct {
+	nodes map[string]TypeDescriptor
+	paths map[string]string
+}
+
+func collectQueryModels(graph *Graph) (queryModels, error) {
+	models := queryModels{nodes: map[string]TypeDescriptor{}, paths: map[string]string{}}
 	inputs := map[string]bool{}
 	for _, command := range graph.Commands {
 		inputs[command.TypeKey] = true
@@ -63,125 +84,204 @@ func renderTypeScriptQueries(graph *Graph) ([]typescriptOutput, error) {
 		if inputs[node.Key] {
 			continue
 		}
-		nodes[node.Key] = node
-		paths[node.Key], err = modelPath(node.Name, graph.Profile)
+		file, err := modelPath(node.Name, graph.Profile)
 		if err != nil {
-			return nil, err
+			return queryModels{}, err
 		}
+		models.nodes[node.Key], models.paths[node.Key] = node, file
 	}
-	catalog := map[string]metadata.Query{}
-	for _, declaration := range graph.Catalog.Queries {
-		catalog[declaration.Identity()] = declaration
-	}
-	queries := append([]QueryDescriptor(nil), graph.Queries...)
-	sort.Slice(queries, func(i, j int) bool { return queries[i].Declaration.Identity() < queries[j].Declaration.Identity() })
-	seen, exports := map[string]bool{}, map[string]string{}
-	reserve := func(file, name, owner string) error {
-		key := strings.ToLower(path.Dir(file)) + "/" + name
+	return models, nil
+}
+
+type queryExports map[string]string
+
+func (exports queryExports) reserve(file, owner string, names ...string) error {
+	directory := strings.ToLower(path.Dir(file))
+	for _, name := range names {
+		key := directory + "/" + name
 		if previous, exists := exports[key]; exists {
 			return fmt.Errorf("TypeScript barrel export collision: %s and %s", previous, owner)
 		}
 		exports[key] = owner
-		return nil
 	}
-	for _, node := range nodes {
-		if err := reserve(paths[node.Key], node.Name.Name, node.Key); err != nil {
-			return nil, err
-		}
+	return nil
+}
+
+func (exports queryExports) reserveModels(models queryModels) error {
+	for _, node := range models.nodes {
+		names := []string{node.Name.Name}
 		if node.Flags {
-			if err := reserve(paths[node.Key], "all"+node.Name.Name, node.Key); err != nil {
-				return nil, err
-			}
+			names = append(names, "all"+node.Name.Name)
+		}
+		if err := exports.reserve(models.paths[node.Key], node.Key, names...); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func (exports queryExports) reserveCommands(graph *Graph) error {
 	for _, command := range graph.Commands {
 		if command.Excluded {
 			continue
 		}
 		file, err := modelPath(command.Declaration.Type, graph.Profile)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		names := []string{command.Declaration.Type.Name, "I" + command.Declaration.Type.Name}
-		for _, field := range command.Fields {
-			if len(field.Rules) > 0 {
-				names = append(names, command.Declaration.Type.Name+"Validator")
-				break
-			}
-		}
-		for _, name := range names {
-			if err := reserve(file, name, command.TypeKey); err != nil {
-				return nil, err
-			}
+		if err := exports.reserve(file, command.TypeKey, queryCommandExports(command)...); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func queryCommandExports(command CommandDescriptor) []string {
+	name := command.Declaration.Type.Name
+	names := []string{name, "I" + name}
+	for _, field := range command.Fields {
+		if len(field.Rules) > 0 {
+			return append(names, name+"Validator")
+		}
+	}
+	return names
+}
+
+type queryDeclarations struct {
+	catalog map[string]metadata.Query
+	seen    map[string]bool
+}
+
+func collectQueryDeclarations(graph *Graph) queryDeclarations {
+	declarations := queryDeclarations{catalog: map[string]metadata.Query{}, seen: map[string]bool{}}
+	for _, declaration := range graph.Catalog.Queries {
+		declarations.catalog[declaration.Identity()] = declaration
+	}
+	return declarations
+}
+
+func (declarations queryDeclarations) validate(query QueryDescriptor) error {
+	identity := query.Declaration.Identity()
+	declaration := query.Declaration
+	// Wire analysis attaches the declared identity field after route resolution.
+	// It affects hydration, not endpoint identity. Validate it below separately.
+	declaration.ReadModelIdentityMember = declarations.catalog[identity].ReadModelIdentityMember
+	if declarations.seen[identity] || !reflect.DeepEqual(declaration, declarations.catalog[identity]) {
+		return fmt.Errorf("%s: duplicate or unfinalized query declaration", identity)
+	}
+	declarations.seen[identity] = true
+	return nil
+}
+
+type queryFileRenderer struct {
+	graph        *Graph
+	models       queryModels
+	exports      queryExports
+	declarations queryDeclarations
+	template     *template.Template
+}
+
+func renderQueryFiles(graph *Graph) ([]typescriptOutput, error) {
+	models, err := collectQueryModels(graph)
+	if err != nil {
+		return nil, err
+	}
+	declarations := collectQueryDeclarations(graph)
+	queries := append([]QueryDescriptor(nil), graph.Queries...)
+	sort.Slice(queries, func(i, j int) bool { return queries[i].Declaration.Identity() < queries[j].Declaration.Identity() })
+	exports := queryExports{}
+	if err := exports.reserveModels(models); err != nil {
+		return nil, err
+	}
+	if err := exports.reserveCommands(graph); err != nil {
+		return nil, err
+	}
+	tmpl, err := template.New("query").Parse(queryTemplate)
+	if err != nil {
+		return nil, err
+	}
+	renderer := queryFileRenderer{graph, models, exports, declarations, tmpl}
+	return renderer.render(queries)
+}
+
+func (renderer queryFileRenderer) render(queries []QueryDescriptor) ([]typescriptOutput, error) {
+	var outputs []typescriptOutput
+	for _, query := range queries {
+		if err := renderer.declarations.validate(query); err != nil {
+			return nil, err
+		}
+		if query.Excluded {
+			continue
+		}
+		output, err := renderer.renderFile(query)
+		if err != nil {
+			return nil, err
+		}
+		outputs = append(outputs, output)
+	}
+	if len(renderer.declarations.seen) != len(renderer.declarations.catalog) {
+		return nil, fmt.Errorf("query graph omits finalized catalog declarations")
+	}
+	return outputs, nil
+}
+
+func (renderer queryFileRenderer) renderFile(query QueryDescriptor) (typescriptOutput, error) {
+	declaration := query.Declaration
+	file, err := modelPath(metadata.TypeName{Namespace: declaration.ReadModel.Namespace, Name: declaration.Name}, renderer.graph.Profile)
+	if err != nil {
+		return typescriptOutput{}, err
+	}
+	identity := declaration.Identity()
+	view, err := planQuery(query, file, renderer.models, renderer.graph.Endpoints)
+	if err != nil {
+		return typescriptOutput{}, fmt.Errorf("%s: %w", identity, err)
+	}
+	if err := renderer.exports.reserve(file, identity, view.exportNames()...); err != nil {
+		return typescriptOutput{}, err
+	}
+	var buffer bytes.Buffer
+	if err := renderer.template.Execute(&buffer, view); err != nil {
+		return typescriptOutput{}, err
+	}
+	return typescriptOutput{file, buffer.Bytes()}, nil
+}
+
+func (view tsQuery) exportNames() []string {
+	var names []string
+	if view.Name != "" {
+		names = append(names, view.Name)
+	}
+	if view.ParametersName != "" {
+		names = append(names, view.ParametersName)
+	}
+	if len(view.Rules) > 0 {
+		names = append(names, view.Name+"Validator")
+	}
+	return names
+}
+
+func queryModuleFiles(base []typescriptOutput) []typescriptOutput {
 	outputs := []typescriptOutput{}
 	for _, output := range base {
 		if path.Base(output.path) != "index.ts" {
 			outputs = append(outputs, output)
 		}
 	}
-	tmpl, err := template.New("query").Parse(queryTemplate)
-	if err != nil {
-		return nil, err
-	}
-	for _, query := range queries {
-		identity := query.Declaration.Identity()
-		declaration := query.Declaration
-		// Wire analysis attaches the declared identity field after route resolution.
-		// It affects hydration, not endpoint identity. Validate it below separately.
-		declaration.ReadModelIdentityMember = catalog[identity].ReadModelIdentityMember
-		if seen[identity] || !reflect.DeepEqual(declaration, catalog[identity]) {
-			return nil, fmt.Errorf("%s: duplicate or unfinalized query declaration", identity)
-		}
-		seen[identity] = true
-		if query.Excluded {
-			continue
-		}
-		file, err := modelPath(metadata.TypeName{Namespace: query.Declaration.ReadModel.Namespace, Name: query.Declaration.Name}, graph.Profile)
-		if err != nil {
-			return nil, err
-		}
-		view, err := planQuery(query, file, nodes, paths, graph.Endpoints)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", identity, err)
-		}
-		names := []string{view.Name, view.ParametersName}
-		if len(view.Rules) > 0 {
-			names = append(names, view.Name+"Validator")
-		}
-		for _, name := range names {
-			if name != "" {
-				if err := reserve(file, name, identity); err != nil {
-					return nil, err
-				}
-			}
-		}
-		var buffer bytes.Buffer
-		if err := tmpl.Execute(&buffer, view); err != nil {
-			return nil, err
-		}
-		outputs = append(outputs, typescriptOutput{file, buffer.Bytes()})
-	}
-	if len(seen) != len(catalog) {
-		return nil, fmt.Errorf("query graph omits finalized catalog declarations")
-	}
+	return outputs
+}
+
+func appendQueryBarrels(outputs []typescriptOutput) ([]typescriptOutput, error) {
 	barrels := map[string][]string{}
 	files := []string{}
 	for _, output := range outputs {
 		files = append(files, output.path)
-		barrels[path.Dir(output.path)] = append(barrels[path.Dir(output.path)], strings.TrimSuffix(path.Base(output.path), ".ts"))
+		directory := path.Dir(output.path)
+		barrels[directory] = append(barrels[directory], strings.TrimSuffix(path.Base(output.path), ".ts"))
 	}
 	for directory, names := range barrels {
-		sort.Strings(names)
-		var buffer strings.Builder
-		buffer.WriteString("// Code generated by arc-gen TypeScript queries; DO NOT EDIT.\n")
-		for _, name := range names {
-			fmt.Fprintf(&buffer, "export * from './%s';\n", name)
-		}
 		file := path.Join(directory, "index.ts")
 		files = append(files, file)
-		outputs = append(outputs, typescriptOutput{file, []byte(buffer.String())})
+		outputs = append(outputs, typescriptOutput{file, renderQueryBarrel(names)})
 	}
 	if err := validateCommandPaths(files); err != nil {
 		return nil, err
@@ -190,220 +290,404 @@ func renderTypeScriptQueries(graph *Graph) ([]typescriptOutput, error) {
 	return outputs, nil
 }
 
-func planQuery(query QueryDescriptor, file string, nodes map[string]TypeDescriptor, paths map[string]string, endpoints []metadata.Endpoint) (tsQuery, error) {
+func renderQueryBarrel(names []string) []byte {
+	sort.Strings(names)
+	var buffer strings.Builder
+	buffer.WriteString("// Code generated by arc-gen TypeScript queries; DO NOT EDIT.\n")
+	for _, name := range names {
+		fmt.Fprintf(&buffer, "export * from './%s';\n", name)
+	}
+	return []byte(buffer.String())
+}
+
+func planQuery(query QueryDescriptor, file string, models queryModels, endpoints []metadata.Endpoint) (tsQuery, error) {
 	view := tsQuery{Name: query.Declaration.Name, Identity: tsQuote(query.Declaration.Identity()), Roles: tsQuoteList(query.Roles)}
-	if query.Delivery != "snapshot" && query.Delivery != "observable" {
-		return view, fmt.Errorf("unsupported query delivery %q", query.Delivery)
+	if err := setQueryDelivery(&view, query); err != nil {
+		return view, err
+	}
+	model, err := resolveQueryModel(&view, query, models.nodes)
+	if err != nil {
+		return view, err
+	}
+	preference, route, err := queryEndpoint(query, endpoints)
+	if err != nil {
+		return view, err
+	}
+	view.Route = tsQuote(route)
+	if err := planQuerySorting(&view, query.SortFields, model.Fields); err != nil {
+		return view, err
+	}
+	imports := prepareQueryImports(view, preference)
+	required, err := planQueryParameters(&view, query)
+	if err != nil {
+		return view, err
+	}
+	if len(view.Rules) > 0 {
+		imports.validator = imports.symbols.add("@cratis/arc/queries", "QueryValidator", true)
+	}
+	planned, err := planQueryWireTypes(query, file, models, imports.symbols)
+	if err != nil {
+		return view, err
+	}
+	imports.apply(&view, preference, planned.Imports)
+	applyQueryProperties(&view, query.Parameters, planned.Properties, required)
+	view.Hooks = imports.renderHooks(view)
+	return view, nil
+}
+
+func setQueryDelivery(view *tsQuery, query QueryDescriptor) error {
+	switch query.Delivery {
+	case "snapshot", "observable":
+	default:
+		return fmt.Errorf("unsupported query delivery %q", query.Delivery)
 	}
 	view.Observable = query.Delivery == "observable"
 	if view.Observable != query.Declaration.Observable {
-		return view, fmt.Errorf("query delivery disagrees with finalized observable declaration")
+		return fmt.Errorf("query delivery disagrees with finalized observable declaration")
 	}
-	if view.Observable {
-		if query.PortableRules {
-			return view, fmt.Errorf("observable query validation rules require paired client semantics")
-		}
-		for _, field := range query.Parameters {
-			if len(field.Rules) > 0 {
-				return view, fmt.Errorf("observable query validation rules require paired client semantics")
-			}
+	if view.Observable && queryHasValidation(query) {
+		return fmt.Errorf("observable query validation rules require paired client semantics")
+	}
+	return nil
+}
+
+func queryHasValidation(query QueryDescriptor) bool {
+	if query.PortableRules {
+		return true
+	}
+	for _, field := range query.Parameters {
+		if len(field.Rules) > 0 {
+			return true
 		}
 	}
+	return false
+}
+
+func resolveQueryModel(view *tsQuery, query QueryDescriptor, nodes map[string]TypeDescriptor) (TypeDescriptor, error) {
 	result := query.Result
 	if result.Kind == "array" {
 		if result.Element == nil || result.Element.Nullable {
-			return view, fmt.Errorf("unsupported %s collection result", query.Delivery)
+			return TypeDescriptor{}, fmt.Errorf("unsupported %s collection result", query.Delivery)
 		}
 		view.Enumerable = true
 		result = *result.Element
 	}
 	model, exists := nodes[result.Target]
-	if result.Kind != "model" || !exists || model.Kind != "model" || result.Target != query.TypeKey || model.Name != query.Declaration.ReadModel {
-		return view, fmt.Errorf("snapshot result must match finalized model-owned wire data (no opaque provider or any)")
+	if !exists || !matchesQueryModel(result, query, model) {
+		return TypeDescriptor{}, fmt.Errorf("snapshot result must match finalized model-owned wire data (no opaque provider or any)")
 	}
-	if view.Observable && view.Enumerable {
-		if identity := query.Declaration.ReadModelIdentityMember; identity != "" && identity != "id" {
-			return view, fmt.Errorf("observable collection identity metadata must select id; other identity layouts are unsupported")
-		}
-		if err := validateObservableIdentity(model); err != nil {
-			return view, err
+	return model, validateQueryResult(view, query, model)
+}
+
+func matchesQueryModel(result WireType, query QueryDescriptor, model TypeDescriptor) bool {
+	return result.Kind == "model" && model.Kind == "model" &&
+		result.Target == query.TypeKey && model.Name == query.Declaration.ReadModel
+}
+
+func validateQueryResult(view *tsQuery, query QueryDescriptor, model TypeDescriptor) error {
+	identity := query.Declaration.ReadModelIdentityMember
+	if view.observableCollection() {
+		if err := validateQueryCollectionIdentity(identity, model); err != nil {
+			return err
 		}
 	}
 	if query.Paged && !view.Enumerable {
-		return view, fmt.Errorf("paged snapshot must have enumerable wire data")
+		return fmt.Errorf("paged snapshot must have enumerable wire data")
 	}
-	if identity := query.Declaration.ReadModelIdentityMember; identity != "" {
-		found := false
-		for _, field := range model.Fields {
-			found = found || field.Name == identity && field.Identity
-		}
-		if !found {
-			return view, fmt.Errorf("unfinalized read-model identity field")
+	if identity != "" && !hasQueryModelIdentity(model, identity) {
+		return fmt.Errorf("unfinalized read-model identity field")
+	}
+	return nil
+}
+
+func (view tsQuery) observableCollection() bool { return view.Observable && view.Enumerable }
+
+func validateQueryCollectionIdentity(identity string, model TypeDescriptor) error {
+	if identity != "" && identity != "id" {
+		return fmt.Errorf("observable collection identity metadata must select id; other identity layouts are unsupported")
+	}
+	return validateObservableIdentity(model)
+}
+
+func hasQueryModelIdentity(model TypeDescriptor, identity string) bool {
+	for _, field := range model.Fields {
+		if field.Name == identity && field.Identity {
+			return true
 		}
 	}
+	return false
+}
+
+func queryEndpoint(query QueryDescriptor, endpoints []metadata.Endpoint) (string, string, error) {
 	methods := map[string]string{}
+	identity := query.Declaration.Identity()
 	for _, endpoint := range endpoints {
-		if endpoint.Identity == query.Declaration.Identity() {
+		if endpoint.Identity == identity {
 			methods[endpoint.Method] = endpoint.Path
 		}
 	}
-	preference := query.ClientHTTP
-	if preference == "" && methods["GET"] == "" && methods["QUERY"] != "" {
-		preference = "Query"
+	get, queryRoute := methods["GET"], methods["QUERY"]
+	preference, err := queryHTTPPreference(query.ClientHTTP, get != "", queryRoute != "")
+	if err != nil {
+		return "", "", err
 	}
-	if preference != "" && preference != "Get" && preference != "Query" && preference != "Auto" {
-		return view, fmt.Errorf("invalid client HTTP preference %q", preference)
+	route, err := selectQueryRoute(get, queryRoute)
+	return preference, route, err
+}
+
+func queryHTTPPreference(preference string, hasGet, hasQuery bool) (string, error) {
+	var available bool
+	switch preference {
+	case "":
+		if !hasGet && hasQuery {
+			return "Query", nil
+		}
+		return "", nil
+	case "Get", "Auto":
+		available = hasGet
+	case "Query":
+		available = hasQuery
+	default:
+		return "", fmt.Errorf("invalid client HTTP preference %q", preference)
 	}
-	if (preference == "Get" || preference == "Auto") && methods["GET"] == "" || preference == "Query" && methods["QUERY"] == "" {
-		return view, fmt.Errorf("client HTTP preference is incompatible with finalized endpoints")
+	if !available {
+		return "", fmt.Errorf("client HTTP preference is incompatible with finalized endpoints")
 	}
-	route := methods["GET"]
-	if route == "" {
-		route = methods["QUERY"]
+	return preference, nil
+}
+
+func selectQueryRoute(get, query string) (string, error) {
+	if get == "" {
+		if query != "" {
+			return query, nil
+		}
+	} else if query == "" || query == get {
+		return get, nil
 	}
-	if route == "" || methods["GET"] != "" && methods["QUERY"] != "" && methods["GET"] != methods["QUERY"] {
-		return view, fmt.Errorf("missing or inconsistent finalized query endpoint")
+	return "", fmt.Errorf("missing or inconsistent finalized query endpoint")
+}
+
+func planQuerySorting(view *tsQuery, names []string, fields []FieldDescriptor) error {
+	declared := map[string]FieldDescriptor{}
+	for _, field := range fields {
+		declared[field.Name] = field
 	}
-	view.Route = tsQuote(route)
-	imports := &tsImports{requests: map[tsImport]bool{}, aliases: map[tsImport]string{}, own: view.Name, reserved: []string{view.Name + "Parameters", view.Name + "Validator", view.Name + "SortBy", view.Name + "SortByWithoutQuery"}}
+	sortFields := append([]string(nil), names...)
+	sort.Strings(sortFields)
+	for index, name := range sortFields {
+		duplicate := index > 0 && name == sortFields[index-1]
+		if err := validateQuerySortField(name, declared[name], duplicate); err != nil {
+			return err
+		}
+		if view.Enumerable {
+			view.SortFields = append(view.SortFields, newQuerySort(name, index))
+		}
+	}
+	return nil
+}
+
+func validateQuerySortField(name string, field FieldDescriptor, duplicate bool) error {
+	if !field.Sortable || duplicate {
+		return fmt.Errorf("sorting requires unique declared sortable result-wire fields: %q", name)
+	}
+	switch field.Type.Kind {
+	case "string", "number", "boolean", "enum":
+		if field.Type.Nullable {
+			return fmt.Errorf("unsupported nullable sortable result field %q", name)
+		}
+	default:
+		return fmt.Errorf("unsupported sortable result field %q", name)
+	}
+	if querySortReserved(name) {
+		return fmt.Errorf("sorting helper member collision %q", name)
+	}
+	return nil
+}
+
+func querySortReserved(name string) bool {
+	switch name {
+	case "constructor", "prototype", "query":
+		return true
+	}
+	return strings.HasPrefix(name, "_")
+}
+
+func newQuerySort(name string, index int) tsQuerySort {
+	property := name
+	if !tsName(name) {
+		property = tsQuote(name)
+	}
+	return tsQuerySort{property, tsQuote(name), "_field" + strconv.Itoa(index)}
+}
+
+type queryImports struct {
+	symbols                                                  *tsImports
+	base, descriptor, http, actions, queryActions, validator tsImport
+	hooks                                                    map[string]tsImport
+}
+
+func prepareQueryImports(view tsQuery, preference string) queryImports {
+	reserved := []string{view.Name + "Parameters", view.Name + "Validator", view.Name + "SortBy", view.Name + "SortByWithoutQuery"}
+	symbols := &tsImports{requests: map[tsImport]bool{}, aliases: map[tsImport]string{}, own: view.Name, reserved: reserved}
 	baseName := "QueryFor"
 	if view.Observable {
 		baseName = "ObservableQueryFor"
 	}
-	base := imports.add("@cratis/arc/queries", baseName, true)
-	descriptor := imports.add("@cratis/arc/reflection", "ParameterDescriptor", true)
-	var http, actions, queryActions, validator tsImport
+	imports := queryImports{symbols: symbols}
+	imports.base = symbols.add("@cratis/arc/queries", baseName, true)
+	imports.descriptor = symbols.add("@cratis/arc/reflection", "ParameterDescriptor", true)
 	if preference != "" {
-		http = imports.add("@cratis/arc/queries", "QueryHttpMethod", true)
-	}
-	declared := map[string]FieldDescriptor{}
-	for _, field := range model.Fields {
-		declared[field.Name] = field
-	}
-	sortFields := append([]string(nil), query.SortFields...)
-	sort.Strings(sortFields)
-	for index, name := range sortFields {
-		field, ok := declared[name]
-		if !ok || !field.Sortable || index > 0 && name == sortFields[index-1] {
-			return view, fmt.Errorf("sorting requires unique declared sortable result-wire fields: %q", name)
-		}
-		switch field.Type.Kind {
-		case "string", "number", "boolean", "enum":
-			if field.Type.Nullable {
-				return view, fmt.Errorf("unsupported nullable sortable result field %q", name)
-			}
-		default:
-			return view, fmt.Errorf("unsupported sortable result field %q", name)
-		}
-		property := name
-		if !tsName(name) {
-			property = tsQuote(name)
-		}
-		if strings.HasPrefix(name, "_") || name == "constructor" || name == "prototype" || name == "query" {
-			return view, fmt.Errorf("sorting helper member collision %q", name)
-		}
-		if view.Enumerable {
-			view.SortFields = append(view.SortFields, tsQuerySort{property, tsQuote(name), "_field" + strconv.Itoa(index)})
-		}
+		imports.http = symbols.add("@cratis/arc/queries", "QueryHttpMethod", true)
 	}
 	if len(view.SortFields) > 0 {
-		actions = imports.add("@cratis/arc/queries", "SortingActions", true)
-		actionsName := "SortingActionsForQuery"
-		if view.Observable {
-			actionsName = "SortingActionsForObservableQuery"
-		}
-		queryActions = imports.add("@cratis/arc/queries", actionsName, true)
+		imports.addSorting(view.Observable)
 	}
 	// Hook imports must be registered before the shared type/constructor planner
 	// resolves aliases, including collisions with locally named result models.
-	hookImports := queryHookImports(view, imports)
+	imports.hooks = queryHookImports(view, symbols)
+	return imports
+}
+
+func (imports *queryImports) addSorting(observable bool) {
+	imports.actions = imports.symbols.add("@cratis/arc/queries", "SortingActions", true)
+	actionsName := "SortingActionsForQuery"
+	if observable {
+		actionsName = "SortingActionsForObservableQuery"
+	}
+	imports.queryActions = imports.symbols.add("@cratis/arc/queries", actionsName, true)
+}
+
+func (imports queryImports) apply(view *tsQuery, preference string, lines []string) {
+	aliases := imports.symbols.aliases
+	view.Imports, view.Base, view.Descriptor = lines, aliases[imports.base], aliases[imports.descriptor]
+	view.Actions, view.QueryActions = aliases[imports.actions], aliases[imports.queryActions]
+	view.Validator = aliases[imports.validator]
+	if preference != "" {
+		view.HTTP = aliases[imports.http] + "." + preference
+	}
+}
+
+func (imports queryImports) renderHooks(view tsQuery) []string {
+	if view.Observable {
+		return observableQueryHooks(view, imports.hooks, imports.symbols)
+	}
+	return queryHooks(view, imports.hooks, imports.symbols)
+}
+
+func planQueryParameters(view *tsQuery, query QueryDescriptor) ([]string, error) {
 	required := []string{}
 	for _, field := range query.Parameters {
-		// Arc 22.48.2 UrlHelpers interpolates keys into a RegExp without
-		// escaping. Even literal snapshot routes pass through that helper.
-		if strings.ContainsAny(field.Name, `\.^$*+?()[]{}|`) {
-			return view, fmt.Errorf("query parameter %q is incompatible with Arc 22.48.2 route parameter helper", field.Name)
-		}
-		if queryReserved(field.Name) || view.Observable && observableQueryReserved(field.Name) {
-			return view, fmt.Errorf("parameter %q collides with query runtime", field.Name)
-		}
-		if len(field.Rules) > 0 && field.Type.Nullable && !field.Required {
-			view.EmptyAsMissing = append(view.EmptyAsMissing, tsQuote(field.Name))
-		}
-		for _, rule := range field.Rules {
-			line, err := queryRule(field, rule)
-			if err != nil {
-				return view, err
-			}
-			view.Rules = append(view.Rules, line)
-		}
-		if field.HasDefault {
-			if err := validateQueryDefault(field); err != nil {
-				return view, err
-			}
-		}
-		switch field.Type.Kind {
-		case "string", "number", "boolean", "Guid", "Date", "DateOnly", "TimeOnly", "TimeSpan", "enum":
-		case "array":
-			if field.Type.Element == nil || field.Type.Element.Kind == "model" || field.Type.Element.Kind == "record" {
-				return view, fmt.Errorf("unsupported query parameter collection")
-			}
-		default:
-			return view, fmt.Errorf("unsupported query parameter wire kind %q", field.Type.Kind)
+		if err := planQueryParameter(view, field); err != nil {
+			return nil, err
 		}
 		if field.Required {
 			required = append(required, tsQuote(field.Name))
 		}
 	}
 	if query.PortableRules != (len(view.Rules) > 0) {
-		return view, fmt.Errorf("query portable rule metadata disagrees with parameter rules")
+		return nil, fmt.Errorf("query portable rule metadata disagrees with parameter rules")
 	}
-	if len(view.Rules) > 0 {
-		validator = imports.add("@cratis/arc/queries", "QueryValidator", true)
+	return required, nil
+}
+
+func planQueryParameter(view *tsQuery, field FieldDescriptor) error {
+	// Arc 22.48.2 UrlHelpers interpolates keys into a RegExp without
+	// escaping. Even literal snapshot routes pass through that helper.
+	if strings.ContainsAny(field.Name, `\.^$*+?()[]{}|`) {
+		return fmt.Errorf("query parameter %q is incompatible with Arc 22.48.2 route parameter helper", field.Name)
 	}
+	if view.parameterReserved(field.Name) {
+		return fmt.Errorf("parameter %q collides with query runtime", field.Name)
+	}
+	if err := appendQueryRules(view, field); err != nil {
+		return err
+	}
+	if field.HasDefault {
+		if err := validateQueryDefault(field); err != nil {
+			return err
+		}
+	}
+	return validateQueryParameterType(field.Type)
+}
+
+func (view tsQuery) parameterReserved(name string) bool {
+	return queryReserved(name) || view.Observable && observableQueryReserved(name)
+}
+
+func appendQueryRules(view *tsQuery, field FieldDescriptor) error {
+	if len(field.Rules) == 0 {
+		return nil
+	}
+	if field.Type.Nullable && !field.Required {
+		view.EmptyAsMissing = append(view.EmptyAsMissing, tsQuote(field.Name))
+	}
+	for _, rule := range field.Rules {
+		line, err := queryRule(field, rule)
+		if err != nil {
+			return err
+		}
+		view.Rules = append(view.Rules, line)
+	}
+	return nil
+}
+
+func validateQueryParameterType(wire WireType) error {
+	switch wire.Kind {
+	case "string", "number", "boolean", "Guid", "Date", "DateOnly", "TimeOnly", "TimeSpan", "enum":
+		return nil
+	case "array":
+		if !queryParameterElementSupported(wire.Element) {
+			return fmt.Errorf("unsupported query parameter collection")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported query parameter wire kind %q", wire.Kind)
+	}
+}
+
+func queryParameterElementSupported(element *WireType) bool {
+	if element == nil {
+		return false
+	}
+	return element.Kind != "model" && element.Kind != "record"
+}
+
+func planQueryWireTypes(query QueryDescriptor, file string, models queryModels, imports *tsImports) (tsModel, error) {
 	key := "query:" + query.Declaration.Identity()
 	localPaths := map[string]string{}
-	for key, value := range paths {
+	for key, value := range models.paths {
 		localPaths[key] = value
 	}
 	localPaths[key] = file
 	fields := append([]FieldDescriptor(nil), query.Parameters...)
 	fields = append(fields, FieldDescriptor{Name: "__arcResult", Type: query.Result})
-	if view.Observable && view.Enumerable {
+	if query.Delivery == "observable" && query.Result.Kind == "array" {
 		fields = append(fields, FieldDescriptor{Name: "__arcItem", Type: *query.Result.Element})
 	}
-	planned, err := planModelUsingImports(TypeDescriptor{Key: key, Name: metadata.TypeName{Name: view.Name}, Kind: "model", Fields: fields}, nodes, localPaths, imports, false)
-	if err != nil {
-		return view, err
-	}
-	view.Imports, view.Base, view.Descriptor = planned.Imports, imports.aliases[base], imports.aliases[descriptor]
-	view.Actions, view.QueryActions = imports.aliases[actions], imports.aliases[queryActions]
-	view.Validator = imports.aliases[validator]
-	if preference != "" {
-		view.HTTP = imports.aliases[http] + "." + preference
-	}
-	response := planned.Properties[len(query.Parameters)]
+	return planModelUsingImports(TypeDescriptor{Key: key, Name: metadata.TypeName{Name: query.Declaration.Name}, Kind: "model", Fields: fields}, models.nodes, localPaths, imports, false)
+}
+
+func applyQueryProperties(view *tsQuery, parameters []FieldDescriptor, properties []tsProperty, required []string) {
+	response := properties[len(parameters)]
 	view.Data, view.Constructor = response.Type, response.Constructor
-	if view.Observable && view.Enumerable {
-		view.Item = planned.Properties[len(query.Parameters)+1].Type
+	if view.observableCollection() {
+		view.Item = properties[len(parameters)+1].Type
 	}
-	for index, property := range planned.Properties[:len(query.Parameters)] {
-		optional := ""
-		if !query.Parameters[index].Required {
-			optional = "?"
-		}
-		view.Parameters = append(view.Parameters, tsQueryParameter{property, tsQuote(query.Parameters[index].Name), optional})
+	for index, property := range properties[:len(parameters)] {
+		view.Parameters = append(view.Parameters, newQueryParameter(parameters[index], property))
 	}
 	view.Required = "[" + strings.Join(required, ", ") + "]"
 	if len(view.Parameters) > 0 {
 		view.ParametersName = view.Name + "Parameters"
 	}
-	if view.Observable {
-		view.Hooks = observableQueryHooks(view, hookImports, imports)
-	} else {
-		view.Hooks = queryHooks(view, hookImports, imports)
+}
+
+func newQueryParameter(field FieldDescriptor, property tsProperty) tsQueryParameter {
+	optional := ""
+	if !field.Required {
+		optional = "?"
 	}
-	return view, nil
+	return tsQueryParameter{property, tsQuote(field.Name), optional}
 }
 
 // queryRule admits only the snapshot string family with paired server/client
@@ -418,13 +702,13 @@ func queryRule(field FieldDescriptor, rule validation.RuleDescriptor) (string, e
 	if field.Type.Kind != "string" {
 		return "", fmt.Errorf("query parameter %q: rules require paired client semantics for scalar strings", field.Name)
 	}
-	if field.QueryRules == nil || field.QueryRules.GoKind != "string" || field.QueryRules.CustomCodec || field.QueryRules.PointerDepth > 1 {
+	if !supportsQueryStringRules(field.QueryRules) {
 		return "", fmt.Errorf("query parameter %q: portable rules require proven Go string representation without custom codecs", field.Name)
 	}
-	if field.Binding != nil && (field.Binding.Reader != "builtin" || field.Binding.PreservePresence || !field.Binding.EmptyAsMissing || !field.Binding.NullAsMissing) {
+	if !supportsQueryRuleBinding(field.Binding) {
 		return "", fmt.Errorf("query parameter %q: portable rules require builtin empty/null-as-missing binding", field.Name)
 	}
-	if field.HasDefault || !field.Required && !field.Type.Nullable {
+	if !usesClientQueryRuleValue(field) {
 		return "", fmt.Errorf("query parameter %q: portable rules require required or nullable strings without server defaults", field.Name)
 	}
 	switch rule.Name {
@@ -433,6 +717,24 @@ func queryRule(field FieldDescriptor, rule validation.RuleDescriptor) (string, e
 		return "", fmt.Errorf("query parameter %q: unsupported client portable rule %q", field.Name, rule.Name)
 	}
 	return commandRule(field, rule)
+}
+
+func supportsQueryStringRules(rules *QueryRuleRepresentation) bool {
+	if rules == nil {
+		return false
+	}
+	return rules.GoKind == "string" && !rules.CustomCodec && rules.PointerDepth <= 1
+}
+
+func supportsQueryRuleBinding(binding *QueryBinding) bool {
+	if binding == nil {
+		return true
+	}
+	return binding.Reader == "builtin" && !binding.PreservePresence && binding.EmptyAsMissing && binding.NullAsMissing
+}
+
+func usesClientQueryRuleValue(field FieldDescriptor) bool {
+	return !field.HasDefault && (field.Required || field.Type.Nullable)
 }
 
 func tsQuoteList(values []string) string {
@@ -506,7 +808,7 @@ func validateQueryDefault(field FieldDescriptor) error {
 		}
 	case "number":
 		value, err := strconv.ParseFloat(field.Default, 64)
-		if err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && math.Abs(value) <= 9007199254740991 {
+		if err == nil && math.Abs(value) <= 9007199254740991 {
 			return nil
 		}
 	}
