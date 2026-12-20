@@ -176,22 +176,34 @@ func (i *Integration) preflight(value EventValue) error {
 	if !ok {
 		return ErrNotRegistered
 	}
-	if value.explicit && strings.TrimSpace(string(e.Source)) == "" {
+	if !validEntryMetadata(e, value.explicit) {
 		return ErrInvalid
-	}
-	if e.Subject != nil && strings.TrimSpace(*e.Subject) == "" {
-		return ErrInvalid
-	}
-	if e.Occurred != nil && (e.Occurred.Year() < 1 || e.Occurred.Year() > 9999) {
-		return ErrInvalid
-	}
-	for _, tag := range e.NamedTags {
-		if strings.TrimSpace(tag.Name) == "" {
-			return ErrInvalid
-		}
 	}
 	return d.Validate(e.Event)
 }
+
+func validEntryMetadata(e Entry, explicit bool) bool {
+	if explicit && strings.TrimSpace(string(e.Source)) == "" {
+		return false
+	}
+	if e.Subject != nil && strings.TrimSpace(*e.Subject) == "" {
+		return false
+	}
+	if !validOccurrence(e.Occurred) {
+		return false
+	}
+	for _, tag := range e.NamedTags {
+		if strings.TrimSpace(tag.Name) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func validOccurrence(occurred *time.Time) bool {
+	return occurred == nil || (occurred.Year() >= 1 && occurred.Year() <= 9999)
+}
+
 func (i *Integration) admit(_ context.Context, _ *commands.Invocation, value any) (commands.ReturnClassification, error) {
 	switch value := value.(type) {
 	case AggregateCommitResult:
@@ -199,23 +211,38 @@ func (i *Integration) admit(_ context.Context, _ *commands.Invocation, value any
 	case EventValue:
 		return commands.ServerConsumedReturn, i.preflight(value)
 	case EventBatch:
-		for _, event := range value.values {
-			if err := i.preflight(event); err != nil {
-				return commands.ServerConsumedReturn, err
-			}
-		}
-		for _, scope := range value.scopes {
-			if err := validateScope(scope); err != nil {
-				return commands.ServerConsumedReturn, err
-			}
-		}
-		if err := i.admitSchedules(value); err != nil {
-			return commands.ServerConsumedReturn, err
-		}
-		return commands.ServerConsumedReturn, nil
+		return commands.ServerConsumedReturn, i.admitBatch(value)
 	default:
 		return commands.ServerConsumedReturn, i.preflight(EventValue{entry: Entry{Event: value}})
 	}
+}
+
+func (i *Integration) admitBatch(batch EventBatch) error {
+	if err := i.preflightEventValues(batch.values); err != nil {
+		return err
+	}
+	if err := validateScopes(batch.scopes); err != nil {
+		return err
+	}
+	return i.admitSchedules(batch)
+}
+
+func (i *Integration) preflightEventValues(values []EventValue) error {
+	for _, event := range values {
+		if err := i.preflight(event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateScopes(scopes []LabeledScope) error {
+	for _, scope := range scopes {
+		if err := validateScope(scope); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // admitSchedules refuses what cannot commit: a schedule with no event to commit it with, and a key twice.
@@ -239,7 +266,7 @@ func (i *Integration) admitSchedules(batch EventBatch) error {
 	return nil
 }
 func validateScope(scope LabeledScope) error {
-	if strings.TrimSpace(scope.Label) == "" || (scope.Filter.Source != "" && string(scope.Filter.Source) != scope.Label) || scope.Expectation.Kind > ProviderResolved {
+	if !validScopeLabel(scope) || scope.Expectation.Kind > ProviderResolved {
 		return ErrInvalid
 	}
 	if scope.Expectation.Kind == UpperBound && scope.Expectation.Position >= ^uint64(0)-2 {
@@ -250,6 +277,11 @@ func validateScope(scope LabeledScope) error {
 	}
 	return nil
 }
+
+func validScopeLabel(scope LabeledScope) bool {
+	return strings.TrimSpace(scope.Label) != "" && (scope.Filter.Source == "" || string(scope.Filter.Source) == scope.Label)
+}
+
 func (i *Integration) CanHandle(_ commands.CommandContext, value any) bool {
 	switch value.(type) {
 	case EventValue, EventBatch, Subject, AggregateCommitResult:
@@ -279,48 +311,61 @@ func (i *Integration) Handle(ctx context.Context, inv *commands.Invocation, valu
 	if err != nil {
 		return success, err
 	}
-	target := frame.source
-	if response, present := inv.CommandContext().Response(); present {
-		if id, semantic := i.semantic(response); semantic {
-			target = id
-		}
-	}
-	batch := EventBatch{}
-	switch value := value.(type) {
-	case EventValue:
-		batch.values = []EventValue{value}
-	case EventBatch:
-		batch = value
-	default:
-		batch = Events(value)
-	}
-	enrollment := Batch{Scopes: cloneScopes(batch.scopes)}
-	for _, value := range batch.values {
-		entry := cloneEntry(value.entry)
-		if !value.explicit {
-			entry.Source = target
-		}
-		if entry.Route == (Route{}) {
-			entry.Route = frame.options.Route
-		}
-		entry.Subject = resolveSubject(entry.Subject, frame.options.Subject, inv.CommandContext())
-		enrollment.Entries = append(enrollment.Entries, entry)
-	}
-	for _, schedule := range batch.schedules {
-		entry := cloneEntry(schedule.entry)
-		if !schedule.explicit {
-			entry.Source = target
-		}
-		if entry.Route == (Route{}) {
-			entry.Route = frame.options.Route
-		}
-		entry.Subject = resolveSubject(entry.Subject, frame.options.Subject, inv.CommandContext())
-		enrollment.Schedules = append(enrollment.Schedules, ScheduledEntry{Key: schedule.key, Due: schedule.due, Entry: entry})
-	}
+	target := i.responseEventSource(inv, frame)
+	batch := responseEvents(value)
+	enrollment := frame.enrollment(inv, target, batch)
 	if err := i.stage(ctx, inv, enrollment); err != nil {
 		return success, err
 	}
 	return success, nil
+}
+
+func (i *Integration) responseEventSource(inv *commands.Invocation, frame *commandFrame) EventSourceID {
+	target := frame.source
+	response, present := inv.CommandContext().Response()
+	if !present {
+		return target
+	}
+	if id, semantic := i.semantic(response); semantic {
+		return id
+	}
+	return target
+}
+
+func responseEvents(value any) EventBatch {
+	switch value := value.(type) {
+	case EventValue:
+		return EventBatch{values: []EventValue{value}}
+	case EventBatch:
+		return value
+	default:
+		return Events(value)
+	}
+}
+
+func (frame *commandFrame) enrollment(inv *commands.Invocation, target EventSourceID, batch EventBatch) Batch {
+	enrollment := Batch{Scopes: cloneScopes(batch.scopes)}
+	for _, value := range batch.values {
+		entry := frame.responseEntry(inv, target, value.entry, value.explicit)
+		enrollment.Entries = append(enrollment.Entries, entry)
+	}
+	for _, schedule := range batch.schedules {
+		entry := frame.responseEntry(inv, target, schedule.entry, schedule.explicit)
+		enrollment.Schedules = append(enrollment.Schedules, ScheduledEntry{Key: schedule.key, Due: schedule.due, Entry: entry})
+	}
+	return enrollment
+}
+
+func (frame *commandFrame) responseEntry(inv *commands.Invocation, target EventSourceID, value Entry, explicit bool) Entry {
+	entry := cloneEntry(value)
+	if !explicit {
+		entry.Source = target
+	}
+	if entry.Route == (Route{}) {
+		entry.Route = frame.options.Route
+	}
+	entry.Subject = resolveSubject(entry.Subject, frame.options.Subject, inv.CommandContext())
+	return entry
 }
 
 func resolveSubject(explicit *string, configured func(any) *string, command commands.CommandContext) *string {
