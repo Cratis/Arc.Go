@@ -57,10 +57,15 @@ type ReactorCommands struct {
 }
 
 func NewReactorCommands(options ReactorCommandOptions) (*ReactorCommands, error) {
-	if options.Store == "" || options.Principal == nil || (options.Replay != LiveOnly && options.Replay != IncludeReplay) {
+	if options.Store == "" || options.Principal == nil {
 		return nil, ErrInvalid
 	}
-	return &ReactorCommands{options: options, principal: *options.Principal}, nil
+	switch options.Replay {
+	case LiveOnly, IncludeReplay:
+		return &ReactorCommands{options: options, principal: *options.Principal}, nil
+	default:
+		return nil, ErrInvalid
+	}
 }
 
 // Bind is one-time wiring. Start Arc admission before observers can deliver work.
@@ -97,25 +102,12 @@ func (e *CommandFailure) Unwrap() error { return e.Cause }
 // event store. A delivery in a branch, which Chronicle makes only to reactors that opted in for
 // the branch's name, runs its commands in the branch (see EnterBranch), so they append to it.
 func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values ...any) error {
-	if r == nil || ctx == nil || delivery.Coordinates.Store != r.options.Store || delivery.Coordinates.Namespace == "" || delivery.Correlation == (correlation.ID{}) || delivery.ID == "" {
-		return ErrMismatch
-	}
-	if err := ctx.Err(); err != nil {
+	if stop, err := r.stopDelivery(ctx, delivery); stop {
 		return err
 	}
-	if delivery.Replay && r.options.Replay == LiveOnly {
-		return nil
-	}
-	production := ProductionNamespaceOf(delivery.Coordinates.Namespace)
-	tenant, err := tenancy.ParseID(string(production))
-	if err != nil {
+	tenant, ok, err := r.deliveryTenant(delivery.Coordinates.Namespace)
+	if !ok {
 		return err
-	}
-	if r.options.Tenant != nil {
-		tenant, err = r.options.Tenant(production)
-		if err != nil {
-			return err
-		}
 	}
 	r.mu.RLock()
 	pipeline := r.pipeline
@@ -129,9 +121,49 @@ func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values
 			return err
 		}
 	}
+	ctx, ok, err = r.deliveryContext(ctx, declared, tenant, delivery)
+	if !ok {
+		return err
+	}
+	return executeDelivery(ctx, pipeline, delivery.ID, values)
+}
+
+func (r *ReactorCommands) stopDelivery(ctx context.Context, delivery Delivery) (bool, error) {
+	if r == nil || ctx == nil {
+		return true, ErrMismatch
+	}
+	if delivery.Coordinates.Store != r.options.Store || delivery.Coordinates.Namespace == "" {
+		return true, ErrMismatch
+	}
+	if delivery.Correlation == (correlation.ID{}) || delivery.ID == "" {
+		return true, ErrMismatch
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	return delivery.Replay && r.options.Replay == LiveOnly, nil
+}
+
+func (r *ReactorCommands) deliveryTenant(namespace Namespace) (tenancy.ID, bool, error) {
+	production := ProductionNamespaceOf(namespace)
+	tenant, err := tenancy.ParseID(string(production))
+	if err != nil {
+		return tenant, false, err
+	}
+	if r.options.Tenant != nil {
+		tenant, err = r.options.Tenant(production)
+		if err != nil {
+			return tenant, false, err
+		}
+	}
+	return tenant, true, nil
+}
+
+func (r *ReactorCommands) deliveryContext(ctx context.Context, declared *rehearsals.Set, tenant tenancy.ID, delivery Delivery) (context.Context, bool, error) {
 	if IsBranchNamespace(delivery.Coordinates.Namespace) {
+		var err error
 		if ctx, err = EnterBranch(ctx, declared, delivery.Coordinates.Namespace); err != nil {
-			return err
+			return ctx, false, err
 		}
 	} else {
 		ctx = EnterRehearsalOf(ctx, declared, delivery.Coordinates.Namespace)
@@ -142,10 +174,14 @@ func (r *ReactorCommands) Execute(ctx context.Context, delivery Delivery, values
 	expected := delivery.Coordinates
 	expected.Sequence = ""
 	ctx = WithMetadata(ctx, Metadata{Causes: delivery.Causes, Expected: &expected})
+	return ctx, true, nil
+}
+
+func executeDelivery(ctx context.Context, pipeline commands.Pipeline, deliveryID string, values []any) error {
 	for _, value := range values {
 		result, err := pipeline.Execute(ctx, value)
 		if err != nil || !result.IsSuccess() {
-			return &CommandFailure{DeliveryID: delivery.ID, Result: result, Cause: err}
+			return &CommandFailure{DeliveryID: deliveryID, Result: result, Cause: err}
 		}
 	}
 	return nil
