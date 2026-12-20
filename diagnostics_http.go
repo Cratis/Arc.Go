@@ -10,6 +10,7 @@ import (
 	"github.com/cratis/arc.go/commands"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
 	"github.com/cratis/arc.go/internal/websockettransport"
+	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/observability"
 	"github.com/cratis/arc.go/queries"
 )
@@ -30,28 +31,50 @@ func (a *Application) beginHTTPDiagnostics(r *http.Request) (*http.Request, *htt
 	if !matched {
 		return r, nil
 	}
-	operation, transport, phase := observability.Command, observability.Unknown, observability.Completed
-	var source any = admittedCommands{a}
+	var attempt *boundary.Attempt
+	var known bool
 	if e.Method == "POST" {
-		if _, known := a.commands.Lookup(e.Identity); !known {
-			return r, nil
-		}
-		if e.ValidateOnly {
-			operation = observability.Validate
-		}
+		attempt, known = a.beginCommandHTTPAttempt(r, e)
 	} else {
-		q, known := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
-		if !known {
-			return r, nil
-		}
-		source, operation, transport = admittedQueries{a}, observability.Query, observability.SnapshotTransport
-		if r.Method != "HEAD" && q.Descriptor().Observable && (acceptsSSE(r) || websockettransport.IsUpgrade(r)) {
-			transport, phase = observability.ObservableTransport, observability.Opening
-		}
+		attempt, known = a.beginQueryHTTPAttempt(r, e)
 	}
-	_, attempt := boundary.Begin(r.Context(), source, operation, e.Identity, transport, phase)
+	if !known {
+		return r, nil
+	}
 	diagnostic := &httpDiagnostics{attempt: attempt, outcome: observability.Error}
 	return r.WithContext(context.WithValue(r.Context(), httpDiagnosticsKey{}, diagnostic)), diagnostic
+}
+
+func (a *Application) beginCommandHTTPAttempt(r *http.Request, e metadata.Endpoint) (*boundary.Attempt, bool) {
+	if _, known := a.commands.Lookup(e.Identity); !known {
+		return nil, false
+	}
+	operation := observability.Command
+	if e.ValidateOnly {
+		operation = observability.Validate
+	}
+	_, attempt := boundary.Begin(r.Context(), admittedCommands{a}, operation, e.Identity, observability.Unknown, observability.Completed)
+	return attempt, true
+}
+
+func (a *Application) beginQueryHTTPAttempt(r *http.Request, e metadata.Endpoint) (*boundary.Attempt, bool) {
+	q, known := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
+	if !known {
+		return nil, false
+	}
+	transport, phase := observability.SnapshotTransport, observability.Completed
+	if isObservableDiagnosticsRequest(r, q) {
+		transport, phase = observability.ObservableTransport, observability.Opening
+	}
+	_, attempt := boundary.Begin(r.Context(), admittedQueries{a}, observability.Query, e.Identity, transport, phase)
+	return attempt, true
+}
+
+func isObservableDiagnosticsRequest(r *http.Request, q queries.Registration) bool {
+	if r.Method == "HEAD" || !q.Descriptor().Observable {
+		return false
+	}
+	return acceptsSSE(r) || websockettransport.IsUpgrade(r)
 }
 
 func (d *httpDiagnostics) finish(ctx context.Context) {
