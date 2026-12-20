@@ -17,6 +17,10 @@ func (s *declarationDiagnostics) reportQuery(f diagnosticFunction) {
 		return
 	}
 	reportAuthorizationConflict(f.decl.Doc, s.report)
+	s.reportQueryResults(f, modelType)
+}
+
+func (s *declarationDiagnostics) reportQueryResults(f diagnosticFunction, modelType types.Type) {
 	output, validResults := diagnosticOutput(f.sig)
 	if output == nil {
 		if f.d.query {
@@ -28,11 +32,17 @@ func (s *declarationDiagnostics) reportQuery(f diagnosticFunction) {
 }
 
 func (s *declarationDiagnostics) queryModelType(f diagnosticFunction) types.Type {
-	hasModelDirective := f.d.query && f.d.model != ""
-	if f.receiver != nil || !hasModelDirective {
+	if f.receiver != nil {
 		return f.receiver
 	}
-	if object := s.pass.Pkg.Scope().Lookup(f.d.model); object != nil {
+	if !f.d.query || f.d.model == "" {
+		return nil
+	}
+	return s.lookupQueryModel(f.d.model)
+}
+
+func (s *declarationDiagnostics) lookupQueryModel(name string) types.Type {
+	if object := s.pass.Pkg.Scope().Lookup(name); object != nil {
 		return types.Unalias(object.Type())
 	}
 	return nil
@@ -75,7 +85,11 @@ func diagnosticQueryConvention(decl *ast.FuncDecl) bool {
 	if _, pointer := receiver.Type.(*ast.StarExpr); pointer {
 		return false
 	}
-	return len(receiver.Names) == 0 || len(receiver.Names) == 1 && receiver.Names[0].Name == "_"
+	return hasImplicitQueryReceiverName(receiver.Names)
+}
+
+func hasImplicitQueryReceiverName(names []*ast.Ident) bool {
+	return len(names) == 0 || len(names) == 1 && names[0].Name == "_"
 }
 
 func diagnosticOutput(sig *types.Signature) (types.Type, bool) {
