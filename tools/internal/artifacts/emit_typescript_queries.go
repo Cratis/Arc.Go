@@ -108,7 +108,8 @@ func (exports queryExports) reserve(file, owner string, names ...string) error {
 }
 
 func (exports queryExports) reserveModels(models queryModels) error {
-	for _, node := range models.nodes {
+	for _, key := range sortedKeys(models.nodes) {
+		node := models.nodes[key]
 		names := []string{node.Name.Name}
 		if node.Flags {
 			names = append(names, "all"+node.Name.Name)
