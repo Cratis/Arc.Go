@@ -44,36 +44,49 @@ func (p *Policy) AcceptLanguage(lines []string) (string, string) {
 }
 
 func (p *Policy) readPreferences(lines []string) []preference {
-	size := max(len(lines)-1, 0)
-	for _, line := range lines {
-		if len(line) > maxHeaderBytes-size {
-			return nil
-		}
-		size += len(line)
+	if !acceptLanguageFits(lines) {
+		return nil
 	}
 	entries := make(map[string]preference)
-	for i, item := range strings.SplitN(strings.Join(lines, ","), ",", maxHeaderEntries+1) {
-		if i >= maxHeaderEntries {
-			break
+	items := strings.SplitN(strings.Join(lines, ","), ",", maxHeaderEntries+1)
+	for i, item := range items[:min(len(items), maxHeaderEntries)] {
+		tag, weight := parsePreference(item)
+		if tag == "" || weight < 0 {
+			continue
 		}
-		tag, parameter, hasWeight := strings.Cut(item, ";")
-		tag = strings.Trim(tag, " \t")
-		if tag != "*" {
-			tag = Base(tag)
+		if previous, exists := entries[tag]; exists && previous.weight >= weight {
+			continue
 		}
-		weight := 1000
-		if hasWeight {
-			weight = Quality(strings.Trim(parameter, " \t"))
-		}
-		if previous, exists := entries[tag]; tag != "" && weight >= 0 && (!exists || weight > previous.weight) {
-			entries[tag] = preference{tag: tag, alias: p.aliases.resolve(tag), weight: weight, index: i}
-		}
+		entries[tag] = preference{tag: tag, alias: p.aliases.resolve(tag), weight: weight, index: i}
 	}
 	ranges := slices.Collect(maps.Values(entries))
 	slices.SortFunc(ranges, func(a, b preference) int {
 		return cmp.Or(cmp.Compare(b.weight, a.weight), cmp.Compare(a.index, b.index))
 	})
 	return ranges
+}
+
+func acceptLanguageFits(lines []string) bool {
+	size := max(len(lines)-1, 0)
+	for _, line := range lines {
+		if len(line) > maxHeaderBytes-size {
+			return false
+		}
+		size += len(line)
+	}
+	return true
+}
+
+func parsePreference(item string) (string, int) {
+	tag, parameter, hasWeight := strings.Cut(item, ";")
+	tag = strings.Trim(tag, " \t")
+	if tag != "*" {
+		tag = Base(tag)
+	}
+	if !hasWeight {
+		return tag, 1000
+	}
+	return tag, Quality(strings.Trim(parameter, " \t"))
 }
 
 func isEligible(ranges []preference, tag string) bool {
@@ -102,18 +115,39 @@ func prefixLength(prefix, tag string) int {
 
 // Quality parses an RFC 9110 q parameter into thousandths, or returns -1.
 func Quality(parameter string) int {
-	if len(parameter) < 3 || parameter[0] != 'q' && parameter[0] != 'Q' || parameter[1] != '=' {
+	if !hasQualityPrefix(parameter) {
 		return -1
 	}
 	whole, fraction, _ := strings.Cut(parameter[2:], ".")
-	if (whole != "0" && whole != "1") || len(fraction) > 3 {
+	if !validQualityDigits(whole, fraction) {
 		return -1
-	}
-	for _, digit := range fraction {
-		if digit < '0' || digit > '9' || whole == "1" && digit != '0' {
-			return -1
-		}
 	}
 	value, _ := strconv.Atoi(fraction + strings.Repeat("0", 3-len(fraction)))
 	return int(whole[0]-'0')*1000 + value
+}
+
+func hasQualityPrefix(parameter string) bool {
+	if len(parameter) < 3 {
+		return false
+	}
+	return parameter[:2] == "q=" || parameter[:2] == "Q="
+}
+
+func validQualityDigits(whole, fraction string) bool {
+	if len(fraction) > 3 {
+		return false
+	}
+	switch whole {
+	case "1":
+		return strings.Trim(fraction, "0") == ""
+	case "0":
+		for _, digit := range fraction {
+			if digit < '0' || digit > '9' {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
