@@ -205,24 +205,34 @@ func validateResponseFieldAssertions(assertions map[string]map[string]ResponseFi
 
 func validateArtifactResponseFields(identity string, fields map[string]ResponseField) error {
 	for _, path := range sortedKeys(fields) {
-		if err := validateResponseField(identity, path, fields[path]); err != nil {
+		ref := responseFieldReference{identity: identity, path: path}
+		if err := ref.validate(fields[path]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateResponseField(identity, path string, field ResponseField) error {
-	if identity == "" || path == "" || responseFieldAssertionCount(field) != 1 {
-		return fmt.Errorf("responseFields %s.%s requires exactly one absent/type/schema declaration", identity, path)
+type responseFieldReference struct {
+	identity string
+	path     string
+}
+
+func (ref responseFieldReference) validate(field ResponseField) error {
+	if !ref.complete() || responseFieldAssertionCount(field) != 1 {
+		return fmt.Errorf("responseFields %s.%s requires exactly one absent/type/schema declaration", ref.identity, ref.path)
 	}
 	if len(field.Schema) == 0 {
 		return nil
 	}
 	if err := validateSchemaAssertion(field.Schema); err != nil {
-		return fmt.Errorf("responseFields %s.%s: %w", identity, path, err)
+		return fmt.Errorf("responseFields %s.%s: %w", ref.identity, ref.path, err)
 	}
 	return nil
+}
+
+func (ref responseFieldReference) complete() bool {
+	return ref.identity != "" && ref.path != ""
 }
 
 func responseFieldAssertionCount(field ResponseField) int {
