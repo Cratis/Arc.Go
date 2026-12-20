@@ -47,62 +47,120 @@ func MicrosoftIdentityPlatform(options MicrosoftIdentityOptions) (Handler, error
 			return Result{}, err
 		}
 		if !options.TrustForwardedIdentityHeaders {
-			if options.Logger != nil {
-				for name := range r.Header {
-					if strings.EqualFold(name, "x-ms-client-principal") || strings.EqualFold(name, "x-ms-client-principal-id") || strings.EqualFold(name, "x-ms-client-principal-name") {
-						if untrustedForwardedIdentityReported.CompareAndSwap(false, true) {
-							options.Logger.WarnContext(ctx, "Forwarded identity headers (x-ms-client-principal*) were ignored because this host does not trust them; the request is anonymous. Opt in with MicrosoftIdentityOptions.TrustForwardedIdentityHeaders only behind an isolating, credential-validating ingress. Reported once per process.")
-						}
-						break
-					}
-				}
+			// Without a logger, untrusted requests never inspect header names.
+			if options.Logger != nil && shouldWarnUntrustedMicrosoftIdentity(r.Header) {
+				// Report configuration guidance, not any part of the
+				// caller-supplied identity.
+				options.Logger.WarnContext(ctx, "Forwarded identity headers (x-ms-client-principal*) were ignored because this host does not trust them; the request is anonymous. Opt in with MicrosoftIdentityOptions.TrustForwardedIdentityHeaders only behind an isolating, credential-validating ingress. Reported once per process.")
 			}
 			return Anonymous(), nil
 		}
-		names := []string{"x-ms-client-principal-id", "x-ms-client-principal-name", "x-ms-client-principal"}
-		values := make([]string, 3)
-		for i, name := range names {
-			var entries []string
-			for key, v := range r.Header {
-				if strings.EqualFold(key, name) {
-					entries = append(entries, v...)
-				}
-			}
-			if len(entries) == 0 {
-				return Anonymous(), nil
-			}
-			if len(entries) != 1 {
-				return Failed("ambiguous forwarded identity"), nil
-			}
-			values[i] = entries[0]
-		}
-		invalid := func() (Result, error) { return Failed("invalid forwarded identity"), nil }
-		if len(values[2]) > base64.StdEncoding.EncodedLen(options.MaxPrincipalBytes) {
-			return invalid()
-		}
-		decoded, err := base64.StdEncoding.DecodeString(values[2])
-		if err != nil || len(decoded) > options.MaxPrincipalBytes {
-			return invalid()
-		}
-		var principal *identity.ClientPrincipal
-		if err := json.Unmarshal(decoded, &principal); err != nil || principal == nil {
-			return invalid()
-		}
-		claims := []identity.Claim{}
-		const subject = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
-		for _, claim := range principal.Claims {
-			if claim.Type == subject || claim.Type == "sub" || strings.EqualFold(claim.Type, MicrosoftIdentityProviderClaim) {
-				continue
-			}
-			claims = append(claims, identity.Claim(claim))
-		}
-		claims = append(claims, identity.Claim{Type: "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name", Value: principal.UserDetails}, identity.Claim{Type: subject, Value: values[0]}, identity.Claim{Type: "sub", Value: values[0]})
-		if strings.TrimSpace(principal.IdentityProvider) != "" {
-			claims = append(claims, identity.Claim{Type: MicrosoftIdentityProviderClaim, Value: principal.IdentityProvider})
-		}
-		for _, role := range principal.UserRoles {
-			claims = append(claims, identity.Claim{Type: "http://schemas.microsoft.com/ws/2008/06/identity/claims/role", Value: role})
-		}
-		return Authenticated(identity.NewPrincipal(identity.PrincipalData{ID: values[0], Name: principal.UserDetails, AuthenticationType: "MicrosoftIdentityPlatformAuthenticationHandler", Roles: principal.UserRoles, Claims: claims}))
+		return authenticateMicrosoftIdentity(r.Header, options.MaxPrincipalBytes)
 	}), nil
+}
+
+func shouldWarnUntrustedMicrosoftIdentity(header http.Header) bool {
+	for name := range header {
+		if isMicrosoftIdentityHeader(name) {
+			return untrustedForwardedIdentityReported.CompareAndSwap(false, true)
+		}
+	}
+	return false
+}
+
+func isMicrosoftIdentityHeader(name string) bool {
+	return strings.EqualFold(name, "x-ms-client-principal") || strings.EqualFold(name, "x-ms-client-principal-id") || strings.EqualFold(name, "x-ms-client-principal-name")
+}
+
+func authenticateMicrosoftIdentity(header http.Header, maxPrincipalBytes int) (Result, error) {
+	forwarded, result, ok := readMicrosoftIdentityHeaders(header)
+	if !ok {
+		return result, nil
+	}
+	principal, ok := decodeMicrosoftClientPrincipal(forwarded.encodedPrincipal, maxPrincipalBytes)
+	if !ok {
+		return Failed("invalid forwarded identity"), nil
+	}
+	claims := microsoftIdentityClaims(principal, forwarded.id)
+	return Authenticated(identity.NewPrincipal(identity.PrincipalData{
+		ID:                 forwarded.id,
+		Name:               principal.UserDetails,
+		AuthenticationType: "MicrosoftIdentityPlatformAuthenticationHandler",
+		Roles:              principal.UserRoles,
+		Claims:             claims,
+	}))
+}
+
+type microsoftIdentityHeaders struct {
+	id, encodedPrincipal string
+}
+
+func readMicrosoftIdentityHeaders(header http.Header) (microsoftIdentityHeaders, Result, bool) {
+	// The name header is required, but the display name comes from the principal.
+	names := [...]string{"x-ms-client-principal-id", "x-ms-client-principal-name", "x-ms-client-principal"}
+	var values [len(names)]string
+	for i, name := range names {
+		entries := microsoftIdentityHeaderEntries(header, name)
+		if len(entries) == 0 {
+			return microsoftIdentityHeaders{}, Anonymous(), false
+		}
+		if len(entries) != 1 {
+			return microsoftIdentityHeaders{}, Failed("ambiguous forwarded identity"), false
+		}
+		values[i] = entries[0]
+	}
+	return microsoftIdentityHeaders{id: values[0], encodedPrincipal: values[2]}, Result{}, true
+}
+
+func microsoftIdentityHeaderEntries(header http.Header, name string) []string {
+	var entries []string
+	for key, v := range header {
+		if strings.EqualFold(key, name) {
+			entries = append(entries, v...)
+		}
+	}
+	return entries
+}
+
+func decodeMicrosoftClientPrincipal(value string, maxPrincipalBytes int) (*identity.ClientPrincipal, bool) {
+	if len(value) > base64.StdEncoding.EncodedLen(maxPrincipalBytes) {
+		return nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(decoded) > maxPrincipalBytes {
+		return nil, false
+	}
+	var principal *identity.ClientPrincipal
+	if err := json.Unmarshal(decoded, &principal); err != nil || principal == nil {
+		return nil, false
+	}
+	return principal, true
+}
+
+const microsoftSubjectClaim = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
+
+func microsoftIdentityClaims(principal *identity.ClientPrincipal, id string) []identity.Claim {
+	claims := []identity.Claim{}
+	for _, claim := range principal.Claims {
+		if isReservedMicrosoftIdentityClaim(claim.Type) {
+			continue
+		}
+		claims = append(claims, identity.Claim(claim))
+	}
+	claims = append(claims,
+		identity.Claim{Type: "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name", Value: principal.UserDetails},
+		identity.Claim{Type: microsoftSubjectClaim, Value: id},
+		identity.Claim{Type: "sub", Value: id},
+	)
+	if strings.TrimSpace(principal.IdentityProvider) != "" {
+		claims = append(claims, identity.Claim{Type: MicrosoftIdentityProviderClaim, Value: principal.IdentityProvider})
+	}
+	for _, role := range principal.UserRoles {
+		claims = append(claims, identity.Claim{Type: "http://schemas.microsoft.com/ws/2008/06/identity/claims/role", Value: role})
+	}
+	return claims
+}
+
+func isReservedMicrosoftIdentityClaim(claimType string) bool {
+	return claimType == microsoftSubjectClaim || claimType == "sub" || strings.EqualFold(claimType, MicrosoftIdentityProviderClaim)
 }
