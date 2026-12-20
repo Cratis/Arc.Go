@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"go/types"
 
-	"github.com/cratis/arc-go/internal/modelshape"
+	"github.com/cratis/arc.go/internal/modelshape"
 )
 
 // validateObservableGoIdentity admits an observable collection element whose
