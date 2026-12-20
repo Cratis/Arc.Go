@@ -42,12 +42,8 @@ func readServiceBindingsConfig(path string) (*serviceBindingsConfig, error) {
 		return nil, err
 	}
 	// Reject duplicate object members as well as unknown fields and trailing data.
-	scanner := json.NewDecoder(bytes.NewReader(data))
-	if err := uniqueJSONValue(scanner); err != nil {
-		return nil, fmt.Errorf("bindings configuration: %w", err)
-	}
-	if _, err := scanner.Token(); err != io.EOF {
-		return nil, fmt.Errorf("trailing bindings configuration")
+	if err := scanServiceBindingsJSON(data); err != nil {
+		return nil, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -55,46 +51,106 @@ func readServiceBindingsConfig(path string) (*serviceBindingsConfig, error) {
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("bindings configuration: %w", err)
 	}
-	if cfg.FormatVersion != 1 {
-		return nil, fmt.Errorf("unsupported bindings configuration format %d", cfg.FormatVersion)
-	}
-	if cfg.Package == "" {
-		return nil, fmt.Errorf("bindings configuration requires one explicit package import path")
-	}
-	if cfg.Duplicates != "" && cfg.Duplicates != "reject" && cfg.Duplicates != "keepExisting" {
-		return nil, fmt.Errorf("unknown bindings duplicate policy %q", cfg.Duplicates)
-	}
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(data, &members); err != nil {
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	if err := validateServiceBindingsMembers(data); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func scanServiceBindingsJSON(data []byte) error {
+	scanner := json.NewDecoder(bytes.NewReader(data))
+	if err := uniqueJSONValue(scanner); err != nil {
+		return fmt.Errorf("bindings configuration: %w", err)
+	}
+	if _, err := scanner.Token(); err != io.EOF {
+		return fmt.Errorf("trailing bindings configuration")
+	}
+	return nil
+}
+
+func (cfg *serviceBindingsConfig) validate() error {
+	if cfg.FormatVersion != 1 {
+		return fmt.Errorf("unsupported bindings configuration format %d", cfg.FormatVersion)
+	}
+	if cfg.Package == "" {
+		return fmt.Errorf("bindings configuration requires one explicit package import path")
+	}
+	switch cfg.Duplicates {
+	case "", "reject", "keepExisting":
+		return nil
+	default:
+		return fmt.Errorf("unknown bindings duplicate policy %q", cfg.Duplicates)
+	}
+}
+
+func validateServiceBindingsMembers(data []byte) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return err
+	}
+	if err := validateServiceBindingsMemberNames(members); err != nil {
+		return err
+	}
+	for _, field := range []string{"interfaces", "existing"} {
+		raw, present := members[field]
+		if !present {
+			continue
+		}
+		if err := validateServiceBindingsEntries(field, raw); err != nil {
+			return err
+		}
+	}
+	if value, present := members["constructors"]; present && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		return fmt.Errorf("constructors must be omitted or an array, not null")
+	}
+	return nil
+}
+
+func validateServiceBindingsMemberNames(members map[string]json.RawMessage) error {
 	for name := range members {
 		switch name {
 		case "formatVersion", "package", "constructors", "matchIFoo", "interfaces", "existing", "duplicates", "requireAllDependencies":
 		default:
-			return nil, fmt.Errorf("unknown bindings configuration member %q", name)
+			return fmt.Errorf("unknown bindings configuration member %q", name)
 		}
 	}
-	for _, field := range []string{"interfaces", "existing"} {
-		if raw, present := members[field]; present {
-			var entries []map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &entries); err != nil {
-				return nil, err
-			}
-			for _, entry := range entries {
-				for name := range entry {
-					valid := field == "interfaces" && (name == "service" || name == "implementation") || field == "existing" && (name == "key" || name == "lifetime")
-					if !valid {
-						return nil, fmt.Errorf("unknown bindings %s member %q", field, name)
-					}
-				}
-			}
+	return nil
+}
+
+func validateServiceBindingsEntries(field string, raw json.RawMessage) error {
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := validateServiceBindingsEntry(field, entry); err != nil {
+			return err
 		}
 	}
-	if value, present := members["constructors"]; present && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-		return nil, fmt.Errorf("constructors must be omitted or an array, not null")
+	return nil
+}
+
+func validateServiceBindingsEntry(field string, entry map[string]json.RawMessage) error {
+	for name := range entry {
+		if !isServiceBindingsEntryMember(field, name) {
+			return fmt.Errorf("unknown bindings %s member %q", field, name)
+		}
 	}
-	return &cfg, nil
+	return nil
+}
+
+func isServiceBindingsEntryMember(field, name string) bool {
+	switch field {
+	case "interfaces":
+		return name == "service" || name == "implementation"
+	case "existing":
+		return name == "key" || name == "lifetime"
+	default:
+		return false
+	}
 }
 
 func uniqueJSONValue(d *json.Decoder) error {
@@ -109,15 +165,9 @@ func uniqueJSONValue(d *json.Decoder) error {
 	seen := map[string]bool{}
 	for d.More() {
 		if delimiter == '{' {
-			key, err := d.Token()
-			if err != nil {
+			if err := uniqueJSONMember(d, seen); err != nil {
 				return err
 			}
-			name, ok := key.(string)
-			if !ok || seen[name] {
-				return fmt.Errorf("duplicate or invalid JSON member %q", name)
-			}
-			seen[name] = true
 		}
 		if err := uniqueJSONValue(d); err != nil {
 			return err
@@ -125,6 +175,19 @@ func uniqueJSONValue(d *json.Decoder) error {
 	}
 	_, err = d.Token()
 	return err
+}
+
+func uniqueJSONMember(d *json.Decoder, seen map[string]bool) error {
+	key, err := d.Token()
+	if err != nil {
+		return err
+	}
+	name, ok := key.(string)
+	if !ok || seen[name] {
+		return fmt.Errorf("duplicate or invalid JSON member %q", name)
+	}
+	seen[name] = true
+	return nil
 }
 
 // References are exact local Name or import/path.Name, optionally prefixed '*'.
