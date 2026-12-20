@@ -4,7 +4,6 @@
 package artifacts
 
 import (
-	"errors"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -42,35 +41,48 @@ type policy struct {
 	constructor *constructor
 }
 
-const (
-	validateSignature  = "Validate(context.Context, T) ([]validation.Result, error)"
-	authorizeSignature = "Authorize(context.Context, authorization.Context) (authorization.Decision, error)"
-)
-
 // addRegisteredType records an arc:validator or arc:policy on a type
 // declaration. The zero value of the struct is registered as a shared instance,
 // by value when the value method set satisfies the contract, otherwise by pointer.
 func (a *analysis) addRegisteredType(ts *ast.TypeSpec, d directives) error {
 	pkg := a.pkg
-	named, ok := pkg.TypesInfo.Defs[ts.Name].Type().(*types.Named)
-	if !ok || ts.Assign.IsValid() || named.TypeParams().Len() > 0 {
+	named := definedRegistrationType(pkg.TypesInfo.Defs[ts.Name].Type(), ts.Assign)
+	if named == nil {
 		return diagnostic(pkg, ts.Pos(), "arc:%s requires a defined nongeneric struct type", d.kind)
 	}
 	if _, ok := named.Underlying().(*types.Struct); !ok {
 		return diagnostic(pkg, ts.Pos(), "arc:%s requires a struct type; use a constructor function for other types", d.kind)
 	}
-	value := types.Type(named)
-	model, err := a.contract(d.kind, value)
-	if err != nil {
-		value = types.NewPointer(named)
-		if pointerModel, pointerErr := a.contract(d.kind, value); pointerErr == nil {
-			model, err = pointerModel, nil
-		}
-	}
+	model, value, err := sharedRegistrationContract(d.kind, named)
 	if err != nil {
 		return diagnostic(pkg, ts.Pos(), "%s %s", named.Obj().Name(), err.Error())
 	}
-	return a.record(d, ts.Name.Name, ts.Pos(), model, value, nil)
+	source := registrationSource{directives: d, declaration: ts.Name.Name, pos: ts.Pos()}
+	return a.record(source, model, value, nil)
+}
+
+func definedRegistrationType(t types.Type, alias token.Pos) *types.Named {
+	named, ok := t.(*types.Named)
+	if !ok || alias.IsValid() {
+		return nil
+	}
+	if named.TypeParams().Len() > 0 {
+		return nil
+	}
+	return named
+}
+
+func sharedRegistrationContract(kind string, named *types.Named) (model, value types.Type, err error) {
+	model, err = registrationContract(kind, named)
+	if err == nil {
+		return model, named, nil
+	}
+	pointer := types.NewPointer(named)
+	pointerModel, pointerErr := registrationContract(kind, pointer)
+	if pointerErr == nil {
+		return pointerModel, pointer, nil
+	}
+	return nil, nil, err
 }
 
 // addConstructor records an arc:validator or arc:policy on a package-level
@@ -85,157 +97,101 @@ func (a *analysis) addConstructor(decl *ast.FuncDecl, d directives) error {
 	if sig.Variadic() || sig.TypeParams().Len() > 0 {
 		return diagnostic(pkg, decl.Pos(), "variadic or generic arc:%s constructors are unsupported", d.kind)
 	}
-	results := sig.Results()
-	errorType := types.Universe.Lookup("error").Type()
 	c := &constructor{fn: fn, call: method{decl: decl}}
+	if !c.readResults(sig.Results()) {
+		return diagnostic(pkg, decl.Pos(), "arc:%s constructor must return T or (T, error)", d.kind)
+	}
+	if !c.readParameters(sig.Params()) {
+		return diagnostic(pkg, decl.Pos(), "duplicate infrastructure parameter context")
+	}
+	model, err := registrationContract(d.kind, c.result)
+	if err != nil {
+		return diagnostic(pkg, decl.Pos(), "%s result %s", decl.Name.Name, err.Error())
+	}
+	source := registrationSource{directives: d, declaration: decl.Name.Name, pos: decl.Pos()}
+	return a.record(source, model, nil, c)
+}
+
+func (c *constructor) readResults(results *types.Tuple) bool {
+	errorType := types.Universe.Lookup("error").Type()
 	switch {
 	case results.Len() == 1 && !types.Identical(results.At(0).Type(), errorType):
 		c.result = results.At(0).Type()
 	case results.Len() == 2 && types.Identical(results.At(1).Type(), errorType):
 		c.result, c.returnsError = results.At(0).Type(), true
 	default:
-		return diagnostic(pkg, decl.Pos(), "arc:%s constructor must return T or (T, error)", d.kind)
+		return false
 	}
+	return true
+}
+
+func (c *constructor) readParameters(params *types.Tuple) bool {
 	hasContext := false
-	for i := range sig.Params().Len() {
-		t := sig.Params().At(i).Type()
+	for i := range params.Len() {
+		t := params.At(i).Type()
 		role := "dependency"
 		if namedType(t, "context", "Context") {
 			if hasContext {
-				return diagnostic(pkg, decl.Pos(), "duplicate infrastructure parameter context")
+				return false
 			}
 			role, hasContext = "context", true
 		}
 		c.call.params = append(c.call.params, parameter{typ: t, kind: role})
 	}
-	model, err := a.contract(d.kind, c.result)
-	if err != nil {
-		return diagnostic(pkg, decl.Pos(), "%s result %s", decl.Name.Name, err.Error())
-	}
-	return a.record(d, decl.Name.Name, decl.Pos(), model, nil, c)
+	return true
 }
 
-func (a *analysis) record(d directives, declaration string, pos token.Pos, model, value types.Type, c *constructor) error {
+type registrationSource struct {
+	directives  directives
+	declaration string
+	pos         token.Pos
+}
+
+func (a *analysis) record(source registrationSource, model, value types.Type, c *constructor) error {
+	d := source.directives
 	if d.kind == "policy" {
-		a.policies = append(a.policies, policy{name: d.name, declaration: declaration, pos: pos, anonymous: d.evaluatesAnonymous, value: value, constructor: c})
+		a.policies = append(a.policies, policy{name: d.name, declaration: source.declaration, pos: source.pos, anonymous: d.evaluatesAnonymous, value: value, constructor: c})
 		return nil
 	}
-	if err := a.validatedModel(pos, model); err != nil {
+	if err := a.validatedModel(source.pos, model); err != nil {
 		return err
 	}
-	a.validators = append(a.validators, validator{name: declaration, pos: pos, model: model, concept: d.concept, value: value, constructor: c})
+	a.validators = append(a.validators, validator{name: source.declaration, pos: source.pos, model: model, concept: d.concept, value: value, constructor: c})
 	return nil
-}
-
-// contract returns the validated model for a validator, or nil for a policy,
-// when t's method set satisfies the runtime interface exactly. Lookalike
-// context, validation and authorization types never match.
-func (a *analysis) contract(kind string, t types.Type) (types.Type, error) {
-	name, signature := "Validate", validateSignature
-	if kind == "policy" {
-		name, signature = "Authorize", authorizeSignature
-	}
-	selection := types.NewMethodSet(t).Lookup(nil, name)
-	if selection == nil {
-		return nil, errors.New("must implement " + signature)
-	}
-	sig := selection.Obj().Type().(*types.Signature)
-	params, results := sig.Params(), sig.Results()
-	errorType := types.Universe.Lookup("error").Type()
-	if sig.Variadic() || params.Len() != 2 || results.Len() != 2 || !namedType(params.At(0).Type(), "context", "Context") || !types.Identical(results.At(1).Type(), errorType) {
-		return nil, errors.New("must implement " + signature)
-	}
-	if kind == "policy" {
-		if !namedType(params.At(1).Type(), runtimePath+"/authorization", "Context") || !namedType(results.At(0).Type(), runtimePath+"/authorization", "Decision") {
-			return nil, errors.New("must implement " + signature)
-		}
-		return nil, nil
-	}
-	slice, ok := types.Unalias(results.At(0).Type()).(*types.Slice)
-	if !ok || !namedType(slice.Elem(), runtimePath+"/validation", "Result") {
-		return nil, errors.New("must implement " + signature)
-	}
-	return params.At(1).Type(), nil
-}
-
-// validatedModel rejects models the runtime registry refuses and models the
-// generated adapter cannot name from the declaring package.
-func (a *analysis) validatedModel(pos token.Pos, model types.Type) error {
-	switch types.Unalias(model).Underlying().(type) {
-	case *types.Interface, *types.Signature, *types.Chan:
-		return diagnostic(a.pkg, pos, "arc:validator model %s must be a concrete type, not an interface, function or channel", types.TypeString(model, nil))
-	case *types.Basic:
-		if basic := types.Unalias(model).Underlying().(*types.Basic); basic.Kind() == types.UnsafePointer {
-			return diagnostic(a.pkg, pos, "arc:validator model must not be unsafe.Pointer")
-		}
-	}
-	if !a.nameable(model, map[types.Type]bool{}) {
-		return diagnostic(a.pkg, pos, "arc:validator model %s is not nameable from package %s", types.TypeString(model, nil), a.pkg.Name)
-	}
-	return nil
-}
-
-func (a *analysis) nameable(t types.Type, seen map[types.Type]bool) bool {
-	if seen[t] {
-		return true
-	}
-	seen[t] = true
-	switch t := t.(type) {
-	case *types.Alias:
-		if obj := t.Obj(); obj.Pkg() != nil && obj.Pkg() != a.pkg.Types && !obj.Exported() {
-			return false
-		}
-		for i := range t.TypeArgs().Len() {
-			if !a.nameable(t.TypeArgs().At(i), seen) {
-				return false
-			}
-		}
-		// The emitter names the alias, not its possibly inaccessible target.
-		return true
-	case *types.Named:
-		if obj := t.Obj(); obj.Pkg() != nil && obj.Pkg() != a.pkg.Types && !obj.Exported() {
-			return false
-		}
-		for i := range t.TypeArgs().Len() {
-			if !a.nameable(t.TypeArgs().At(i), seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Pointer:
-		return a.nameable(t.Elem(), seen)
-	case *types.Slice:
-		return a.nameable(t.Elem(), seen)
-	case *types.Array:
-		return a.nameable(t.Elem(), seen)
-	case *types.Map:
-		return a.nameable(t.Key(), seen) && a.nameable(t.Elem(), seen)
-	case *types.Struct:
-		for i := range t.NumFields() {
-			if f := t.Field(i); !f.Exported() && f.Pkg() != a.pkg.Types || !a.nameable(f.Type(), seen) {
-				return false
-			}
-		}
-		return true
-	default:
-		return true
-	}
 }
 
 // checkRegistrationIdentities rejects duplicates the runtime registries would
 // reject at composition, and orders registrations deterministically.
 func (a *analysis) checkRegistrationIdentities() error {
+	if err := a.checkValidatorIdentities(); err != nil {
+		return err
+	}
+	return a.checkPolicyIdentities()
+}
+
+func (a *analysis) checkValidatorIdentities() error {
 	key := func(t types.Type) string { return types.TypeString(t, nil) }
 	sort.SliceStable(a.validators, func(i, j int) bool { return key(a.validators[i].model) < key(a.validators[j].model) })
 	for i, current := range a.validators {
 		// Display names determine emission order, not identity: aliases of the
 		// same type need not be adjacent in that order.
-		for _, previous := range a.validators[:i] {
-			if types.Identical(previous.model, current.model) {
-				return diagnostic(a.pkg, current.pos, "duplicate arc:validator for %s; %s already validates it", key(current.model), previous.name)
-			}
+		if previous, duplicate := firstValidatorFor(a.validators[:i], current.model); duplicate {
+			return diagnostic(a.pkg, current.pos, "duplicate arc:validator for %s; %s already validates it", key(current.model), previous.name)
 		}
 	}
+	return nil
+}
+
+func firstValidatorFor(ordered []validator, model types.Type) (validator, bool) {
+	for _, previous := range ordered {
+		if types.Identical(previous.model, model) {
+			return previous, true
+		}
+	}
+	return validator{}, false
+}
+
+func (a *analysis) checkPolicyIdentities() error {
 	sort.SliceStable(a.policies, func(i, j int) bool { return a.policies[i].name < a.policies[j].name })
 	for i := 1; i < len(a.policies); i++ {
 		if a.policies[i-1].name == a.policies[i].name {
