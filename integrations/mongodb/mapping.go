@@ -35,12 +35,14 @@ type discovery struct {
 	active map[reflect.Type]bool
 }
 
+const maxCodecDepth = 64
+
 func (d *discovery) discover(t reflect.Type, depth int) (*codec, error) {
-	if t == nil || depth > 64 || d.active[t] || hasBSONCodec(t) {
+	if !d.canDiscover(t, depth) {
 		return nil, ErrUnsupportedModel
 	}
 	if c := d.codecs[t]; c != nil {
-		if depth+c.height > 64 {
+		if depth+c.height > maxCodecDepth {
 			return nil, ErrUnsupportedModel
 		}
 		return c, nil
@@ -51,71 +53,114 @@ func (d *discovery) discover(t reflect.Type, depth int) (*codec, error) {
 	d.active[t] = true
 	defer delete(d.active, t)
 	c := &codec{typeOf: t}
+	if err := d.discoverShape(c, depth); err != nil {
+		return nil, err
+	}
+	c.measureHeight()
+	d.codecs[t] = c
+	return c, nil
+}
+
+func (d *discovery) canDiscover(t reflect.Type, depth int) bool {
+	if t == nil || depth > maxCodecDepth {
+		return false
+	}
+	return !d.active[t] && !hasBSONCodec(t)
+}
+
+func (d *discovery) discoverShape(c *codec, depth int) error {
+	t := c.typeOf
 	if t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
 		var err error
 		c.element, err = d.discover(t.Elem(), depth+1)
-		if err != nil {
-			return nil, err
+		return err
+	}
+	r, recognized, err := concepts.Underlying(t)
+	if err != nil {
+		return ErrUnsupportedModel
+	}
+	if recognized {
+		c.representation = r
+		return nil
+	}
+	if t == reflect.TypeFor[time.Time]() {
+		return nil
+	}
+	return d.discoverNative(c, depth)
+}
+
+func (d *discovery) discoverNative(c *codec, depth int) error {
+	t := c.typeOf
+	if hasCustomCodec(t) {
+		return ErrUnsupportedModel
+	}
+	switch t.Kind() {
+	case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32,
+		reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return nil
+	case reflect.Struct:
+		return d.discoverFields(c, depth)
+	default:
+		return ErrUnsupportedModel
+	}
+}
+
+func (d *discovery) discoverFields(c *codec, depth int) error {
+	t := c.typeOf
+	if t.Name() == "" || t.NumField() == 0 {
+		return ErrUnsupportedModel
+	}
+	jsonNames, bsonNames := map[string]bool{}, map[string]bool{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		mapped, jsonOmit, ok := mappedField(f, i)
+		if !ok || mapped.conflicts(jsonNames, bsonNames, jsonOmit) {
+			return ErrUnsupportedModel
 		}
-	} else {
-		r, recognized, err := concepts.Underlying(t)
+		jsonNames[mapped.jsonName], bsonNames[mapped.name] = true, true
+		fc, err := d.discover(f.Type, depth+1)
 		if err != nil {
-			return nil, ErrUnsupportedModel
+			return err
 		}
-		if recognized {
-			c.representation = r
-		} else if t != reflect.TypeFor[time.Time]() {
-			if hasCustomCodec(t) {
-				return nil, ErrUnsupportedModel
-			}
-			switch t.Kind() {
-			case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32,
-				reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-				reflect.Float32, reflect.Float64:
-			case reflect.Struct:
-				if t.Name() == "" || t.NumField() == 0 {
-					return nil, ErrUnsupportedModel
-				}
-				jsonNames, bsonNames := map[string]bool{}, map[string]bool{}
-				for i := 0; i < t.NumField(); i++ {
-					f := t.Field(i)
-					if !f.IsExported() || f.Anonymous {
-						return nil, ErrUnsupportedModel
-					}
-					jsonName, jsonOmit, ok := fieldTag(f.Tag.Get("json"))
-					if !ok {
-						return nil, ErrUnsupportedModel
-					}
-					name, omit := jsonName, jsonOmit
-					if tag, exists := f.Tag.Lookup("bson"); exists {
-						name, omit, ok = fieldTag(tag)
-						if !ok {
-							return nil, ErrUnsupportedModel
-						}
-					}
-					if jsonNames[jsonName] || bsonNames[name] || (name == "_id" && (omit || jsonOmit)) {
-						return nil, ErrUnsupportedModel
-					}
-					jsonNames[jsonName], bsonNames[name] = true, true
-					fc, err := d.discover(f.Type, depth+1)
-					if err != nil {
-						return nil, err
-					}
-					c.fields = append(c.fields, field{i, jsonName, name, omit, fc})
-				}
-			default:
-				return nil, ErrUnsupportedModel
-			}
+		mapped.codec = fc
+		c.fields = append(c.fields, mapped)
+	}
+	return nil
+}
+
+func mappedField(f reflect.StructField, index int) (mapped field, jsonOmit, ok bool) {
+	if !f.IsExported() || f.Anonymous {
+		return field{}, false, false
+	}
+	jsonName, jsonOmit, ok := fieldTag(f.Tag.Get("json"))
+	if !ok {
+		return field{}, false, false
+	}
+	name, omit := jsonName, jsonOmit
+	if tag, exists := f.Tag.Lookup("bson"); exists {
+		name, omit, ok = fieldTag(tag)
+		if !ok {
+			return field{}, false, false
 		}
 	}
+	return field{index: index, jsonName: jsonName, name: name, omit: omit}, jsonOmit, true
+}
+
+func (f field) conflicts(jsonNames, bsonNames map[string]bool, jsonOmit bool) bool {
+	if jsonNames[f.jsonName] || bsonNames[f.name] {
+		return true
+	}
+	return f.name == "_id" && (f.omit || jsonOmit)
+}
+
+func (c *codec) measureHeight() {
 	if c.element != nil {
 		c.height = c.element.height + 1
 	}
 	for _, field := range c.fields {
 		c.height = max(c.height, field.codec.height+1)
 	}
-	d.codecs[t] = c
-	return c, nil
 }
 
 func fieldTag(tag string) (string, bool, bool) {
