@@ -64,7 +64,10 @@ func (r *Registry) commandNamespace() string {
 
 // RegisterCommand accepts only valid immutable registrations and exact ownership.
 func (r *Registry) RegisterCommand(value Registration) error {
-	if r == nil || value.commandType == nil || !value.adapter.valid {
+	if r == nil {
+		return ErrInvalidRegistration
+	}
+	if value.commandType == nil || !value.adapter.valid {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
@@ -106,11 +109,12 @@ func (v BuildView) ContainsCommandType(typ reflect.Type) bool {
 // freezing the registry. Pointer and value types are distinct; nil receivers and
 // nil types return false. Like registration, access requires a single owner.
 func (r *Registry) ContainsCommandType(typ reflect.Type) bool {
-	if r != nil && typ != nil {
-		for _, entry := range r.registrations {
-			if entry.commandType == typ {
-				return true
-			}
+	if r == nil || typ == nil {
+		return false
+	}
+	for _, entry := range r.registrations {
+		if entry.commandType == typ {
+			return true
 		}
 	}
 	return false
@@ -142,81 +146,160 @@ func (r *Registry) Build(options PipelineOptions) (Pipeline, error) {
 	if r.frozen {
 		return nil, ErrFrozen
 	}
-	if options.Operations.CompensationTimeout < 0 {
+	if err := r.checkOperationOptions(options.Operations); err != nil {
+		return nil, err
+	}
+	if !validRuntimeOptions(options) {
 		return nil, ErrInvalidRegistration
+	}
+	catalog := resolveDependencyCatalog(&options)
+	if err := r.checkBuildDeclarations(&options, catalog); err != nil {
+		return nil, err
+	}
+	if err := r.runBuildChecks(); err != nil {
+		return nil, err
+	}
+	options.Logger = logging.Sanitize(options.Logger)
+	p := r.buildPipeline(options)
+	if options.Diagnostics != nil {
+		p.registerDiagnostics()
+	}
+	r.frozen = true
+	return p, nil
+}
+
+func (r *Registry) checkOperationOptions(options OperationOptions) error {
+	if options.CompensationTimeout < 0 {
+		return ErrInvalidRegistration
 	}
 	for _, registration := range r.registrations {
 		if registration.operations && !operationScopesCompatible(r.participants, r.terminal) {
-			return nil, ErrInvalidOperation
+			return ErrInvalidOperation
 		}
 	}
-	if options.CleanupTimeout < 0 || (options.OpenResources != nil && options.ScopeFactory != nil) || (options.ScopeFactory != nil && nilValue(options.ScopeFactory)) || (options.Membership != nil && nilValue(options.Membership)) {
-		return nil, ErrInvalidRegistration
+	return nil
+}
+
+func validRuntimeOptions(options PipelineOptions) bool {
+	if options.CleanupTimeout < 0 {
+		return false
 	}
+	if options.OpenResources != nil && options.ScopeFactory != nil {
+		return false
+	}
+	if options.ScopeFactory != nil && nilValue(options.ScopeFactory) {
+		return false
+	}
+	return options.Membership == nil || !nilValue(options.Membership)
+}
+
+func resolveDependencyCatalog(options *PipelineOptions) di.Catalog {
 	catalog := options.DependencyCatalog
-	if options.ScopeFactory != nil {
-		options.OpenResources = execution.ResourcesFrom(options.ScopeFactory)
-		if catalog == nil {
-			catalog, _ = options.ScopeFactory.(di.Catalog)
-		}
+	if options.ScopeFactory == nil {
+		return catalog
 	}
-	checkKeys := func(keys []di.Key) error {
-		for _, key := range keys {
-			if key.Type() == nil || nilValue(catalog) || !catalog.Contains(key) {
-				return ErrInvalidRegistration
-			}
-		}
-		return nil
+	options.OpenResources = execution.ResourcesFrom(options.ScopeFactory)
+	if catalog == nil {
+		catalog, _ = options.ScopeFactory.(di.Catalog)
 	}
+	return catalog
+}
+
+func (r *Registry) checkBuildDeclarations(options *PipelineOptions, catalog di.Catalog) error {
+	if err := r.checkBuildDependencies(options, catalog); err != nil {
+		return err
+	}
+	if err := r.configureAuthorization(options); err != nil {
+		return err
+	}
+	if err := options.Authorization.CheckDependencies(r.Catalog(), catalog); err != nil {
+		return err
+	}
+	// Reuse metadata's existing route/collision rules; no second route algorithm.
+	_, err := metadata.Resolve(r.Catalog(), metadata.DefaultOptions())
+	return err
+}
+
+func (r *Registry) checkBuildDependencies(options *PipelineOptions, catalog di.Catalog) error {
 	if err := options.Validation.CheckDependencies(catalog); err != nil {
-		return nil, err
+		return err
 	}
 	for _, registration := range r.registrations {
-		if err := checkKeys(registration.dependencies); err != nil {
-			return nil, &RegistrationError{registration.descriptor.Type.Identity(), err}
-		}
-		if !registration.withoutModel {
-			if err := options.Validation.CheckType(registration.commandType); err != nil {
-				return nil, err
-			}
+		if err := checkRegistrationDependencies(options, catalog, registration); err != nil {
+			return err
 		}
 	}
 	for _, keys := range r.extensionKeys() {
-		if err := checkKeys(keys); err != nil {
-			return nil, err
+		if err := checkDependencyKeys(catalog, keys); err != nil {
+			return err
 		}
 	}
-	if options.Authorization == nil {
-		var auth authorization.Registry
-		evaluator, err := auth.Build(r.Catalog(), authorization.Options{})
-		if err != nil {
-			return nil, err
+	return nil
+}
+
+func checkRegistrationDependencies(options *PipelineOptions, catalog di.Catalog, registration Registration) error {
+	if err := checkDependencyKeys(catalog, registration.dependencies); err != nil {
+		return &RegistrationError{registration.descriptor.Type.Identity(), err}
+	}
+	if registration.withoutModel {
+		return nil
+	}
+	return options.Validation.CheckType(registration.commandType)
+}
+
+func checkDependencyKeys(catalog di.Catalog, keys []di.Key) error {
+	for _, key := range keys {
+		if key.Type() == nil {
+			return ErrInvalidRegistration
 		}
-		options.Authorization = evaluator
-	} else if err := options.Authorization.CheckCatalog(r.Catalog()); err != nil {
-		return nil, err
+		if nilValue(catalog) || !catalog.Contains(key) {
+			return ErrInvalidRegistration
+		}
 	}
-	if err := options.Authorization.CheckDependencies(r.Catalog(), catalog); err != nil {
-		return nil, err
+	return nil
+}
+
+func (r *Registry) configureAuthorization(options *PipelineOptions) error {
+	if options.Authorization != nil {
+		return options.Authorization.CheckCatalog(r.Catalog())
 	}
-	// Reuse metadata's existing route/collision rules; no second route algorithm.
-	if _, err := metadata.Resolve(r.Catalog(), metadata.DefaultOptions()); err != nil {
-		return nil, err
+	var auth authorization.Registry
+	evaluator, err := auth.Build(r.Catalog(), authorization.Options{})
+	if err != nil {
+		return err
 	}
+	options.Authorization = evaluator
+	return nil
+}
+
+func (r *Registry) runBuildChecks() error {
 	view := BuildView{commandTypes: make(map[reflect.Type]bool, len(r.registrations))}
 	for _, entry := range r.registrations {
 		view.commandTypes[entry.commandType] = true
 	}
 	if err := r.checkDecisionSupport(); err != nil {
-		return nil, err
+		return err
 	}
 	for _, check := range r.buildChecks {
 		if err := check(view); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	options.Logger = logging.Sanitize(options.Logger)
-	p := &pipeline{options: options, byType: make(map[reflect.Type]Registration), byName: make(map[string]Registration), providers: append([]extension[ContextValuesProvider](nil), r.providers...), keys: append([]extension[KeyResolver](nil), r.keys...), filters: append([]extension[Filter](nil), r.filters...), authFilters: append([]extension[AuthorizationFilter](nil), r.authFilters...), responses: append([]extension[ResponseValueHandler](nil), r.responses...), participants: append([]extension[ExecutionScope](nil), r.participants...)}
+	return nil
+}
+
+func (r *Registry) buildPipeline(options PipelineOptions) *pipeline {
+	p := &pipeline{
+		options:      options,
+		byType:       make(map[reflect.Type]Registration),
+		byName:       make(map[string]Registration),
+		providers:    append([]extension[ContextValuesProvider](nil), r.providers...),
+		keys:         append([]extension[KeyResolver](nil), r.keys...),
+		filters:      append([]extension[Filter](nil), r.filters...),
+		authFilters:  append([]extension[AuthorizationFilter](nil), r.authFilters...),
+		responses:    append([]extension[ResponseValueHandler](nil), r.responses...),
+		participants: append([]extension[ExecutionScope](nil), r.participants...),
+	}
 	p.terminal = append([]extension[DeferredCommitParticipant](nil), r.terminal...)
 	p.admissions = append([]ReturnAdmission(nil), r.admissions...)
 	p.decisionProviders = decisionProviderSet(r.decisionProviders)
@@ -226,33 +309,45 @@ func (r *Registry) Build(options PipelineOptions) (Pipeline, error) {
 		p.operations[typ] = adapter
 	}
 	for _, entry := range r.registrations {
-		if !entry.responseOverride && entry.responseKind == ResponseUnknown {
-			for _, admission := range r.admissions {
-				if admission.claims(entry.adapter.returnType) {
-					entry.responseKind, entry.responseType = ResponseNone, nil
-				}
-			}
-		}
-		if entry.responseKind == ResponseUnknown && r.responsesCannotMatch(entry.adapter.returnType) && entry.adapter.returnType.Kind() != reflect.Interface {
-			entry.responseKind, entry.responseType = ResponseValue, entry.adapter.returnType
-		}
+		entry = r.responseRegistration(entry)
 		p.byType[entry.commandType], p.byName[entry.descriptor.Type.Identity()] = entry, entry
 	}
-	if options.Diagnostics != nil {
-		names := make([]string, 0, len(p.byName))
-		for name := range p.byName {
-			names = append(names, name)
-		}
-		options.Diagnostics.Register(names)
-	}
-	r.frozen = true
-	return p, nil
+	return p
 }
-func (r *Registry) responsesCannotMatch(output reflect.Type) bool {
+
+func (p *pipeline) registerDiagnostics() {
+	names := make([]string, 0, len(p.byName))
+	for name := range p.byName {
+		names = append(names, name)
+	}
+	p.options.Diagnostics.Register(names)
+}
+
+func (r *Registry) responseRegistration(entry Registration) Registration {
+	r.applyResponseAdmissions(&entry)
+	if entry.responseKind != ResponseUnknown || !r.responsesCannotMatch(entry.adapter.returnType) {
+		return entry
+	}
+	if entry.adapter.returnType.Kind() != reflect.Interface {
+		entry.responseKind, entry.responseType = ResponseValue, entry.adapter.returnType
+	}
+	return entry
+}
+
+func (r *Registry) applyResponseAdmissions(entry *Registration) {
+	if entry.responseOverride || entry.responseKind != ResponseUnknown {
+		return
+	}
 	for _, admission := range r.admissions {
-		if len(admission.Types) == 0 || admission.claims(output) {
-			return false
+		if admission.claims(entry.adapter.returnType) {
+			entry.responseKind, entry.responseType = ResponseNone, nil
 		}
+	}
+}
+
+func (r *Registry) responsesCannotMatch(output reflect.Type) bool {
+	if r.admissionsCanMatch(output) {
+		return false
 	}
 	for _, handler := range r.responses {
 		typ, typed := r.responseTypes[handler.name]
@@ -263,8 +358,20 @@ func (r *Registry) responsesCannotMatch(output reflect.Type) bool {
 	return true
 }
 
+func (r *Registry) admissionsCanMatch(output reflect.Type) bool {
+	for _, admission := range r.admissions {
+		if len(admission.Types) == 0 || admission.claims(output) {
+			return true
+		}
+	}
+	return false
+}
+
 func addExtension[T any](r *Registry, kind, name string, factory Factory[T], keys []di.Key, entries *[]extension[T]) error {
-	if r == nil || factory == nil || !validExtensionName(name) {
+	if r == nil {
+		return ErrInvalidRegistration
+	}
+	if factory == nil || !validExtensionName(name) {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
@@ -294,28 +401,21 @@ func validExtensionName(name string) bool {
 }
 func (r *Registry) extensionKeys() [][]di.Key {
 	var result [][]di.Key
-	for _, e := range r.providers {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.keys {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.filters {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.authFilters {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.responses {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.participants {
-		result = append(result, e.keys)
-	}
-	for _, e := range r.terminal {
-		result = append(result, e.keys)
-	}
+	result = appendExtensionKeys(result, r.providers)
+	result = appendExtensionKeys(result, r.keys)
+	result = appendExtensionKeys(result, r.filters)
+	result = appendExtensionKeys(result, r.authFilters)
+	result = appendExtensionKeys(result, r.responses)
+	result = appendExtensionKeys(result, r.participants)
+	result = appendExtensionKeys(result, r.terminal)
 	for _, e := range r.operations {
+		result = append(result, e.keys)
+	}
+	return result
+}
+
+func appendExtensionKeys[T any](result [][]di.Key, entries []extension[T]) [][]di.Key {
+	for _, e := range entries {
 		result = append(result, e.keys)
 	}
 	return result
