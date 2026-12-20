@@ -87,16 +87,7 @@ func connectionWriteOutcome(connection context.Context, err error) error {
 }
 
 func (a *Application) hubWebSocketEndpoint(w http.ResponseWriter, r *http.Request) {
-	if !a.hubOriginAllowed(r) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	if r.Method == "HEAD" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if !websockettransport.IsUpgrade(r) {
-		w.WriteHeader(http.StatusUpgradeRequired)
+	if !a.admitWebSocketUpgrade(w, r) {
 		return
 	}
 	c, err := a.newWebSocketHub(r)
@@ -109,16 +100,8 @@ func (a *Application) hubWebSocketEndpoint(w http.ResponseWriter, r *http.Reques
 	// may close an unstarted writer during the HTTP handshake. The late socket
 	// binding is used only by Run after acceptance, never by construction/Close.
 	var socket *websockettransport.Connection
-	c.writer, err = a.websocketWriter(c, func(ctx context.Context, body []byte) error { return socket.Write(ctx, body) }, true)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	readerDone := make(chan struct{})
-	c.readerDone = readerDone
-	if err := a.registerHub(c); err != nil {
-		_ = c.writer.Close(c.ctx)
-		w.WriteHeader(hubControlStatus(err))
+	readerDone, reserved := a.reserveWebSocketHub(w, c, func(ctx context.Context, body []byte) error { return socket.Write(ctx, body) })
+	if !reserved {
 		return
 	}
 	defer a.finishWebSocketHub(c)
@@ -128,6 +111,43 @@ func (a *Application) hubWebSocketEndpoint(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer func() { _ = socket.Abort() }()
+	a.runWebSocketHub(c, socket, readerDone)
+}
+
+func (a *Application) admitWebSocketUpgrade(w http.ResponseWriter, r *http.Request) bool {
+	if !a.hubOriginAllowed(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return false
+	}
+	if r.Method == "HEAD" {
+		w.WriteHeader(http.StatusOK)
+		return false
+	}
+	if !websockettransport.IsUpgrade(r) {
+		w.WriteHeader(http.StatusUpgradeRequired)
+		return false
+	}
+	return true
+}
+
+func (a *Application) reserveWebSocketHub(w http.ResponseWriter, c *hubConnection, transport streaming.WriteFrame) (chan struct{}, bool) {
+	writer, err := a.websocketWriter(c, transport, true)
+	c.writer = writer
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil, false
+	}
+	readerDone := make(chan struct{})
+	c.readerDone = readerDone
+	if err := a.registerHub(c); err != nil {
+		_ = c.writer.Close(c.ctx)
+		w.WriteHeader(hubControlStatus(err))
+		return nil, false
+	}
+	return readerDone, true
+}
+
+func (a *Application) runWebSocketHub(c *hubConnection, socket *websockettransport.Connection, readerDone chan struct{}) {
 	if c.ctx.Err() != nil {
 		close(readerDone)
 		return
@@ -181,39 +201,47 @@ func (a *Application) readWebSocket(c *hubConnection, socket *websockettransport
 		if err != nil {
 			return err
 		}
-		switch control.Type {
-		case "Ping":
-			timestamp := control.Timestamp
-			if timestamp == nil {
-				var now int64
-				if err := boundary.Call(c.ctx, func(context.Context) error { now = a.options.Clock().UnixMilli(); return nil }); err != nil {
-					return err
-				}
-				timestamp = &now
-			}
-			if err := a.sendHub(c, nil, streaming.Message{Type: "Pong", Timestamp: timestamp}, false); err != nil {
-				return err
-			}
-		case "Pong":
-		case "Unsubscribe":
-			if err := c.subscriptions.Unsubscribe(control.QueryID, control.Revision); err != nil {
-				return err
-			}
-		case "Subscribe":
-			operation, replaced, worker, err := a.reserveHub(c, streaming.SSEControl{QueryID: control.QueryID, Revision: control.Revision, Request: control.Request})
-			if err != nil {
-				if err := a.sendHub(c, nil, streaming.Message{Type: "Error", QueryID: control.QueryID, Revision: control.Revision, Payload: "Unable to admit observable query subscription."}, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if operation == nil {
-				continue
-			}
-			ctx := hubSubscriptionContext(operation.Context(), c.ctx, UILanguage(c.ctx))
-			// The reader never waits for a performer or source startup. The shared
-			// reservation counts both opening and retired-but-unjoined workers.
-			go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, make(chan int, 1))
+		if err := a.applyWebSocketControl(c, control); err != nil {
+			return err
 		}
 	}
+}
+
+func (a *Application) applyWebSocketControl(c *hubConnection, control streaming.WSControl) error {
+	switch control.Type {
+	case "Ping":
+		return a.replyToWebSocketPing(c, control.Timestamp)
+	case "Pong":
+	case "Unsubscribe":
+		return c.subscriptions.Unsubscribe(control.QueryID, control.Revision)
+	case "Subscribe":
+		return a.subscribeWebSocket(c, control)
+	}
+	return nil
+}
+
+func (a *Application) replyToWebSocketPing(c *hubConnection, timestamp *int64) error {
+	if timestamp == nil {
+		var now int64
+		if err := boundary.Call(c.ctx, func(context.Context) error { now = a.options.Clock().UnixMilli(); return nil }); err != nil {
+			return err
+		}
+		timestamp = &now
+	}
+	return a.sendHub(c, nil, streaming.Message{Type: "Pong", Timestamp: timestamp}, false)
+}
+
+func (a *Application) subscribeWebSocket(c *hubConnection, control streaming.WSControl) error {
+	operation, replaced, worker, err := a.reserveHub(c, streaming.SSEControl{QueryID: control.QueryID, Revision: control.Revision, Request: control.Request})
+	if err != nil {
+		return a.sendHub(c, nil, streaming.Message{Type: "Error", QueryID: control.QueryID, Revision: control.Revision, Payload: "Unable to admit observable query subscription."}, false)
+	}
+	if operation == nil {
+		return nil
+	}
+	ctx := hubSubscriptionContext(operation.Context(), c.ctx, UILanguage(c.ctx))
+	// The reader never waits for a performer or source startup. The shared
+	// reservation counts both opening and retired-but-unjoined workers.
+	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, make(chan int, 1))
+	return nil
 }
