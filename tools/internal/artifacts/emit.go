@@ -37,6 +37,27 @@ type emitter struct {
 }
 
 func emit(a *analysis, services ...*serviceBindingsPlan) ([]byte, error) {
+	e := newEmitter(a)
+	if err := e.emitEnumParsers(); err != nil {
+		return nil, err
+	}
+	var servicePlan *serviceBindingsPlan
+	if len(services) > 0 {
+		servicePlan = services[0]
+	}
+	if !hasArtifactRegistrations(a) && servicePlan == nil {
+		return e.source()
+	}
+	e.collectDependencies()
+	e.emitBindings()
+	if err := e.emitRegisterArtifacts(); err != nil {
+		return nil, err
+	}
+	e.emitServices(servicePlan)
+	return e.source()
+}
+
+func newEmitter(a *analysis) *emitter {
 	e := &emitter{analysis: a, imports: map[string]string{}, names: map[string]bool{}}
 	for _, name := range a.pkg.Types.Scope().Names() {
 		e.names[name] = true
@@ -52,17 +73,26 @@ func emit(a *analysis, services ...*serviceBindingsPlan) ([]byte, error) {
 	e.err = e.unique("arcErr")
 	e.zero = e.unique("arcZero")
 	e.scope = e.unique("arcScope")
-	for _, enum := range a.enums {
-		if enum.d.parse == "int32" {
-			if err := e.emitInt32Enum(enum); err != nil {
-				return nil, diagnostic(a.pkg, enum.pos, "%v", err)
-			}
+	return e
+}
+
+func hasArtifactRegistrations(a *analysis) bool {
+	return len(a.commands)+len(a.models)+len(a.queries)+len(a.validators)+len(a.policies) > 0 || hasDerivedModels(a)
+}
+
+func (e *emitter) emitEnumParsers() error {
+	for _, enum := range e.analysis.enums {
+		if enum.d.parse != "int32" {
+			continue
+		}
+		if err := e.emitInt32Enum(enum); err != nil {
+			return diagnostic(e.analysis.pkg, enum.pos, "%v", err)
 		}
 	}
-	if len(a.commands)+len(a.models)+len(a.queries)+len(a.validators)+len(a.policies) == 0 && !hasDerivedModels(a) && (len(services) == 0 || services[0] == nil) {
-		return e.source()
-	}
-	e.collectDependencies()
+	return nil
+}
+
+func (e *emitter) emitBindings() {
 	e.line("// ArcBindings optionally supplies typed, stage-local dependencies without a container.")
 	e.line("// Nil callbacks use execution.Resolve and declare their exact DI keys at registration.")
 	e.line("// Callbacks are borrowed, may run concurrently, and must not retain the operation scope.")
@@ -78,6 +108,9 @@ func emit(a *analysis, services ...*serviceBindingsPlan) ([]byte, error) {
 		e.line("return %s.Resolve[%s](%s, %s)", e.imp(runtimePath+"/execution"), e.typ(d.typ), e.ctx, e.scope)
 		e.line("}")
 	}
+}
+
+func (e *emitter) emitRegisterArtifacts() error {
 	e.line("// RegisterArtifacts registers this package's artifacts through Arc's public registrars.")
 	e.line("// Supply at most one binding set. Registration activates no business methods or services.")
 	e.line("// Errors stop registration immediately; discard the builder after an error.")
@@ -87,34 +120,62 @@ func emit(a *analysis, services ...*serviceBindingsPlan) ([]byte, error) {
 		e.line("var %s ArcBindings", e.bindings)
 		e.line("if len(%s) == 1 { %s = %s[0] }", e.supplied, e.bindings, e.supplied)
 	}
-	var derivatives []*model
-	for _, models := range [][]*model{a.models, a.exports} {
-		for _, model := range models {
-			if model.d.targetInterface != "" {
-				derivatives = append(derivatives, model)
-			}
+	if err := e.emitDerivedTypes(); err != nil {
+		return err
+	}
+	e.emitArtifactRegistrations()
+	e.emitEndpointExpectations()
+	e.line("return nil\n}")
+	return nil
+}
+
+func (e *emitter) emitDerivedTypes() error {
+	a := e.analysis
+	derivatives := appendDerivedModels(nil, a.models)
+	derivatives = appendDerivedModels(derivatives, a.exports)
+	if len(derivatives) == 0 {
+		return nil
+	}
+	serialization := e.imp(runtimePath + "/serialization")
+	e.line("if %s := %s.RegisterDerivedTypes(", e.err, serialization)
+	for _, model := range derivatives {
+		if err := e.emitDerivedDeclaration(model, serialization); err != nil {
+			return err
 		}
 	}
-	if len(derivatives) > 0 {
-		serialization := e.imp(runtimePath + "/serialization")
-		e.line("if %s := %s.RegisterDerivedTypes(", e.err, serialization)
-		for _, model := range derivatives {
-			object := a.pkg.Types.Scope().Lookup(model.d.targetInterface)
-			if object == nil {
-				return nil, diagnostic(a.pkg, model.pos, "adapter derived interface must be declared in the owning package")
-			}
-			base := object.Type()
-			registered := types.Type(model.typ)
-			if !types.AssignableTo(registered, base) {
-				registered = types.NewPointer(model.typ)
-			}
-			if !types.AssignableTo(registered, base) {
-				return nil, diagnostic(a.pkg, model.pos, "derived model does not implement its declared interface")
-			}
-			e.line("%s.DerivedDeclaration{Default:%t, ID:%q, Base:%s.TypeFor[%s](), Type:%s.TypeFor[%s]()},", serialization, model.d.derivedID == "", model.d.derivedID, e.imp("reflect"), e.typ(base), e.imp("reflect"), e.typ(registered))
+	e.line("); %s != nil { return %s }", e.err, e.err)
+	return nil
+}
+
+func appendDerivedModels(derivatives, models []*model) []*model {
+	for _, model := range models {
+		if model.d.targetInterface != "" {
+			derivatives = append(derivatives, model)
 		}
-		e.line("); %s != nil { return %s }", e.err, e.err)
 	}
+	return derivatives
+}
+
+func (e *emitter) emitDerivedDeclaration(model *model, serialization string) error {
+	pkg := e.analysis.pkg
+	object := pkg.Types.Scope().Lookup(model.d.targetInterface)
+	if object == nil {
+		return diagnostic(pkg, model.pos, "adapter derived interface must be declared in the owning package")
+	}
+	base := object.Type()
+	registered := types.Type(model.typ)
+	if !types.AssignableTo(registered, base) {
+		registered = types.NewPointer(model.typ)
+	}
+	if !types.AssignableTo(registered, base) {
+		return diagnostic(pkg, model.pos, "derived model does not implement its declared interface")
+	}
+	e.line("%s.DerivedDeclaration{Default:%t, ID:%q, Base:%s.TypeFor[%s](), Type:%s.TypeFor[%s]()},", serialization, model.d.derivedID == "", model.d.derivedID, e.imp("reflect"), e.typ(base), e.imp("reflect"), e.typ(registered))
+	return nil
+}
+
+func (e *emitter) emitArtifactRegistrations() {
+	a := e.analysis
 	for _, v := range a.validators {
 		e.emitValidator(v)
 	}
@@ -130,34 +191,44 @@ func emit(a *analysis, services ...*serviceBindingsPlan) ([]byte, error) {
 	for _, q := range a.queries {
 		e.emitQuery(q)
 	}
-	if a.graph != nil && a.graph.verifyEndpoints {
-		identities := map[string]bool{}
-		for _, command := range a.commands {
-			identities[command.descriptor.Declaration.Type.Identity()] = true
-		}
-		for _, query := range a.queries {
-			identities[query.descriptor.Declaration.Identity()] = true
-		}
-		var endpoints []metadata.Endpoint
-		for _, endpoint := range a.graph.Endpoints {
-			if identities[endpoint.Identity] {
-				endpoints = append(endpoints, endpoint)
-			}
-		}
-		if len(endpoints) > 0 {
-			m := e.imp(runtimePath + "/metadata")
-			e.line("if %s := %s.ExpectGeneratedEndpoints(%q, []%s.Endpoint{", e.err, e.builder, a.graph.Profile.Name+":"+a.graph.Fingerprint, m)
-			for _, endpoint := range endpoints {
-				e.line("{Identity:%q, Method:%q, Path:%q, ValidateOnly:%t},", endpoint.Identity, endpoint.Method, endpoint.Path, endpoint.ValidateOnly)
-			}
-			e.line("}); %s != nil { return %s }", e.err, e.err)
+}
+
+func (e *emitter) verifiesEndpoints() bool {
+	return e.analysis.graph != nil && e.analysis.graph.verifyEndpoints
+}
+
+func (e *emitter) emitEndpointExpectations() {
+	if !e.verifiesEndpoints() {
+		return
+	}
+	a := e.analysis
+	endpoints := localEndpoints(a)
+	if len(endpoints) == 0 {
+		return
+	}
+	m := e.imp(runtimePath + "/metadata")
+	e.line("if %s := %s.ExpectGeneratedEndpoints(%q, []%s.Endpoint{", e.err, e.builder, a.graph.Profile.Name+":"+a.graph.Fingerprint, m)
+	for _, endpoint := range endpoints {
+		e.line("{Identity:%q, Method:%q, Path:%q, ValidateOnly:%t},", endpoint.Identity, endpoint.Method, endpoint.Path, endpoint.ValidateOnly)
+	}
+	e.line("}); %s != nil { return %s }", e.err, e.err)
+}
+
+func localEndpoints(a *analysis) []metadata.Endpoint {
+	identities := map[string]bool{}
+	for _, command := range a.commands {
+		identities[command.descriptor.Declaration.Type.Identity()] = true
+	}
+	for _, query := range a.queries {
+		identities[query.descriptor.Declaration.Identity()] = true
+	}
+	var endpoints []metadata.Endpoint
+	for _, endpoint := range a.graph.Endpoints {
+		if identities[endpoint.Identity] {
+			endpoints = append(endpoints, endpoint)
 		}
 	}
-	e.line("return nil\n}")
-	if len(services) > 0 {
-		e.emitServices(services[0])
-	}
-	return e.source()
+	return endpoints
 }
 
 func (e *emitter) source() ([]byte, error) {
@@ -241,33 +312,7 @@ func (e *emitter) typ(t types.Type) string {
 }
 func (e *emitter) line(format string, args ...any) { fmt.Fprintf(&e.body, format+"\n", args...) }
 func (e *emitter) collectDependencies() {
-	all := map[string]types.Type{}
-	collect := func(m method) {
-		for _, p := range m.params {
-			if p.kind == "dependency" {
-				all[types.TypeString(p.typ, nil)] = p.typ
-			}
-		}
-	}
-	for _, c := range e.analysis.commands {
-		collect(c.handle)
-		if c.provide != nil {
-			collect(*c.provide)
-		}
-	}
-	for _, q := range e.analysis.queries {
-		collect(q.call)
-	}
-	for _, v := range e.analysis.validators {
-		if v.constructor != nil {
-			collect(v.constructor.call)
-		}
-	}
-	for _, p := range e.analysis.policies {
-		if p.constructor != nil {
-			collect(p.constructor.call)
-		}
-	}
+	all := dependencyTypes(e.analysis)
 	keys := make([]string, 0, len(all))
 	for key := range all {
 		keys = append(keys, key)
@@ -276,17 +321,7 @@ func (e *emitter) collectDependencies() {
 	fields := map[string]bool{}
 	for _, key := range keys {
 		t := all[key]
-		base := t
-		if p, ok := types.Unalias(base).(*types.Pointer); ok {
-			base = p.Elem()
-		}
-		name := "Dependency"
-		if n, ok := types.Unalias(base).(*types.Named); ok {
-			name = n.Obj().Name()
-		}
-		runes := []rune(name)
-		runes[0] = unicode.ToUpper(runes[0])
-		name = "Resolve" + string(runes)
+		name := dependencyFieldBase(t)
 		field := name
 		for n := 2; fields[field]; n++ {
 			field = name + strconv.Itoa(n)
@@ -295,6 +330,55 @@ func (e *emitter) collectDependencies() {
 		e.deps = append(e.deps, dependency{typ: t, field: field})
 	}
 }
+
+func dependencyTypes(a *analysis) map[string]types.Type {
+	all := map[string]types.Type{}
+	for _, c := range a.commands {
+		collectMethodDependencies(all, c.handle)
+		if c.provide != nil {
+			collectMethodDependencies(all, *c.provide)
+		}
+	}
+	for _, q := range a.queries {
+		collectMethodDependencies(all, q.call)
+	}
+	for _, v := range a.validators {
+		collectConstructorDependencies(all, v.constructor)
+	}
+	for _, p := range a.policies {
+		collectConstructorDependencies(all, p.constructor)
+	}
+	return all
+}
+
+func collectConstructorDependencies(all map[string]types.Type, c *constructor) {
+	if c != nil {
+		collectMethodDependencies(all, c.call)
+	}
+}
+
+func collectMethodDependencies(all map[string]types.Type, m method) {
+	for _, p := range m.params {
+		if p.kind == "dependency" {
+			all[types.TypeString(p.typ, nil)] = p.typ
+		}
+	}
+}
+
+func dependencyFieldBase(t types.Type) string {
+	base := t
+	if p, ok := types.Unalias(base).(*types.Pointer); ok {
+		base = p.Elem()
+	}
+	name := "Dependency"
+	if n, ok := types.Unalias(base).(*types.Named); ok {
+		name = n.Obj().Name()
+	}
+	runes := []rune(name)
+	runes[0] = unicode.ToUpper(runes[0])
+	return "Resolve" + string(runes)
+}
+
 func (e *emitter) dep(t types.Type) dependency {
 	for _, d := range e.deps {
 		if types.Identical(t, d.typ) {
@@ -314,13 +398,7 @@ func (e *emitter) auth(a *metadata.Authorization) string {
 		fmt.Fprintf(&text, "Requirements:[]%s.AuthorizationRequirement{", m)
 		for _, r := range a.Requirements {
 			fmt.Fprintf(&text, "{Policy:%q,", r.Policy)
-			if len(r.Roles) > 0 {
-				text.WriteString("Roles:[]string{")
-				for _, role := range r.Roles {
-					fmt.Fprintf(&text, "%q,", role)
-				}
-				text.WriteString("},")
-			}
+			writeAuthorizationRoles(&text, r.Roles)
 			text.WriteString("},")
 		}
 		text.WriteString("},")
@@ -328,6 +406,18 @@ func (e *emitter) auth(a *metadata.Authorization) string {
 	text.WriteString("}")
 	return text.String()
 }
+
+func writeAuthorizationRoles(text *strings.Builder, roles []string) {
+	if len(roles) == 0 {
+		return
+	}
+	text.WriteString("Roles:[]string{")
+	for _, role := range roles {
+		fmt.Fprintf(text, "%q,", role)
+	}
+	text.WriteString("},")
+}
+
 func (e *emitter) emitModel(m *model) {
 	q := e.imp(runtimePath + "/queries")
 	e.line("if %s := %s.RegisterReadModel[%s](%s, %s.WithModelName(%q), %s.WithModelPath(%q),", e.err, q, e.typ(m.typ), e.builder, q, m.d.name, q, m.d.path)
@@ -346,13 +436,15 @@ func (e *emitter) manifest(m method) string {
 	var deps []dependency
 	seen := map[string]bool{}
 	for _, p := range m.params {
-		if p.kind == "dependency" {
-			d := e.dep(p.typ)
-			if !seen[d.field] {
-				deps = append(deps, d)
-				seen[d.field] = true
-			}
+		if p.kind != "dependency" {
+			continue
 		}
+		d := e.dep(p.typ)
+		if seen[d.field] {
+			continue
+		}
+		deps = append(deps, d)
+		seen[d.field] = true
 	}
 	if len(deps) == 0 {
 		return ""
@@ -364,197 +456,4 @@ func (e *emitter) manifest(m method) string {
 		e.line("if %s.%s == nil { %s = append(%s, %s.KeyFor[%s]()) }", e.bindings, d.field, name, name, di, e.typ(d.typ))
 	}
 	return name
-}
-func (e *emitter) emitCommand(c command) {
-	if c.descriptor != nil {
-		declaration := c.descriptor.Declaration
-		c.d.name, c.d.path, c.d.auth, c.d.exclude, c.d.severity = declaration.Type.Name, declaration.Path, declaration.Authorization, declaration.ExcludeFromDiscovery, declaration.BlockOnValidationSeverity
-	}
-	cmd := e.imp(runtimePath + "/commands")
-	validator := ""
-	if e.analysis.graph != nil && e.analysis.graph.verifyEndpoints && c.descriptor.PortableRules {
-		validator = e.unique("arcValidator")
-		e.line("%s, %s := %s.NewPortable[%s]()", validator, e.err, e.imp(runtimePath+"/validation"), e.typ(c.receiver))
-		e.line("if %s != nil { return %s }", e.err, e.err)
-	}
-	context := e.imp("context")
-	ct := e.typ(c.receiver)
-	hkeys := e.manifest(c.handle)
-	pkeys := ""
-	if c.provide != nil {
-		pkeys = e.manifest(*c.provide)
-	}
-	out := cmd + ".NoResponse"
-	if c.handle.output != nil {
-		out = e.typ(c.handle.output)
-	}
-	e.line("if %s := %s.Register[%s](%s,", e.err, cmd, ct, e.builder)
-	if c.provide == nil {
-		e.line("%s.Invoke(func(%s %s.Context, %s *%s.Invocation, %s %s) (%s, error) {", cmd, e.ctx, context, e.inv, cmd, e.value, ct, out)
-		e.emitCall(c.handle, e.value+".Handle", out, false, "")
-		e.line("}),")
-	} else {
-		pt := "struct{}"
-		if c.payload != nil {
-			pt = e.typ(c.payload)
-		}
-		prep := cmd + ".Preparation[" + pt + "]"
-		e.line("%s.Prepare(func(%s %s.Context, %s *%s.Invocation, %s %s) (%s, error) {", cmd, e.ctx, context, e.inv, cmd, e.value, ct, prep)
-		e.emitCall(*c.provide, e.value+".Provide", prep, true, c.control)
-		e.line("}, func(%s %s.Context, %s *%s.Invocation, %s %s, %s %s) (%s, error) {", e.ctx, context, e.inv, cmd, e.value, ct, e.prepared, pt, out)
-		e.emitCall(c.handle, e.value+".Handle", out, false, "")
-		e.line("}),")
-	}
-	e.line("%s.WithName[%s](%q), %s.WithPath[%s](%q),", cmd, ct, c.d.name, cmd, ct, c.d.path)
-	if e.analysis.namespace != "" || e.analysis.staticNamespace {
-		e.line("%s.WithNamespace[%s](%q),", cmd, ct, e.analysis.namespace)
-	}
-	if c.d.auth != nil {
-		e.line("%s.WithAuthorization[%s](%s),", cmd, ct, strings.TrimPrefix(e.auth(c.d.auth), "&"))
-	}
-	if c.d.exclude {
-		e.line("%s.WithExcludeFromDiscovery[%s](true),", cmd, ct)
-	}
-	response := c.d.response
-	if e.analysis.graph != nil {
-		if override, exists := e.analysis.graph.Profile.Responses[(metadata.TypeName{Namespace: e.analysis.namespace, Name: c.d.name}).Identity()]; exists {
-			response = override
-		}
-	}
-	if e.analysis.graph != nil && e.analysis.graph.verifyEndpoints {
-		response = c.descriptor.ResponseKind
-	}
-	if validator != "" {
-		e.line("%s.WithValidator[%s](%s),", cmd, ct, validator)
-	}
-	switch response {
-	case "none":
-		e.line("%s.WithNoResponse[%s](),", cmd, ct)
-	case "value":
-		if c.handle.output == nil {
-			return
-		}
-		responseType := c.handle.output
-		if namedType(responseType, runtimePath+"/commands", "Outcome") {
-			responseType = types.Unalias(responseType).(*types.Named).TypeArgs().At(0)
-		}
-		e.line("%s.WithResponseType[%s, %s](),", cmd, ct, e.typ(responseType))
-	}
-	if c.d.severity != nil {
-		e.line("%s.WithBlockOnValidationSeverity[%s](%s.Severity(%d)),", cmd, ct, e.imp(runtimePath+"/validation"), *c.d.severity)
-	}
-	if hkeys != "" {
-		e.line("%s.WithHandlingDependencies[%s](%s...),", cmd, ct, hkeys)
-	}
-	if pkeys != "" {
-		e.line("%s.WithPreparationDependencies[%s](%s...),", cmd, ct, pkeys)
-	}
-	e.line("); %s != nil { return %s }", e.err, e.err)
-}
-func (e *emitter) emitQuery(q query) {
-	if q.descriptor != nil {
-		declaration := q.descriptor.Declaration
-		q.d.name, q.d.auth, q.d.http = declaration.Name, declaration.Authorization, string(declaration.HTTPMethod)
-	}
-	queries := e.imp(runtimePath + "/queries")
-	args := queries + ".NoArguments"
-	if q.args != nil {
-		args = e.typ(q.args)
-	}
-	validator := ""
-	if e.analysis.graph != nil && e.analysis.graph.verifyEndpoints && q.descriptor.PortableRules {
-		validator = e.unique("arcValidator")
-		e.line("%s, %s := %s.NewPortable[%s]()", validator, e.err, e.imp(runtimePath+"/validation"), args)
-		e.line("if %s != nil { return %s }", e.err, e.err)
-	}
-	keys := e.manifest(q.call)
-	register := "Register[" + e.typ(q.model.typ) + "]"
-	var out string
-	if q.emission != nil {
-		register = "RegisterObservable[" + e.typ(q.model.typ) + ", " + args + ", " + e.typ(q.emission) + "]"
-		out = e.imp(runtimePath+"/observable") + ".Source[" + e.typ(q.emission) + "]"
-	} else {
-		out = e.typ(q.call.output)
-	}
-	e.line("if %s := %s.%s(%s, %q, %s.Invoke(func(%s %s.Context, %s *%s.Invocation, %s %s) (%s, error) {", e.err, queries, register, e.builder, q.d.name, queries, e.ctx, e.imp("context"), e.inv, queries, e.args, args, out)
-	call := q.call.decl.Name.Name
-	if q.call.decl.Recv != nil {
-		call = "(" + e.typ(q.model.typ) + "{})." + call
-	}
-	e.emitCall(q.call, call, out, false, "")
-	e.line("}),")
-	if q.d.auth != nil {
-		e.line("%s.WithAuthorization[%s](%s),", queries, args, strings.TrimPrefix(e.auth(q.d.auth), "&"))
-	}
-	if q.d.http != "" {
-		e.line("%s.WithHTTPMethod[%s](%q),", queries, args, q.d.http)
-	}
-	if q.d.exclude {
-		e.line("%s.WithExcludeFromDiscovery[%s](true),", queries, args)
-	}
-	if q.d.hasPath {
-		e.line("%s.WithPath[%s](%q),", queries, args, q.d.path)
-	}
-	if validator != "" {
-		e.line("%s.WithValidator[%s](%s),", queries, args, validator)
-	}
-	if keys != "" {
-		e.line("%s.WithDependencies[%s](%s...),", queries, args, keys)
-	}
-	e.line("); %s != nil { return %s }", e.err, e.err)
-}
-func (e *emitter) emitCall(m method, call, out string, provide bool, control string) {
-	var args []string
-	for _, p := range m.params {
-		var value string
-		switch p.kind {
-		case "context":
-			value = e.ctx
-		case "commandContext":
-			value = e.inv + ".CommandContext()"
-		case "queryContext":
-			value = e.inv + ".QueryContext()"
-		case "parameters":
-			value = e.inv + ".QueryContext().Parameters()"
-		case "arguments":
-			value = e.args
-		case "provided":
-			value = e.prepared
-		default:
-			value = e.unique("arcDependency")
-			e.line("%s, %s := %s.arc%s(%s, %s.Scope())", value, e.err, e.bindings, e.dep(p.typ).field, e.ctx, e.inv)
-			e.line("if %s != nil { var %s %s; return %s, %s }", e.err, e.zero, out, e.zero, e.err)
-		}
-		args = append(args, value)
-	}
-	invocation := call + "(" + strings.Join(args, ", ") + ")"
-	cmd := ""
-	if provide || m.output == nil {
-		cmd = e.imp(runtimePath + "/commands")
-	}
-	if m.output == nil {
-		e.line("return %s.NoResponse{}, %s", cmd, invocation)
-		return
-	}
-	if !provide || control == "preparation" {
-		e.line("return %s", invocation)
-		return
-	}
-	v := e.unique("arcProvided")
-	e.line("%s, %s := %s", v, e.err, invocation)
-	e.line("if %s != nil { var %s %s; return %s, %s }", e.err, e.zero, out, e.zero, e.err)
-	id := e.inv + ".CommandContext().CorrelationID()"
-	switch control {
-	case "":
-		e.line("return %s.Provided(%s), nil", cmd, v)
-	case "validation":
-		e.line("return %s.ProvidedWith(struct{}{}, %s.WithValidationResults(%s, %s)), nil", cmd, cmd, id, v)
-	case "validations":
-		e.line("return %s.ProvidedWith(struct{}{}, %s.WithValidationResults(%s, %s...)), nil", cmd, cmd, id, v)
-	case "result":
-		e.line("return %s.ProvidedWith(struct{}{}, %s), nil", cmd, v)
-	case "authorization":
-		e.line("if !%s.IsAllowed() { return %s.StopProviding[struct{}](%s.Unauthorized(%s, %s.Reason())), nil }", v, cmd, cmd, id, v)
-		e.line("return %s.Provided(struct{}{}), nil", cmd)
-	}
 }
