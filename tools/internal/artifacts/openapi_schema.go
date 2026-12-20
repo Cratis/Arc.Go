@@ -12,47 +12,68 @@ import (
 )
 
 func (r *openAPIRenderer) model(node TypeDescriptor, direction string) (openAPIObject, error) {
-	if node.Schemas != nil || node.Import != nil || node.Discriminator != nil || node.Base != "" || node.Interface != "" || node.DerivedID != "" || len(node.Derivatives) > 0 {
+	if !isOpenAPIBuiltinModel(node) {
 		return nil, fmt.Errorf("opaque and derived models are outside checkpoint profile")
 	}
 	switch node.Kind {
 	case "model":
 		return r.fields(node.Fields, direction, false)
 	case "enum":
-		if node.EnumDomain == "int32-parser" {
-			return nil, fmt.Errorf("Int32 enum parser input semantics are outside checkpoint profile; OpenAPI publication is not supported")
-		}
-		if node.EnumDomain != "open-underlying-integer" || len(node.Members) == 0 || node.Scalar == nil || node.Scalar.Representation != "integer" {
-			return nil, fmt.Errorf("enum requires its open integer domain and declared members")
-		}
-		schema, err := openAPIScalar(node.Scalar)
-		if err != nil {
-			return nil, err
-		}
-		members := slices.Clone(node.Members)
-		slices.SortFunc(members, func(a, b EnumMember) int { return strings.Compare(a.Name, b.Name) })
-		values := make([]openAPIObject, len(members))
-		for i, member := range members {
-			if member.Name == "" || i > 0 && member.Name == members[i-1].Name {
-				return nil, fmt.Errorf("duplicate or empty enum member %q", member.Name)
-			}
-			value, err := openAPIInteger(member.Value)
-			if err != nil {
-				return nil, err
-			}
-			integer, _ := new(big.Int).SetString(member.Value, 10)
-			minimum, _ := new(big.Int).SetString(node.Scalar.Minimum, 10)
-			maximum, _ := new(big.Int).SetString(node.Scalar.Maximum, 10)
-			if integer.Cmp(minimum) < 0 || integer.Cmp(maximum) > 0 {
-				return nil, fmt.Errorf("enum member %s outside scalar domain", member.Name)
-			}
-			values[i] = openAPIObject{"name": member.Name, "value": value}
-		}
-		schema["x-cratis-enum"] = openAPIObject{"members": values, "flags": node.Flags, "domain": node.EnumDomain}
-		return schema, nil
+		return openAPIEnum(node)
 	default:
 		return nil, fmt.Errorf("unsupported model kind %q", node.Kind)
 	}
+}
+
+func isOpenAPIBuiltinModel(node TypeDescriptor) bool {
+	builtin := node.Schemas == nil && node.Import == nil
+	underived := node.Discriminator == nil && node.Base == "" && node.Interface == "" && node.DerivedID == "" && len(node.Derivatives) == 0
+	return builtin && underived
+}
+
+func openAPIEnum(node TypeDescriptor) (openAPIObject, error) {
+	if node.EnumDomain == "int32-parser" {
+		return nil, fmt.Errorf("Int32 enum parser input semantics are outside checkpoint profile; OpenAPI publication is not supported")
+	}
+	openDomain := node.EnumDomain == "open-underlying-integer" && len(node.Members) > 0
+	integer := node.Scalar != nil && node.Scalar.Representation == "integer"
+	if !openDomain || !integer {
+		return nil, fmt.Errorf("enum requires its open integer domain and declared members")
+	}
+	schema, err := openAPIScalar(node.Scalar)
+	if err != nil {
+		return nil, err
+	}
+	values, err := openAPIEnumMembers(node)
+	if err != nil {
+		return nil, err
+	}
+	schema["x-cratis-enum"] = openAPIObject{"members": values, "flags": node.Flags, "domain": node.EnumDomain}
+	return schema, nil
+}
+
+func openAPIEnumMembers(node TypeDescriptor) ([]openAPIObject, error) {
+	members := slices.Clone(node.Members)
+	slices.SortFunc(members, func(a, b EnumMember) int { return strings.Compare(a.Name, b.Name) })
+	values := make([]openAPIObject, len(members))
+	minimum, _ := new(big.Int).SetString(node.Scalar.Minimum, 10)
+	maximum, _ := new(big.Int).SetString(node.Scalar.Maximum, 10)
+	for i, member := range members {
+		duplicate := i > 0 && member.Name == members[i-1].Name
+		if member.Name == "" || duplicate {
+			return nil, fmt.Errorf("duplicate or empty enum member %q", member.Name)
+		}
+		value, err := openAPIInteger(member.Value)
+		if err != nil {
+			return nil, err
+		}
+		integer, _ := new(big.Int).SetString(member.Value, 10)
+		if integer.Cmp(minimum) < 0 || integer.Cmp(maximum) > 0 {
+			return nil, fmt.Errorf("enum member %s outside scalar domain", member.Name)
+		}
+		values[i] = openAPIObject{"name": member.Name, "value": value}
+	}
+	return values, nil
 }
 
 func openAPIInteger(value string) (json.Number, error) {
@@ -64,142 +85,69 @@ func openAPIInteger(value string) (json.Number, error) {
 }
 
 func openAPIScalar(scalar *ScalarContract) (openAPIObject, error) {
-	if scalar == nil || scalar.Format != "" || len(scalar.SpecialValues) != 0 {
+	if scalar == nil || !isOpenAPIBuiltinScalar(scalar) {
 		return nil, fmt.Errorf("missing scalar or unsupported format/special-value codec")
 	}
 	switch scalar.Representation {
 	case "string", "boolean":
-		if scalar.Bits != 0 || scalar.Unsigned || scalar.Minimum != "" || scalar.Maximum != "" {
-			return nil, fmt.Errorf("nonnumeric scalar has numeric constraints")
-		}
-		return openAPIObject{"type": scalar.Representation}, nil
+		return openAPINonnumericScalar(scalar)
 	case "integer":
-		if scalar.Bits != 8 && scalar.Bits != 16 && scalar.Bits != 32 && scalar.Bits != 64 {
-			return nil, fmt.Errorf("unsupported integer width %d", scalar.Bits)
-		}
-		minimum, err := openAPIInteger(scalar.Minimum)
-		if err != nil {
-			return nil, err
-		}
-		maximum, err := openAPIInteger(scalar.Maximum)
-		if err != nil {
-			return nil, err
-		}
-		bits := scalar.Bits
-		if !scalar.Unsigned {
-			bits--
-		}
-		upper := new(big.Int).Lsh(big.NewInt(1), uint(bits))
-		lower := new(big.Int)
-		if !scalar.Unsigned {
-			lower.Neg(upper)
-		}
-		upper.Sub(upper, big.NewInt(1))
-		if scalar.Minimum != lower.String() || scalar.Maximum != upper.String() {
-			return nil, fmt.Errorf("integer bounds disagree with width/signedness")
-		}
-		return openAPIObject{"type": "integer", "minimum": minimum, "maximum": maximum}, nil
+		return openAPIIntegerScalar(scalar)
 	default:
 		return nil, fmt.Errorf("unsupported scalar representation %q", scalar.Representation)
 	}
 }
 
-func (r *openAPIRenderer) wire(wire WireType, direction string, nullable bool, framework bool, depth int) (openAPIObject, error) {
-	if depth > 128 {
-		return nil, fmt.Errorf("wire nesting exceeds checkpoint budget")
+func isOpenAPIBuiltinScalar(scalar *ScalarContract) bool {
+	return scalar.Format == "" && len(scalar.SpecialValues) == 0
+}
+
+func openAPINonnumericScalar(scalar *ScalarContract) (openAPIObject, error) {
+	hasBounds := scalar.Minimum != "" || scalar.Maximum != ""
+	hasWidth := scalar.Bits != 0 || scalar.Unsigned
+	if hasBounds || hasWidth {
+		return nil, fmt.Errorf("nonnumeric scalar has numeric constraints")
 	}
-	contract := wire.Contract
-	if contract == nil && !framework {
-		return nil, fmt.Errorf("missing directional wire contract")
-	}
-	if contract != nil && (contract.Schemas != nil || contract.ByteArray || contract.ArrayInputLength != "" && contract.ArrayInputLength != "exact") {
-		return nil, fmt.Errorf("declared codecs and byte-array binding are outside checkpoint profile")
-	}
-	var schema openAPIObject
-	var err error
-	switch wire.Kind {
-	case "model", "enum":
-		name := r.names[wire.Target]
-		if name == "" {
-			return nil, fmt.Errorf("unresolved type %q", wire.Target)
-		}
-		schema = openAPIRef(name + "." + direction)
-	case "framework":
-		if !framework || direction != "Output" || (wire.Target != "Cratis.ValidationResult" && wire.Target != "Cratis.PagingInfo") {
-			return nil, fmt.Errorf("unsupported framework reference %q", wire.Target)
-		}
-		schema = openAPIRef(wire.Target)
-	case "string", "boolean", "number":
-		if contract == nil {
-			if wire.Kind == "number" {
-				return nil, fmt.Errorf("framework number requires exact scalar contract")
-			}
-			schema = openAPIObject{"type": wire.Kind}
-		} else {
-			schema, err = openAPIScalar(contract.Scalar)
-			if err == nil && (wire.Kind == "number") != (contract.Scalar.Representation == "integer") {
-				return nil, fmt.Errorf("wire kind disagrees with scalar representation")
-			}
-			if err == nil && wire.Kind != "number" && wire.Kind != contract.Scalar.Representation {
-				return nil, fmt.Errorf("wire kind disagrees with scalar representation")
-			}
-		}
-	case "validationMessageArgument":
-		if !framework || direction != "Output" {
-			return nil, fmt.Errorf("validation message arguments are framework outputs only")
-		}
-		schema = openAPIObject{"type": []string{"string", "number", "boolean"}}
-	case "Guid":
-		// Framework correlation IDs are canonical UUIDs; application UUID codec
-		// input spellings require their own witness and are not admitted here.
-		if !framework {
-			return nil, fmt.Errorf("application UUID codec requires a separate witnessed profile")
-		}
-		schema = openAPIObject{"type": "string", "format": "uuid"}
-	case "array", "record", "optional":
-		if wire.Element == nil {
-			return nil, fmt.Errorf("%s has no element contract", wire.Kind)
-		}
-		elementNull := wire.Element.Nullable
-		if wire.Element.Contract != nil {
-			elementNull = wire.Element.Contract.OutputNull
-			if direction == "Input" {
-				elementNull = wire.Element.Contract.InputNull
-			}
-		}
-		if wire.Kind == "optional" {
-			// Property-level omission/null facts override the optional value's
-			// nullability, just as they override pointer/ref nullability.
-			elementNull = false
-		}
-		element, err := r.wire(*wire.Element, direction, elementNull, framework, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		switch wire.Kind {
-		case "optional":
-			schema = element
-		case "array":
-			schema = openAPIObject{"type": "array", "items": element}
-			if contract != nil && contract.FixedLength != nil {
-				if *contract.FixedLength < 0 {
-					return nil, fmt.Errorf("negative fixed array length")
-				}
-				schema["minItems"], schema["maxItems"] = *contract.FixedLength, *contract.FixedLength
-			}
-		case "record":
-			schema = openAPIObject{"type": "object", "additionalProperties": element}
-		}
+	return openAPIObject{"type": scalar.Representation}, nil
+}
+
+func openAPIIntegerScalar(scalar *ScalarContract) (openAPIObject, error) {
+	switch scalar.Bits {
+	case 8, 16, 32, 64:
 	default:
-		return nil, fmt.Errorf("unsupported wire kind %q", wire.Kind)
+		return nil, fmt.Errorf("unsupported integer width %d", scalar.Bits)
 	}
+	minimum, err := openAPIInteger(scalar.Minimum)
 	if err != nil {
 		return nil, err
 	}
-	if contract != nil && contract.Concept != "" {
-		schema["x-cratis-concept"] = contract.Concept
+	maximum, err := openAPIInteger(scalar.Maximum)
+	if err != nil {
+		return nil, err
 	}
-	return openAPINull(schema, nullable), nil
+	lower, upper := openAPIIntegerBounds(scalar)
+	if scalar.Minimum != lower.String() || scalar.Maximum != upper.String() {
+		return nil, fmt.Errorf("integer bounds disagree with width/signedness")
+	}
+	return openAPIObject{"type": "integer", "minimum": minimum, "maximum": maximum}, nil
+}
+
+func openAPIIntegerBounds(scalar *ScalarContract) (*big.Int, *big.Int) {
+	bits := scalar.Bits
+	if !scalar.Unsigned {
+		bits--
+	}
+	upper := new(big.Int).Lsh(big.NewInt(1), uint(bits))
+	lower := new(big.Int)
+	if !scalar.Unsigned {
+		lower.Neg(upper)
+	}
+	return lower, upper.Sub(upper, big.NewInt(1))
+}
+
+func (r *openAPIRenderer) wire(wire WireType, direction string, nullable bool, framework bool, depth int) (openAPIObject, error) {
+	w := openAPIWireRenderer{renderer: r, direction: direction, framework: framework, depth: depth}
+	return w.render(wire, nullable)
 }
 
 func (r *openAPIRenderer) fields(fields []FieldDescriptor, direction string, framework bool) (openAPIObject, error) {
@@ -207,20 +155,11 @@ func (r *openAPIRenderer) fields(fields []FieldDescriptor, direction string, fra
 	slices.SortFunc(ordered, func(a, b FieldDescriptor) int { return strings.Compare(a.Name, b.Name) })
 	properties := openAPIObject{}
 	required := []string{}
+	w := openAPIWireRenderer{renderer: r, direction: direction, framework: framework}
 	for _, field := range ordered {
-		if field.Name == "" || properties[field.Name] != nil || field.Presence == nil || field.Binding != nil || field.HasDefault || field.Required {
-			return nil, fmt.Errorf("field %q requires unique JSON name and directional presence, without query binding", field.Name)
-		}
-		nullable, mandatory := field.Presence.OutputNull, field.Presence.OutputRequired
-		if direction == "Input" {
-			nullable, mandatory = field.Presence.InputNull, field.Presence.InputRequired
-		}
-		schema, err := r.wire(field.Type, direction, nullable, framework, 0)
+		schema, mandatory, err := w.field(field, properties)
 		if err != nil {
-			return nil, fmt.Errorf("field %s: %w", field.Name, err)
-		}
-		if len(field.Rules) > 0 {
-			return nil, fmt.Errorf("field %s: validation rules need a witnessed metadata projection", field.Name)
+			return nil, err
 		}
 		properties[field.Name] = schema
 		if mandatory {
@@ -237,4 +176,27 @@ func (r *openAPIRenderer) fields(fields []FieldDescriptor, direction string, fra
 		schema["required"] = required
 	}
 	return schema, nil
+}
+
+func (w openAPIWireRenderer) field(field FieldDescriptor, properties openAPIObject) (openAPIObject, bool, error) {
+	uniqueName := field.Name != "" && properties[field.Name] == nil
+	if !uniqueName || !isOpenAPIJSONField(field) {
+		return nil, false, fmt.Errorf("field %q requires unique JSON name and directional presence, without query binding", field.Name)
+	}
+	nullable, mandatory := field.Presence.OutputNull, field.Presence.OutputRequired
+	if w.direction == "Input" {
+		nullable, mandatory = field.Presence.InputNull, field.Presence.InputRequired
+	}
+	schema, err := w.render(field.Type, nullable)
+	if err != nil {
+		return nil, false, fmt.Errorf("field %s: %w", field.Name, err)
+	}
+	if len(field.Rules) > 0 {
+		return nil, false, fmt.Errorf("field %s: validation rules need a witnessed metadata projection", field.Name)
+	}
+	return schema, mandatory, nil
+}
+
+func isOpenAPIJSONField(field FieldDescriptor) bool {
+	return field.Presence != nil && field.Binding == nil && !field.HasDefault && !field.Required
 }
