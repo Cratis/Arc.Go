@@ -20,7 +20,10 @@ type Field = WireField[reflect.Type]
 // CamelCase preserves initialisms, matching Arc serialization.
 func CamelCase(name string) string {
 	runes := []rune(name)
-	if len(runes) == 0 || !unicode.IsUpper(runes[0]) || (len(runes) > 1 && unicode.IsUpper(runes[1])) {
+	if len(runes) == 0 || !unicode.IsUpper(runes[0]) {
+		return name
+	}
+	if len(runes) > 1 && unicode.IsUpper(runes[1]) {
 		return name
 	}
 	runes[0] = unicode.ToLower(runes[0])
@@ -61,24 +64,33 @@ func Children(t reflect.Type) ([]Field, error) {
 	}
 	var children []Field
 	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		if !field.IsExported() {
-			continue
+		if child, ok := graphChild(t.Field(i), i); ok {
+			children = append(children, child)
 		}
-		name := strings.Split(field.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		base := field.Type
-		if base.Kind() == reflect.Pointer {
-			base = base.Elem()
-		}
-		if name == "" && (!field.Anonymous || base.Kind() != reflect.Struct) {
-			name = CamelCase(field.Name)
-		}
-		children = append(children, Field{Index: []int{i}, Name: name, Type: field.Type, Tag: field.Tag})
 	}
 	return children, nil
+}
+
+func graphChild(field reflect.StructField, index int) (Field, bool) {
+	if !field.IsExported() {
+		return Field{}, false
+	}
+	name := strings.Split(field.Tag.Get("json"), ",")[0]
+	if name == "-" {
+		return Field{}, false
+	}
+	base := field.Type
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if name == "" && !embeddedStruct(field, base) {
+		name = CamelCase(field.Name)
+	}
+	return Field{Index: []int{index}, Name: name, Type: field.Type, Tag: field.Tag}, true
+}
+
+func embeddedStruct(field reflect.StructField, base reflect.Type) bool {
+	return field.Anonymous && base.Kind() == reflect.Struct
 }
 
 // Value reads a field without allocating nil embedded pointers.
@@ -108,57 +120,80 @@ func Options(text string) ([]Option, error) {
 	if text == "" {
 		return nil, nil
 	}
-	var options []Option
-	seen := make(map[string]bool)
-	var name, value strings.Builder
-	hasValue, escaped := false, false
-	finish := func() error {
-		key := name.String()
-		if key == "" || strings.TrimSpace(key) != key || seen[key] {
-			return fmt.Errorf("invalid or duplicate tag option %q", key)
-		}
-		seen[key] = true
-		options = append(options, Option{Name: key, Value: value.String(), HasValue: hasValue})
-		name.Reset()
-		value.Reset()
-		hasValue = false
-		return nil
-	}
+	parser := optionParser{seen: make(map[string]bool)}
 	for _, c := range text {
-		if escaped {
-			if c != ',' && c != '=' && c != '\\' {
-				return nil, fmt.Errorf("invalid tag escape")
-			}
-			escaped = false
-		} else {
-			switch c {
-			case '\\':
-				escaped = true
-				continue
-			case ',':
-				if err := finish(); err != nil {
-					return nil, err
-				}
-				continue
-			case '=':
-				if hasValue {
-					return nil, fmt.Errorf("unescaped equals in tag value")
-				}
-				hasValue = true
-				continue
-			}
-		}
-		if hasValue {
-			value.WriteRune(c)
-		} else {
-			name.WriteRune(c)
+		if err := parser.consume(c); err != nil {
+			return nil, err
 		}
 	}
-	if escaped {
+	if parser.escaped {
 		return nil, fmt.Errorf("unfinished tag escape")
 	}
-	if err := finish(); err != nil {
+	if err := parser.finish(); err != nil {
 		return nil, err
 	}
-	return options, nil
+	return parser.options, nil
+}
+
+type optionParser struct {
+	options           []Option
+	seen              map[string]bool
+	name, value       strings.Builder
+	hasValue, escaped bool
+}
+
+func (p *optionParser) consume(c rune) error {
+	if p.escaped {
+		return p.consumeEscape(c)
+	}
+	switch c {
+	case '\\':
+		p.escaped = true
+	case ',':
+		return p.finish()
+	case '=':
+		if p.hasValue {
+			return fmt.Errorf("unescaped equals in tag value")
+		}
+		p.hasValue = true
+	default:
+		p.writeRune(c)
+	}
+	return nil
+}
+
+func (p *optionParser) consumeEscape(c rune) error {
+	switch c {
+	case ',', '=', '\\':
+		p.escaped = false
+		p.writeRune(c)
+		return nil
+	default:
+		return fmt.Errorf("invalid tag escape")
+	}
+}
+
+func (p *optionParser) writeRune(c rune) {
+	if p.hasValue {
+		p.value.WriteRune(c)
+	} else {
+		p.name.WriteRune(c)
+	}
+}
+
+func (p *optionParser) finish() error {
+	key := p.name.String()
+	if !validOptionName(key) || p.seen[key] {
+		return fmt.Errorf("invalid or duplicate tag option %q", key)
+	}
+	p.seen[key] = true
+	p.options = append(p.options, Option{Name: key, Value: p.value.String(), HasValue: p.hasValue})
+	p.name.Reset()
+	p.value.Reset()
+	p.hasValue = false
+	return nil
+}
+
+func validOptionName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name
 }
