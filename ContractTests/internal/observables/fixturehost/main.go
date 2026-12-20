@@ -24,7 +24,7 @@ func main() {
 	}
 }
 func run() error {
-	if len(os.Args) > 2 || (len(os.Args) == 2 && os.Args[1] != "--generated") {
+	if !validFixtureArgs(os.Args) {
 		return fmt.Errorf("unsupported fixture mode")
 	}
 	fixture, err := clientfixture.NewMode(len(os.Args) == 2)
@@ -57,6 +57,21 @@ func run() error {
 	if serveErr != nil {
 		return serveErr
 	}
+	return reportJoined(fixture)
+}
+
+func validFixtureArgs(args []string) bool {
+	switch len(args) {
+	case 0, 1:
+		return true
+	case 2:
+		return args[1] == "--generated"
+	default:
+		return false
+	}
+}
+
+func reportJoined(fixture *clientfixture.Fixture) error {
 	signals := fixture.Signals()
 	if signals.Open != signals.Close {
 		return fmt.Errorf("fixture shutdown left sources unjoined: %+v", signals)
