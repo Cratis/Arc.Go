@@ -72,36 +72,45 @@ func (e *Evaluator) CheckCatalog(catalog metadata.Catalog) error {
 		return ErrCatalogMismatch
 	}
 	seen := make(map[Target]bool)
-	check := func(target Target, levels ...*metadata.Authorization) error {
-		if seen[target] {
-			return ErrCatalogMismatch
-		}
-		seen[target] = true
-		frozen, exists := e.sources[target]
-		if !exists || len(frozen) != len(levels) {
-			return ErrCatalogMismatch
-		}
-		for i, level := range levels {
-			if !sameAuthorization(frozen[i], level) {
-				return ErrCatalogMismatch
-			}
-		}
-		return nil
-	}
-	for _, command := range catalog.Commands {
-		if !validType(command.Type) {
-			return ErrCatalogMismatch
-		}
-		if err := check(Target{Kind: Command, Identity: command.Type.Identity()}, command.Authorization); err != nil {
-			return err
-		}
+	if stop, err := e.checkCatalogCommands(seen, catalog.Commands); stop {
+		return err
 	}
 	for _, query := range catalog.Queries {
 		if !validType(query.ReadModel) || !validSegment(query.Name) {
 			return ErrCatalogMismatch
 		}
-		if err := check(Target{Kind: Query, Identity: query.Identity()}, query.Authorization, query.ReadModelAuthorization); err != nil {
+		if err := e.checkCatalogTarget(seen, Target{Kind: Query, Identity: query.Identity()}, query.Authorization, query.ReadModelAuthorization); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) checkCatalogCommands(seen map[Target]bool, commands []metadata.Command) (bool, error) {
+	for _, command := range commands {
+		if !validType(command.Type) {
+			// Stop even if the mismatch sentinel has been set to nil.
+			return true, ErrCatalogMismatch
+		}
+		if err := e.checkCatalogTarget(seen, Target{Kind: Command, Identity: command.Type.Identity()}, command.Authorization); err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+func (e *Evaluator) checkCatalogTarget(seen map[Target]bool, target Target, levels ...*metadata.Authorization) error {
+	if seen[target] {
+		return ErrCatalogMismatch
+	}
+	seen[target] = true
+	frozen, exists := e.sources[target]
+	if !exists || len(frozen) != len(levels) {
+		return ErrCatalogMismatch
+	}
+	for i, level := range levels {
+		if !sameAuthorization(frozen[i], level) {
+			return ErrCatalogMismatch
 		}
 	}
 	return nil
@@ -124,11 +133,18 @@ func (e *Evaluator) CheckDependencies(catalog metadata.Catalog, dependencies di.
 		targets = append(targets, Target{Kind: Query, Identity: query.Identity()})
 	}
 	for _, target := range targets {
-		for _, requirement := range e.declarations[target].requirements {
-			for _, key := range requirement.registration.keys {
-				if nilValue(dependencies) || !dependencies.Contains(key) {
-					return configuration(target, key.String(), ErrInvalidConfiguration)
-				}
+		if err := e.checkTargetDependencies(target, dependencies); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) checkTargetDependencies(target Target, dependencies di.Catalog) error {
+	for _, requirement := range e.declarations[target].requirements {
+		for _, key := range requirement.registration.keys {
+			if nilValue(dependencies) || !dependencies.Contains(key) {
+				return configuration(target, key.String(), ErrInvalidConfiguration)
 			}
 		}
 	}
@@ -192,7 +208,8 @@ func (p Prepared) Check(ctx context.Context) error {
 	}
 	principal, pp := identity.PrincipalFrom(ctx)
 	tenant, tp := tenancy.TenantFrom(ctx)
-	if pp != p.principalPresent || tp != p.tenantPresent || !p.principal.Equal(principal) || p.tenant != tenant {
+	presenceChanged := pp != p.principalPresent || tp != p.tenantPresent
+	if presenceChanged || !p.principal.Equal(principal) || p.tenant != tenant {
 		return ErrIdentityChanged
 	}
 	return nil
@@ -233,28 +250,46 @@ func (p Prepared) evaluate(ctx context.Context, scope *execution.Scope, resource
 	if !p.principal.IsAuthenticated() && !declaration.guest {
 		return Deny("authentication required"), nil
 	}
-	for _, requirement := range declaration.requirements {
+	if !satisfiesRoleRequirements(p.principal, declaration.requirements) {
+		return Deny("role required"), nil
+	}
+	if scope == nil && requiresScope(declaration.requirements) {
+		return Decision{}, ErrScopeRequired
+	}
+	return p.evaluatePolicies(ctx, scope, resource, declaration.requirements)
+}
+
+func satisfiesRoleRequirements(principal identity.Principal, requirements []requirement) bool {
+	for _, requirement := range requirements {
 		if len(requirement.roles) == 0 {
 			continue
 		}
-		allowed := false
-		for _, role := range requirement.roles {
-			if p.principal.HasRole(role) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return Deny("role required"), nil
+		if !hasAnyRole(principal, requirement.roles) {
+			return false
 		}
 	}
-	if scope == nil {
-		for _, requirement := range declaration.requirements {
-			if requirement.registration.factory != nil {
-				return Decision{}, ErrScopeRequired
-			}
+	return true
+}
+
+func hasAnyRole(principal identity.Principal, roles []string) bool {
+	for _, role := range roles {
+		if principal.HasRole(role) {
+			return true
 		}
 	}
+	return false
+}
+
+func requiresScope(requirements []requirement) bool {
+	for _, requirement := range requirements {
+		if requirement.registration.factory != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p Prepared) evaluatePolicies(ctx context.Context, scope *execution.Scope, resource any, requirements []requirement) (Decision, error) {
 	principal := p.principal
 	if !principal.IsAuthenticated() {
 		// Policies see a synthetic guest; Check still certifies the original caller.
@@ -262,50 +297,69 @@ func (p Prepared) evaluate(ctx context.Context, scope *execution.Scope, resource
 	}
 	receivedAt, _ := execution.ReceivedAt(ctx)
 	value := Context{Principal: principal, Tenant: p.tenant, Target: p.target, Resource: resource, ReceivedAt: receivedAt}
-	for _, requirement := range declaration.requirements {
-		if err := p.Check(ctx); err != nil {
-			return Decision{}, err
-		}
-		if scope != nil {
-			if err := scope.CheckContext(ctx); err != nil {
-				return Decision{}, err
-			}
-		}
-		policy := requirement.registration.policy
-		if factory := requirement.registration.factory; factory != nil {
-			var err error
-			policy, err = factory(ctx, scope)
-			if check := p.Check(ctx); check != nil {
-				return Decision{}, errors.Join(err, check)
-			}
-			if err != nil {
-				return Decision{}, err
-			}
-		}
-		if policy == nil {
-			continue
-		}
-		decision, err := policy.Authorize(ctx, value)
-		if scope != nil {
-			if check := scope.CheckContext(ctx); check != nil {
-				return Decision{}, errors.Join(err, check)
-			}
-		}
-		if check := p.Check(ctx); check != nil {
-			if err == nil {
-				return Decision{}, check
-			}
-			return Decision{}, errors.Join(err, check)
-		}
-		if err != nil {
-			return Decision{}, err
-		}
-		if !decision.IsAllowed() {
-			return decision, nil
+	for _, requirement := range requirements {
+		if decision, stop, err := p.evaluateRequirement(ctx, scope, value, requirement.registration); stop {
+			return decision, err
 		}
 	}
 	if err := p.Check(ctx); err != nil {
 		return Decision{}, err
 	}
 	return Allow(), nil
+}
+
+func (p Prepared) evaluateRequirement(ctx context.Context, scope *execution.Scope, value Context, registration registration) (Decision, bool, error) {
+	if err := p.Check(ctx); err != nil {
+		return Decision{}, true, err
+	}
+	if scope != nil {
+		if err := scope.CheckContext(ctx); err != nil {
+			return Decision{}, true, err
+		}
+	}
+	policy, err := p.resolvePolicy(ctx, scope, registration)
+	if err != nil {
+		return Decision{}, true, err
+	}
+	if policy == nil {
+		return Decision{}, false, nil
+	}
+	return p.authorizePolicy(ctx, scope, value, policy)
+}
+
+func (p Prepared) resolvePolicy(ctx context.Context, scope *execution.Scope, registration registration) (Policy, error) {
+	policy := registration.policy
+	if factory := registration.factory; factory != nil {
+		var err error
+		policy, err = factory(ctx, scope)
+		if check := p.Check(ctx); check != nil {
+			return nil, errors.Join(err, check)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return policy, nil
+}
+
+func (p Prepared) authorizePolicy(ctx context.Context, scope *execution.Scope, value Context, policy Policy) (Decision, bool, error) {
+	decision, err := policy.Authorize(ctx, value)
+	if scope != nil {
+		if check := scope.CheckContext(ctx); check != nil {
+			return Decision{}, true, errors.Join(err, check)
+		}
+	}
+	if check := p.Check(ctx); check != nil {
+		if err == nil {
+			return Decision{}, true, check
+		}
+		return Decision{}, true, errors.Join(err, check)
+	}
+	if err != nil {
+		return Decision{}, true, err
+	}
+	if !decision.IsAllowed() {
+		return decision, true, nil
+	}
+	return decision, false, nil
 }
