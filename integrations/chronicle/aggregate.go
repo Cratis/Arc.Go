@@ -49,8 +49,11 @@ func (s *aggregateState) enter() error {
 	return nil
 }
 func (s *aggregateState) leave() { s.mu.Lock(); s.busy = false; s.mu.Unlock() }
+
+func (a *AggregateRoot) hasInvocation() bool { return a != nil && a.invocation != nil }
+
 func (a *AggregateRoot) check(ctx context.Context) error {
-	if a == nil || a.invocation == nil {
+	if !a.hasInvocation() {
 		return ErrInvalid
 	}
 	execution := a.invocation.Execution()
@@ -89,7 +92,7 @@ func (a *AggregateRoot) Apply(ctx context.Context, event any) (err error) {
 // Failed records diagnostics. Error severity poisons automatic commitment. Warning
 // and Information do not block persistence unless returned as command diagnostics.
 func (a *AggregateRoot) Failed(message string, severity validation.Severity) error {
-	if a == nil || a.invocation == nil || a.invocation.Execution() == nil {
+	if !a.hasInvocation() || a.invocation.Execution() == nil {
 		return commands.ErrExecutionClosed
 	}
 	if severity < validation.Unknown || severity > validation.Error {
@@ -213,11 +216,11 @@ func WithAggregateActivation[A any](activate func(context.Context, A) error) Agg
 // must only fold state: the root refuses mutations while rehydration is in progress.
 func DefineAggregate[A any](construct func(*AggregateRoot) A, options ...AggregateOption[A]) (*AggregateFactory[A], error) {
 	typ := reflect.TypeFor[A]()
-	if construct == nil || typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct {
+	if construct == nil {
 		return nil, ErrInvalid
 	}
-	field, indexFound := typ.Elem().FieldByName("AggregateRoot")
-	if !indexFound || len(field.Index) != 1 || field.Type != reflect.TypeFor[*AggregateRoot]() || !field.Anonymous {
+	field, found := aggregateRootField(typ)
+	if !found {
 		return nil, ErrInvalid
 	}
 	definition := aggregateDefinition[A]{handlers: map[reflect.Type]func(A, any) error{}, route: Route{StreamType: typ.Elem().Name()}}
@@ -235,11 +238,15 @@ func DefineAggregate[A any](construct func(*AggregateRoot) A, options ...Aggrega
 	return &AggregateFactory[A]{definition: definition, construct: construct, rootField: field.Index[0]}, nil
 }
 
-type aggregateKey struct {
-	typ         reflect.Type
-	source      EventSourceID
-	coordinates Coordinates
-	route       Route
+func aggregateRootField(typ reflect.Type) (reflect.StructField, bool) {
+	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct {
+		return reflect.StructField{}, false
+	}
+	field, found := typ.Elem().FieldByName("AggregateRoot")
+	if !found || len(field.Index) != 1 {
+		return reflect.StructField{}, false
+	}
+	return field, field.Type == reflect.TypeFor[*AggregateRoot]() && field.Anonymous
 }
 
 // Get loads matching history once per root/factory/source/route and refreshes its
@@ -267,95 +274,5 @@ func (f *AggregateFactory[A]) Get(ctx context.Context, inv *commands.Invocation)
 	if err != nil {
 		return zero, err
 	}
-	if frame.source == "" || isNil(integration.options.History) {
-		return zero, ErrInvalid
-	}
-	key := aggregateKey{typ: reflect.TypeFor[A](), source: frame.source, coordinates: frame.coordinates, route: f.definition.route}
-	tx.mu.Lock()
-	if tx.closed || (tx.bound && (tx.coordinates != frame.coordinates || tx.actor != frame.actor)) {
-		tx.mu.Unlock()
-		return zero, ErrMismatch
-	}
-	existing, found := tx.aggregates[key]
-	if !found {
-		tx.aggregates[key] = (*aggregateState)(nil)
-	}
-	tx.mu.Unlock()
-	var state *aggregateState
-	if found {
-		state = existing.(*aggregateState)
-		if state == nil {
-			return zero, ErrConcurrent
-		}
-		if state.factory != f {
-			return zero, commands.ErrDuplicate
-		}
-	} else {
-		state = &aggregateState{busy: true, factory: f}
-		history, err := integration.options.History.ReadHistory(frame.context(ctx), HistoryRequest{Coordinates: frame.coordinates, Filter: Filter{Source: frame.source, Route: f.definition.route}})
-		if err != nil {
-			tx.poison(err)
-			return zero, err
-		}
-		if history.Scope.Label != string(frame.source) || history.Scope.Filter.Source != frame.source {
-			tx.poison(ErrMismatch)
-			return zero, ErrMismatch
-		}
-		state.isNew = len(history.Events) == 0
-		state.scope = history.Scope
-		aggregate := f.construct(&AggregateRoot{state: state}) // deliberately no mutation capability during folding
-		if isNil(aggregate) {
-			tx.poison(ErrInvalid)
-			return zero, ErrInvalid
-		}
-		for index, event := range history.Events {
-			descriptor, registered := integration.descriptor(event.Event)
-			if !registered || descriptor.Identity != event.Type || (index > 0 && event.Position <= history.Events[index-1].Position) {
-				tx.poison(ErrUnsupported)
-				return zero, ErrUnsupported
-			}
-			handler, ok := f.definition.handlers[reflect.TypeOf(event.Event)]
-			if !ok {
-				tx.poison(ErrUnsupported)
-				return zero, ErrUnsupported
-			}
-			if err := handler(aggregate, event.Event); err != nil {
-				tx.poison(err)
-				return zero, err
-			}
-		}
-		state.value = aggregate
-		if err := integration.stage(ctx, inv, Batch{Scopes: []LabeledScope{history.Scope}}); err != nil {
-			return zero, err
-		}
-		state.busy = false
-		tx.mu.Lock()
-		tx.aggregates[key] = state
-		tx.mu.Unlock()
-	}
-	if err := state.enter(); err != nil {
-		return zero, err
-	}
-	aggregate := state.value.(A)
-	root := &AggregateRoot{integration: integration, invocation: inv, transaction: tx, state: state, source: frame.source, route: f.definition.route}
-	root.apply = func(event any) error {
-		typ := reflect.TypeOf(event)
-		if typ != nil && typ.Kind() == reflect.Pointer {
-			typ = typ.Elem()
-		}
-		handler, found := f.definition.handlers[typ]
-		if !found {
-			return ErrUnsupported
-		}
-		return handler(aggregate, event)
-	}
-	reflect.ValueOf(aggregate).Elem().Field(f.rootField).Set(reflect.ValueOf(root))
-	state.leave()
-	if !found && f.definition.activate != nil {
-		if err := f.definition.activate(ctx, aggregate); err != nil {
-			tx.poison(err)
-			return zero, err
-		}
-	}
-	return aggregate, nil
+	return f.resolve(ctx, aggregateLookup{integration: integration, invocation: inv, tx: tx, frame: frame})
 }
