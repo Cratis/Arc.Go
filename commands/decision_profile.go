@@ -64,12 +64,16 @@ func checkDecisionRegistration(r Registration) error {
 	case DecisionsUnmarked, DecisionsUnprotected:
 		return nil
 	case DecisionsProtected:
-		if r.operations || !r.withoutModel || len(r.validators) != 0 {
+		if r.operations || r.hasModelOrCustomValidation() {
 			return ErrDecisionProfile
 		}
 		return nil
 	}
 	return ErrDecisionProfile
+}
+
+func (r Registration) hasModelOrCustomValidation() bool {
+	return !r.withoutModel || len(r.validators) != 0
 }
 
 // DecisionProvider is the opaque identity of one decision-read provider, such as
@@ -82,13 +86,15 @@ type DecisionProvider struct{ valid bool }
 // NewDecisionProvider allocates an independent provider identity.
 func NewDecisionProvider() *DecisionProvider { return &DecisionProvider{valid: true} }
 
+func (p *DecisionProvider) isValid() bool { return p != nil && p.valid }
+
 // AddDecisionProvider certifies a provider identity for protected commands built
 // from this registry. Registration is composition, not a runtime boolean: a read
 // whose target names any other provider is refused. Nil returns
 // ErrInvalidRegistration (as does a zero provider), a repeated provider ErrDuplicate and a frozen registry
 // ErrFrozen. It activates nothing.
 func (r *Registry) AddDecisionProvider(provider *DecisionProvider) error {
-	if r == nil || provider == nil || !provider.valid {
+	if r == nil || !provider.isValid() {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
