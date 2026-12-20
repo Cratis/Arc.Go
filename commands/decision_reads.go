@@ -77,82 +77,12 @@ func (r *DecisionRead) Value() any {
 // which verification refuses.
 func (r *DecisionRead) DecisionReads() []*DecisionRead { return []*DecisionRead{r} }
 
-type decisionMode uint8
-
-const (
-	decisionProtected decisionMode = iota + 1
-	decisionValidation
-)
-
-type decisionTarget struct {
-	provider              *DecisionProvider
-	model                 reflect.Type
-	store, namespace, key string
-}
-type decisionPending struct {
-	done  chan struct{}
-	read  *DecisionRead
-	issue *issuedRead
-	err   error
-}
-type decisionReads struct {
-	mode   decisionMode
-	reads  map[decisionTarget]*decisionPending
-	issued map[*DecisionRead]*issuedRead
-}
-
 // issuedRead is the immutable issuance record for one handle. Verification uses
 // it instead of the handle's own fields, which application code can overwrite by
 // copying another DecisionRead over the handle.
 type issuedRead struct {
 	value any
 	check func(context.Context, any) error
-}
-
-var decisionState = NewStateKey[*decisionReads]()
-
-// decisionsFor admits the frame and the target's provider, then returns the
-// frame-local cache, creating it on first admitted use. The state lives in the
-// frame, so nested commands and validation-only runs never share provenance, and
-// it is discarded when the frame ends. Called under the state locks only.
-func decisionsFor(e *Execution, provider *DecisionProvider) (*decisionReads, error) {
-	f := e.frame
-	if f.registration.decisions != DecisionsProtected {
-		return nil, ErrDecisionProfile
-	}
-	if err := checkDecisionRegistration(f.registration); err != nil {
-		return nil, err
-	}
-	if f.pipeline == nil {
-		return nil, ErrDecisionProfile
-	}
-	if _, certified := f.pipeline.decisionProviders[provider]; !certified {
-		return nil, ErrDecisionProfile
-	}
-	if !f.snapshot.validationOnly && len(f.pipeline.terminal) == 0 {
-		return nil, ErrDecisionProfile // no completion owner can enroll the read
-	}
-	if value, ok := f.state[decisionState.identity].(stateValue[*decisionReads]); ok && value.value != nil {
-		return value.value, nil
-	}
-	if f.state == nil {
-		f.state = make(map[*stateIdentity]any)
-	}
-	mode := decisionProtected
-	if f.snapshot.validationOnly {
-		mode = decisionValidation
-	}
-	state := &decisionReads{mode: mode, reads: make(map[decisionTarget]*decisionPending), issued: make(map[*DecisionRead]*issuedRead)}
-	f.state[decisionState.identity] = stateValue[*decisionReads]{state}
-	return state, nil
-}
-
-func currentDecisionReads(e *Execution) (*decisionReads, error) {
-	value, ok := e.frame.state[decisionState.identity].(stateValue[*decisionReads])
-	if !ok || value.value == nil {
-		return nil, ErrDecisionRead
-	}
-	return value.value, nil
 }
 
 // ReadDecision issues a decision read for target within a protected command's
@@ -167,66 +97,16 @@ func currentDecisionReads(e *Execution) (*decisionReads, error) {
 // separate cache and never enrolls. Every failure wraps ErrDecisionRead.
 func ReadDecision(ctx context.Context, inv *Invocation, target DecisionTarget, source DecisionSource) (read *DecisionRead, err error) {
 	defer func() { err = decisionFailure(err) }()
-	if target.Provider == nil || target.Model == nil || target.Store == "" || target.Namespace == "" || target.Key == "" || nilValue(source) {
+	if !validDecisionTarget(target) || nilValue(source) {
 		return nil, ErrInvalidRegistration
 	}
 	key := decisionTarget{provider: target.Provider, model: target.Model, store: target.Store, namespace: target.Namespace, key: target.Key}
-	var pending *decisionPending
-	var state *decisionReads
-	var first bool
-	err = withState(ctx, inv, func(e *Execution) error {
-		var err error
-		state, err = decisionsFor(e, target.Provider)
-		if err != nil {
-			return err
-		}
-		pending = state.reads[key]
-		if pending == nil {
-			pending = &decisionPending{done: make(chan struct{})}
-			state.reads[key], first = pending, true
-		}
-		return nil
-	})
+	pending, state, first, err := prepareDecisionRead(ctx, inv, key)
 	if err != nil {
 		return nil, err
 	}
 	if first {
-		// Call converts a panic to an error too, so all waiters are released and
-		// a failed/panicking acquisition never leaves a permanently pending entry.
-		pending.err = boundary.Call(ctx, func(ctx context.Context) error {
-			if err := inv.Execution().Check(ctx); err != nil {
-				return err
-			}
-			if err := source.Admit(ctx); err != nil {
-				return err
-			}
-			if err := inv.Execution().Check(ctx); err != nil {
-				return err
-			}
-			value, err := source.Acquire(ctx)
-			if err != nil {
-				return err
-			}
-			if nilValue(value) {
-				return ErrDecisionRead
-			}
-			if err := inv.Execution().Check(ctx); err != nil {
-				return err
-			}
-			if err := source.Check(ctx, value); err != nil {
-				return err
-			}
-			return withState(ctx, inv, func(e *Execution) error {
-				current, err := currentDecisionReads(e)
-				if err != nil || current != state {
-					return ErrDecisionRead
-				}
-				pending.issue = &issuedRead{value: value, check: source.Check}
-				pending.read = &DecisionRead{issue: pending.issue}
-				return nil
-			})
-		})
-		close(pending.done)
+		pending.acquire(ctx, inv, state, source)
 	}
 	select {
 	case <-ctx.Done():
@@ -236,45 +116,67 @@ func ReadDecision(ctx context.Context, inv *Invocation, target DecisionTarget, s
 	if pending.err != nil {
 		return nil, pending.err
 	}
+	return pending.issueRead(ctx, inv, state, source)
+}
+
+func validDecisionTarget(target DecisionTarget) bool {
+	if target.Provider == nil || target.Model == nil {
+		return false
+	}
+	if target.Store == "" || target.Namespace == "" {
+		return false
+	}
+	return target.Key != ""
+}
+
+func (p *decisionPending) issueRead(ctx context.Context, inv *Invocation, state *decisionReads, source DecisionSource) (*DecisionRead, error) {
 	if err := inv.Execution().Check(ctx); err != nil {
 		return nil, err
 	}
-	read, issue := pending.read, pending.issue
-	if read == nil || issue == nil || read.issue != issue {
+	read, issue := p.read, p.issue
+	if read == nil || issue == nil {
 		return nil, ErrDecisionRead
 	}
-	err = boundary.Call(ctx, func(ctx context.Context) error {
-		if err := issue.check(ctx, issue.value); err != nil {
-			return err
-		}
-		// Provider checks may outlive the callback or change security continuity.
-		// Refuse the next effect even when checking itself reports success.
-		if err := inv.Execution().Check(ctx); err != nil {
-			return err
-		}
-		if read.issue != issue {
-			return ErrDecisionRead
-		}
-		if state.mode == decisionProtected {
-			return source.Enroll(ctx, issue.value)
-		}
-		return nil
-	})
-	if err != nil {
+	if read.issue != issue {
+		return nil, ErrDecisionRead
+	}
+	if err := boundary.Call(ctx, func(ctx context.Context) error {
+		return issue.checkAndEnroll(ctx, inv, read, state, source)
+	}); err != nil {
 		return nil, err
 	}
-	err = withState(ctx, inv, func(e *Execution) error {
-		current, err := currentDecisionReads(e)
-		if err != nil || current != state || read.issue != issue {
-			return ErrDecisionRead
-		}
-		current.issued[read] = issue
-		return nil
-	})
-	if err != nil {
+	if err := state.recordIssue(ctx, inv, read, issue); err != nil {
 		return nil, err
 	}
 	return read, nil
+}
+
+func (i *issuedRead) checkAndEnroll(ctx context.Context, inv *Invocation, read *DecisionRead, state *decisionReads, source DecisionSource) error {
+	if err := i.check(ctx, i.value); err != nil {
+		return err
+	}
+	// Provider checks may outlive the callback or change security continuity.
+	// Refuse the next effect even when checking itself reports success.
+	if err := inv.Execution().Check(ctx); err != nil {
+		return err
+	}
+	if read.issue != i {
+		return ErrDecisionRead
+	}
+	if state.mode == decisionProtected {
+		return source.Enroll(ctx, i.value)
+	}
+	return nil
+}
+
+func (s *decisionReads) recordIssue(ctx context.Context, inv *Invocation, read *DecisionRead, issue *issuedRead) error {
+	return withState(ctx, inv, func(e *Execution) error {
+		if !s.isCurrent(e) || read.issue != issue {
+			return ErrDecisionRead
+		}
+		s.issued[read] = issue
+		return nil
+	})
 }
 
 // VerifyDecision refuses a nil, zero, foreign or expired read: one not issued to
@@ -313,41 +215,46 @@ func VerifyDecision(ctx context.Context, inv *Invocation, read *DecisionRead) (e
 // unprotected commands may return read-less DecisionEvidence as an advisory
 // snapshot. Payloads that carry no DecisionEvidence are not inspected.
 func (f *frame) verifyProvided(payload any, payloadEvidence bool) error {
-	if payload == nil && payloadEvidence && f.registration.decisions == DecisionsProtected {
-		return decisionFailure(ErrDecisionRead)
+	if payload == nil && payloadEvidence {
+		if f.registration.decisions == DecisionsProtected {
+			return decisionFailure(ErrDecisionRead)
+		}
 	}
 	evidence, ok := payload.(DecisionEvidence)
 	if !ok {
 		return nil
 	}
 	return f.call(func(ctx context.Context, inv *Invocation) error {
-		if nilValue(evidence) {
-			return decisionFailure(ErrDecisionRead)
-		}
-		reads := evidence.DecisionReads()
-		if len(reads) == 0 {
-			if f.registration.decisions == DecisionsProtected {
-				return decisionFailure(ErrDecisionRead)
-			}
-			// An unmarked or unprotected command holds no issued reads, so
-			// evidence without reads is an advisory snapshot and carries nothing
-			// to verify. Any read it does carry is still refused below.
-			return nil
-		}
-		for _, read := range reads {
-			if err := VerifyDecision(ctx, inv, read); err != nil {
-				return err
-			}
-		}
-		return nil
+		return f.verifyDecisionEvidence(ctx, inv, evidence)
 	})
+}
+
+func (f *frame) verifyDecisionEvidence(ctx context.Context, inv *Invocation, evidence DecisionEvidence) error {
+	if nilValue(evidence) {
+		return decisionFailure(ErrDecisionRead)
+	}
+	reads := evidence.DecisionReads()
+	if len(reads) == 0 && f.registration.decisions == DecisionsProtected {
+		return decisionFailure(ErrDecisionRead)
+	}
+	// For unmarked or unprotected commands, evidence without reads is advisory.
+	// Any read supplied by such a command still fails verification.
+	for _, read := range reads {
+		if err := VerifyDecision(ctx, inv, read); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // decisionFailure retains the original cause for errors.Is/As but always adds an
 // infrastructure branch, so an allowed validation severity cannot turn a refused
 // read into success.
 func decisionFailure(err error) error {
-	if err == nil || (errors.Is(err, ErrDecisionRead) && len(boundary.Classify(err).Exceptions) > 0) {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrDecisionRead) && len(boundary.Classify(err).Exceptions) > 0 {
 		return err
 	}
 	return errors.Join(ErrDecisionRead, err)
