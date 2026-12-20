@@ -69,7 +69,7 @@ func (a *Application) registerHub(c *hubConnection) error {
 	}
 	owned := 0
 	for _, existing := range h.connections {
-		if c.owner.Equal(existing.owner) || c.anonymous && existing.anonymous && c.peer == existing.peer {
+		if c.sharesOwnerWith(existing) {
 			owned++
 		}
 	}
@@ -79,15 +79,25 @@ func (a *Application) registerHub(c *hubConnection) error {
 	h.connections[c.id] = c
 	return nil
 }
+
+func (c *hubConnection) sharesOwnerWith(existing *hubConnection) bool {
+	return c.owner.Equal(existing.owner) || c.anonymous && existing.anonymous && c.peer == existing.peer
+}
+
 func (a *Application) resolveHub(id string, owner streaming.ConnectionOwner) *hubConnection {
 	a.hubs.mu.Lock()
 	defer a.hubs.mu.Unlock()
 	c := a.hubs.connections[id]
-	if c == nil || c.ctx.Err() != nil || !c.owner.Equal(owner) {
-		return nil
+	if c.matchesOwner(owner) {
+		return c
 	}
-	return c
+	return nil
 }
+
+func (c *hubConnection) matchesOwner(owner streaming.ConnectionOwner) bool {
+	return c != nil && c.ctx.Err() == nil && c.owner.Equal(owner)
+}
+
 func (a *Application) reserveHub(c *hubConnection, control streaming.SSEControl) (*streaming.Operation, *streaming.Operation, *hubWorker, error) {
 	// All transport reservations serialize here; stale controls are no-ops even
 	// under opening saturation. Never run application code while holding locks.
@@ -102,8 +112,7 @@ func (a *Application) reserveHub(c *hubConnection, control streaming.SSEControl)
 	if c.subscriptions.StaleSubscribe(control.QueryID, control.Revision) {
 		return nil, nil, nil, nil
 	}
-	o := a.options.Observable
-	if h.openings >= o.MaxOpenings || c.openings >= o.MaxOpeningsPerConnection || h.operations >= o.MaxObservations {
+	if h.atOperationCapacity(c, a.options.Observable) {
 		return nil, nil, nil, streaming.ErrCapacity
 	}
 	operation, replaced, err := c.subscriptions.Subscribe(control.QueryID, control.Revision)
@@ -117,6 +126,12 @@ func (a *Application) reserveHub(c *hubConnection, control streaming.SSEControl)
 	c.openings++
 	return operation, replaced, worker, nil
 }
+
+// atOperationCapacity is called under both the hub and connection locks.
+func (h *hubConnections) atOperationCapacity(c *hubConnection, o ObservableOptions) bool {
+	return h.openings >= o.MaxOpenings || c.openings >= o.MaxOpeningsPerConnection || h.operations >= o.MaxObservations
+}
+
 func (a *Application) hubOpeningFinished(c *hubConnection) {
 	a.hubs.mu.Lock()
 	c.mu.Lock()
@@ -149,43 +164,15 @@ func (a *Application) closeHub(ctx context.Context, c *hubConnection) error {
 	}
 	defer func() { <-c.joinGate }()
 	err := c.writer.Close(ctx)
-	select {
-	case <-c.writer.Done():
-	case <-ctx.Done():
-		return errors.Join(err, ctx.Err())
+	err, stopped := c.awaitTransport(ctx, err)
+	if stopped {
+		return err
 	}
-	if c.readerDone != nil {
-		select {
-		case <-c.readerDone:
-		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
-		}
-	}
-	c.mu.Lock()
-	workers := make(map[*streaming.Operation]*hubWorker, len(c.workers))
-	for operation, worker := range c.workers {
-		workers[operation] = worker
-	}
-	c.mu.Unlock()
+	workers := c.workerSnapshot()
 	for operation, worker := range workers {
-		select {
-		case <-worker.done:
-		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
-		}
-		if worker.observation != nil {
-			cleanupErr := worker.observation.Close(ctx)
-			err = errors.Join(err, cleanupErr)
-			if !joinedHubCleanup(cleanupErr) {
-				return err
-			}
-		}
-		if worker.cleanupJoined != nil {
-			select {
-			case <-worker.cleanupJoined:
-			case <-ctx.Done():
-				return errors.Join(err, ctx.Err())
-			}
+		err, stopped = worker.awaitCleanup(ctx, err)
+		if stopped {
+			return err
 		}
 		a.hubJoined(c, operation)
 	}
@@ -193,6 +180,55 @@ func (a *Application) closeHub(ctx context.Context, c *hubConnection) error {
 	delete(a.hubs.connections, c.id)
 	a.hubs.mu.Unlock()
 	return err
+}
+
+func (c *hubConnection) awaitTransport(ctx context.Context, err error) (error, bool) {
+	select {
+	case <-c.writer.Done():
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err()), true
+	}
+	if c.readerDone != nil {
+		select {
+		case <-c.readerDone:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err()), true
+		}
+	}
+	return err, false
+}
+
+func (c *hubConnection) workerSnapshot() map[*streaming.Operation]*hubWorker {
+	c.mu.Lock()
+	workers := make(map[*streaming.Operation]*hubWorker, len(c.workers))
+	for operation, worker := range c.workers {
+		workers[operation] = worker
+	}
+	c.mu.Unlock()
+	return workers
+}
+
+func (worker *hubWorker) awaitCleanup(ctx context.Context, err error) (error, bool) {
+	select {
+	case <-worker.done:
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err()), true
+	}
+	if worker.observation != nil {
+		cleanupErr := worker.observation.Close(ctx)
+		err = errors.Join(err, cleanupErr)
+		if !joinedHubCleanup(cleanupErr) {
+			return err, true
+		}
+	}
+	if worker.cleanupJoined != nil {
+		select {
+		case <-worker.cleanupJoined:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err()), true
+		}
+	}
+	return err, false
 }
 func (a *Application) drainHubs() {
 	a.hubs.mu.Lock()
