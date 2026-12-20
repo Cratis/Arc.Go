@@ -137,32 +137,68 @@ func EncodeOverrides(manifest OverrideManifest, switches map[string]Switch) stri
 // base64url only, no bits beyond the entries, and at most [MaximumOverrideLength] characters.
 // Errors are one of the ErrOverrides values.
 func DecodeOverrides(text string, manifest OverrideManifest) (Overrides, error) {
+	payload, err := manifest.overridePayload(text)
+	if err != nil {
+		return Overrides{}, err
+	}
+	bytes, err := manifest.decodeOverridePayload(payload)
+	if err != nil {
+		return Overrides{}, err
+	}
+	return manifest.unpackOverrides(bytes)
+}
+
+// overridePayload is the body of an override whose envelope has been validated.
+type overridePayload string
+
+func (manifest OverrideManifest) overridePayload(text string) (overridePayload, error) {
 	if len(text) > MaximumOverrideLength {
-		return Overrides{}, ErrOverridesMalformed
+		return "", ErrOverridesMalformed
 	}
 	parts := strings.Split(text, ".")
 	if len(parts) != 3 {
-		return Overrides{}, ErrOverridesMalformed
+		return "", ErrOverridesMalformed
 	}
 	if parts[0] != OverrideEncodingVersion {
-		return Overrides{}, ErrOverridesUnsupportedEncoding
+		return "", ErrOverridesUnsupportedEncoding
 	}
-	if len(parts[1]) != 16 || strings.IndexFunc(parts[1], func(c rune) bool { return (c < '0' || c > '9') && (c < 'a' || c > 'f') }) >= 0 {
-		return Overrides{}, ErrOverridesMalformed
+	if !isOverrideManifestVersion(parts[1]) {
+		return "", ErrOverridesMalformed
 	}
 	if parts[1] != manifest.Version {
-		return Overrides{}, ErrOverridesManifestVersionMismatch
+		return "", ErrOverridesManifestVersionMismatch
 	}
+	return overridePayload(parts[2]), nil
+}
+
+func isOverrideManifestVersion(version string) bool {
+	return len(version) == 16 && strings.IndexFunc(version, func(c rune) bool {
+		return (c < '0' || c > '9') && (c < 'a' || c > 'f')
+	}) < 0
+}
+
+func (manifest OverrideManifest) decodeOverridePayload(payload overridePayload) ([]byte, error) {
+	if !payload.hasCanonicalAlphabet() {
+		return nil, ErrOverridesMalformed
+	}
+	bytes, err := base64.RawURLEncoding.Strict().DecodeString(string(payload))
+	if err != nil {
+		return nil, ErrOverridesMalformed
+	}
+	if len(bytes) > (len(manifest.Entries)*2+7)/8 || bitsBeyond(bytes, len(manifest.Entries)) {
+		return nil, ErrOverridesMalformed
+	}
+	return bytes, nil
+}
+
+func (payload overridePayload) hasCanonicalAlphabet() bool {
 	// The decoder skips line breaks; only the base64url alphabet itself is canonical.
-	if strings.IndexFunc(parts[2], func(c rune) bool {
+	return strings.IndexFunc(string(payload), func(c rune) bool {
 		return (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_'
-	}) >= 0 {
-		return Overrides{}, ErrOverridesMalformed
-	}
-	bytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
-	if err != nil || len(bytes) > (len(manifest.Entries)*2+7)/8 || bitsBeyond(bytes, len(manifest.Entries)) {
-		return Overrides{}, ErrOverridesMalformed
-	}
+	}) < 0
+}
+
+func (manifest OverrideManifest) unpackOverrides(bytes []byte) (Overrides, error) {
 	var overrides Overrides
 	for index := 0; index < len(manifest.Entries) && index/4 < len(bytes); index++ {
 		value := Switch(bytes[index/4]>>((index%4)*2)) & 3
@@ -172,22 +208,27 @@ func DecodeOverrides(text string, manifest OverrideManifest) (Overrides, error) 
 		if value == SwitchNone {
 			continue
 		}
-		entry := manifest.Entries[index]
-		if audience, ok := strings.CutPrefix(entry, AudienceEntryPrefix); ok {
-			if value == SwitchOn {
-				overrides.EnabledAudiences = append(overrides.EnabledAudiences, audience)
-			} else {
-				overrides.DisabledAudiences = append(overrides.DisabledAudiences, audience)
-			}
-		} else if path, ok := strings.CutPrefix(entry, PartEntryPrefix); ok {
-			if value == SwitchOn {
-				overrides.EnabledPaths = append(overrides.EnabledPaths, path)
-			} else {
-				overrides.DisabledPaths = append(overrides.DisabledPaths, path)
-			}
-		}
+		overrides.appendEntry(manifest.Entries[index], value)
 	}
 	return overrides.normalized(), nil
+}
+
+func (o *Overrides) appendEntry(entry string, value Switch) {
+	if audience, ok := strings.CutPrefix(entry, AudienceEntryPrefix); ok {
+		appendOverride(audience, value, &o.EnabledAudiences, &o.DisabledAudiences)
+		return
+	}
+	if path, ok := strings.CutPrefix(entry, PartEntryPrefix); ok {
+		appendOverride(path, value, &o.EnabledPaths, &o.DisabledPaths)
+	}
+}
+
+func appendOverride(entry string, value Switch, enabled, disabled *[]string) {
+	if value == SwitchOn {
+		*enabled = append(*enabled, entry)
+		return
+	}
+	*disabled = append(*disabled, entry)
 }
 
 func bitsBeyond(bytes []byte, entries int) bool {
@@ -201,56 +242,4 @@ func bitsBeyond(bytes []byte, entries int) bool {
 		return last != 0
 	}
 	return last>>inLast != 0
-}
-
-// Segments are the module, the feature (and its sub-features) and the slice of the part, the
-// segments override part paths are made of.
-func (p Part) Segments() []string {
-	segments := []string{}
-	for _, value := range []string{p.Module, p.Feature, p.Slice} {
-		for _, segment := range strings.Split(value, ".") {
-			if segment != "" {
-				segments = append(segments, segment)
-			}
-		}
-	}
-	return segments
-}
-
-// overrideOf decides what the overrides do to a part: off wins over on, and a path covers
-// everything beneath it.
-func overrideOf(part Part, overrides Overrides) Switch {
-	if len(overrides.EnabledPaths) == 0 && len(overrides.DisabledPaths) == 0 {
-		return SwitchNone
-	}
-	segments := part.Segments()
-	for _, path := range overrides.DisabledPaths {
-		if within(segments, path) {
-			return SwitchOff
-		}
-	}
-	for _, path := range overrides.EnabledPaths {
-		if within(segments, path) {
-			return SwitchOn
-		}
-	}
-	return SwitchNone
-}
-
-// partPaths are every module, feature and slice path of the parts, as override entries name them.
-func partPaths(parts []Part) []string {
-	var paths []string
-	for _, part := range parts {
-		segments := part.Segments()
-		for length := 1; length <= len(segments); length++ {
-			paths = append(paths, strings.Join(segments[:length], "/"))
-		}
-	}
-	return paths
-}
-
-// within reports whether the path segments are, or sit beneath, the "/"-separated ancestor.
-func within(segments []string, ancestor string) bool {
-	parts := strings.FieldsFunc(ancestor, func(c rune) bool { return c == '/' })
-	return len(parts) > 0 && len(parts) <= len(segments) && slices.Equal(parts, segments[:len(parts)])
 }
