@@ -4,11 +4,9 @@
 package mongodb
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"math"
-	"reflect"
 	"runtime/debug"
 	"time"
 
@@ -70,8 +68,7 @@ type Renderer[T any] struct {
 // NewRenderer validates/copies options without I/O, goroutines, callbacks or
 // client ownership transfer. It does not retain an operation scope or context.
 func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*Renderer[T], error) {
-	if collection == nil || collection.client == nil || collection.registry == nil || config.RowFilter == nil ||
-		config.MaxItems < 0 || config.MaxItems >= math.MaxInt32 || config.MaxBSONBytes < 0 || config.Timeout < 0 {
+	if !validRendererCollection(collection) || !config.valid() {
 		return nil, ErrConfiguration
 	}
 	if collection.options.Ownership == ChronicleOwned && config.Release == nil {
@@ -80,6 +77,26 @@ func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*
 	if collection.options.Ownership == ApplicationOwned && config.Release != nil {
 		return nil, ErrConfiguration
 	}
+	config.setDefaults()
+	return &Renderer[T]{collection: collection, options: config, open: func(tenant tenancy.ID) (snapshotCollection, error) {
+		c, err := collection.forTenant(tenant)
+		if err != nil {
+			return nil, err
+		}
+		return driverCollection{c}, nil
+	}, overlay: collection.forOverlay}, nil
+}
+
+func validRendererCollection[T any](collection *Collection[T]) bool {
+	return collection != nil && collection.client != nil && collection.registry != nil
+}
+
+func (config RendererOptions[T]) valid() bool {
+	return config.RowFilter != nil && config.MaxItems >= 0 && config.MaxItems < math.MaxInt32 &&
+		config.MaxBSONBytes >= 0 && config.Timeout >= 0
+}
+
+func (config *RendererOptions[T]) setDefaults() {
 	if config.MaxItems == 0 {
 		config.MaxItems = 1000
 	}
@@ -89,13 +106,6 @@ func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*
 	if config.Timeout == 0 {
 		config.Timeout = 10 * time.Second
 	}
-	return &Renderer[T]{collection: collection, options: config, open: func(tenant tenancy.ID) (snapshotCollection, error) {
-		c, err := collection.forTenant(tenant)
-		if err != nil {
-			return nil, err
-		}
-		return driverCollection{c}, nil
-	}, overlay: collection.forOverlay}, nil
 }
 
 // Execute counts authorized rows, sorts/windows on the server, copies bounded
@@ -108,113 +118,33 @@ func NewRenderer[T any](collection *Collection[T], config RendererOptions[T]) (*
 // documents ({collection}~{rehearsal}) shadowing production's. Filters, sorting,
 // paging and the total apply to the overlaid collection.
 func (r *Renderer[T]) Execute(ctx context.Context, query Find[T], c queries.QueryContext) (result queries.RendererResult[[]T], err error) {
-	if ctx == nil || r == nil || r.collection == nil || r.open == nil {
+	if ctx == nil || !r.configured() {
 		return result, ErrConfiguration
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.options.Timeout)
 	defer cancel()
 	var cursor snapshotCursor
-	defer func() {
-		if value := recover(); value != nil {
-			err = &execution.PanicError{Value: value, Stack: debug.Stack()}
-		}
-		if cursor != nil {
-			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			err = errors.Join(err, closeCursor(cleanup, cursor))
-			stop()
-		}
-		err = errors.Join(err, ctx.Err())
-		if err != nil {
-			result = queries.RendererResult[[]T]{}
-		}
-	}()
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	p := c.Parameters()
-	if findings := p.Paging.Validate(); len(findings) != 0 {
-		return result, &pagingFailure{findings}
-	}
-	if p.Paging.IsPaged && int64(p.Paging.Size) > int64(r.options.MaxItems) {
-		return result, ErrLimit
-	}
-	sort, err := r.sort(p.Sorting)
+	defer finishSnapshot(ctx, &cursor, &result, &err)
+
+	selection, err := r.prepareSnapshot(ctx, query.Filter, c)
 	if err != nil {
 		return result, err
 	}
-	row, err := r.options.RowFilter(ctx, c)
-	if err != nil {
-		return result, &operationError{"row authorization", err}
-	}
-	if row == nil {
-		return result, ErrConfiguration
-	}
-	filter, err := r.freeze(bson.D{{Key: "$and", Value: bson.A{row, nonnilFilter(query.Filter)}}})
+	collection, err := r.openSnapshot(ctx, c)
 	if err != nil {
 		return result, err
 	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	var collection snapshotCollection
-	if overlay := OverlayFrom(ctx); overlay.IsProduction() {
-		collection, err = r.open(c.Tenant())
-	} else {
-		collection, err = r.overlay(ctx, c.Tenant(), overlay)
-	}
+	total, err := r.countSnapshot(ctx, collection, selection)
 	if err != nil {
 		return result, err
 	}
-	total, err := collection.count(ctx, filter)
+	window := selection.window(r.options.MaxItems)
+	cursor, err = findSnapshotCursor(ctx, collection, selection.filter, window)
 	if err != nil {
-		return result, &operationError{"count", err}
-	}
-	if total < 0 {
-		return result, ErrValue
-	}
-	// Arc's totalPages converts to int32. Check both the integer ceiling and
-	// Arc's double-precision ceiling before that conversion.
-	if p.Paging.IsPaged && total > 0 && ((total-1)/int64(p.Paging.Size)+1 > math.MaxInt32 || math.Ceil(float64(total)/float64(p.Paging.Size)) > math.MaxInt32) {
-		return result, ErrLimit
-	}
-	if !p.Paging.IsPaged && total > int64(r.options.MaxItems) {
-		return result, ErrLimit
-	}
-	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	window := snapshotWindow{sort: sort, limit: int64(r.options.MaxItems) + 1}
-	if p.Paging.IsPaged {
-		window.skip, window.limit = int64(p.Paging.Skip()), int64(p.Paging.Size)
-	}
-	cursor, err = collection.find(ctx, filter, window)
+	raw, err := r.copySnapshot(ctx, cursor, window.limit)
 	if err != nil {
-		return result, &operationError{"find", err}
-	}
-	if cursor == nil {
-		return result, ErrValue
-	}
-	raw := make([]bson.Raw, 0)
-	var retained int64
-	for cursor.next(ctx) {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		document := cursor.current()
-		if len(raw) >= r.options.MaxItems || int64(len(raw)) >= window.limit || int64(len(document)) > r.options.MaxBSONBytes-retained {
-			return result, ErrLimit
-		}
-		copy := bson.Raw(bytes.Clone(document))
-		if copy.Validate() != nil {
-			return result, ErrValue
-		}
-		raw = append(raw, copy)
-		retained += int64(len(copy))
-	}
-	if err := cursor.err(); err != nil {
-		return result, &operationError{"cursor iteration", err}
-	}
-	if err := ctx.Err(); err != nil {
 		return result, err
 	}
 	data, err := r.materialize(ctx, raw)
@@ -224,116 +154,23 @@ func (r *Renderer[T]) Execute(ctx context.Context, query Find[T], c queries.Quer
 	return queries.RendererResult[[]T]{Data: data, TotalItems: total}, nil
 }
 
-func nonnilFilter(filter bson.D) bson.D {
-	if filter == nil {
-		return bson.D{}
-	}
-	return filter
+func (r *Renderer[T]) configured() bool {
+	return r != nil && r.collection != nil && r.open != nil
 }
 
-func (r *Renderer[T]) freeze(filter bson.D) (bson.Raw, error) {
-	return freezeFilter(r.collection.registry, filter)
-}
-
-func (r *Renderer[T]) sort(s queries.Sorting) (bson.D, error) {
-	result := bson.D{}
-	if s.Field != "" && s.Direction != queries.Unspecified {
-		name, ok := r.collection.sortNames[s.Field]
-		if !ok || (s.Direction != queries.Ascending && s.Direction != queries.Descending) {
-			return nil, &queries.SortingError{Field: "sortby"}
-		}
-		direction := int32(1)
-		if s.Direction == queries.Descending {
-			direction = -1
-		}
-		result = append(result, bson.E{Key: name, Value: direction})
-		if name == "_id" {
-			return result, nil
-		}
+func finishSnapshot[T any](ctx context.Context, cursor *snapshotCursor, result *queries.RendererResult[[]T], err *error) {
+	if value := recover(); value != nil {
+		*err = &execution.PanicError{Value: value, Stack: debug.Stack()}
 	}
-	return append(result, bson.E{Key: "_id", Value: int32(1)}), nil
-}
-
-func (r *Renderer[T]) materialize(ctx context.Context, raw []bson.Raw) ([]T, error) {
-	if r.collection.options.Ownership == ChronicleOwned {
-		identities := make([]bson.RawValue, len(raw))
-		for i := range raw {
-			identity, err := rawIdentity(raw[i])
-			if err != nil {
-				return nil, err
-			}
-			identities[i] = identity
-		}
-		data, err := r.options.Release(ctx, raw)
-		if err != nil {
-			return nil, &operationError{"release", err}
-		}
-		if len(data) != len(raw) {
-			return nil, ErrValue
-		}
-		decodedIdentities := make([]any, 0, len(raw))
-		for i := range raw {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			// Only after release, decode the identity with the declared codec.
-			// Protected fields never go through ordinary sink materialization.
-			id := reflect.New(r.collection.id.codec.typeOf).Elem()
-			if err := identities[i].UnmarshalWithRegistry(r.collection.registry, id.Addr().Interface()); err != nil {
-				return nil, ErrValue
-			}
-			// Distinct BSON IDs can coerce to the same typed identity (for
-			// example int32(1)/"1" or binary/string UUIDs). Correspondence is
-			// then ambiguous even if each released position appears equal.
-			for _, prior := range decodedIdentities {
-				if reflect.DeepEqual(prior, id.Interface()) {
-					return nil, ErrValue
-				}
-			}
-			decodedIdentities = append(decodedIdentities, id.Interface())
-			if !reflect.DeepEqual(id.Interface(), reflect.ValueOf(data[i]).Field(r.collection.id.index).Interface()) {
-				return nil, ErrValue
-			}
-		}
-		if data == nil {
-			data = []T{}
-		}
-		return data, nil
+	if *cursor != nil {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		*err = errors.Join(*err, closeCursor(cleanup, *cursor))
+		stop()
 	}
-	data := make([]T, len(raw))
-	for i := range raw {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		decoder := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(raw[i])))
-		decoder.SetRegistry(r.collection.registry)
-		if err := decoder.Decode(&data[i]); err != nil {
-			return nil, &operationError{"decode", err}
-		}
+	*err = errors.Join(*err, ctx.Err())
+	if *err != nil {
+		*result = queries.RendererResult[[]T]{}
 	}
-	return data, nil
-}
-
-func rawIdentity(raw bson.Raw) (bson.RawValue, error) {
-	elements, err := raw.Elements()
-	if err != nil {
-		return bson.RawValue{}, ErrValue
-	}
-	var identity bson.RawValue
-	for _, element := range elements {
-		if element.Key() != "_id" {
-			continue
-		}
-		if identity.Type != 0 {
-			return bson.RawValue{}, ErrValue
-		}
-		identity = element.Value()
-	}
-	if identity.Type == 0 || identity.Type == bson.TypeNull {
-		return bson.RawValue{}, ErrValue
-	}
-	identity.Value = bytes.Clone(identity.Value)
-	return identity, nil
 }
 
 // Consuming interfaces stay private: applications configure the official client,

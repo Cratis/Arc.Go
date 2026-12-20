@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/internal/localization"
@@ -89,7 +88,7 @@ func (g *Graph) Validate(ctx context.Context, scope *execution.Scope, model any)
 	} else {
 		err = run(ctx, nil)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if graphContextError(err) {
 		return nil, err
 	}
 	return results, err
@@ -99,80 +98,118 @@ func (w *walker) walk(v reflect.Value, path string, skipConcept bool, depth int)
 	if err := w.check(); err != nil {
 		return err
 	}
-	if !v.IsValid() {
+	switch v.Kind() {
+	case reflect.Invalid:
 		return nil
+	case reflect.Interface:
+		return w.walkInterface(v, path, skipConcept, depth)
 	}
-	if v.Kind() == reflect.Interface {
-		if v.IsNil() {
-			return nil
-		}
-		return w.walk(v.Elem(), path, skipConcept, depth)
-	}
-	if isNil(v.Interface()) {
+	if isNil(v.Interface()) || w.seenPointer(v) {
 		return nil
-	}
-	if v.Kind() == reflect.Pointer {
-		key := visit{v.Type(), v.Pointer()}
-		if w.visited[key] {
-			return nil
-		}
-		w.visited[key] = true
 	}
 	if depth >= modelshape.MaxDepth {
 		return ErrGraphDepth
 	}
-	registration, registered := w.graph.entries[v.Type()]
+	return w.walkNode(v, path, skipConcept, depth)
+}
+
+func (w *walker) walkInterface(v reflect.Value, path string, skipConcept bool, depth int) error {
+	if v.IsNil() {
+		return nil
+	}
+	return w.walk(v.Elem(), path, skipConcept, depth)
+}
+
+func (w *walker) seenPointer(v reflect.Value) bool {
+	if v.Kind() != reflect.Pointer {
+		return false
+	}
+	key := visit{v.Type(), v.Pointer()}
+	if w.visited[key] {
+		return true
+	}
+	w.visited[key] = true
+	return false
+}
+
+func (w *walker) walkNode(v reflect.Value, path string, skipConcept bool, depth int) error {
 	concept, err := w.graph.isConcept(v.Type())
 	if err != nil {
 		return err
 	}
-	if registered && (!concept || !skipConcept) {
-		results, err := registration.invoke(w.ctx, w.scope, v.Interface())
-		if err := w.collect(results, err, path, concept); err != nil {
+	if !concept || !skipConcept {
+		if err := w.validateRegistered(v, path, concept); err != nil {
 			return err
 		}
 	}
-	if model, ok := v.Interface().(ModelValidator); ok {
-		results, err := Invoke(w.ctx, ValidatorFunc[ModelValidator](func(ctx context.Context, m ModelValidator) ([]Result, error) { return m.Validate(ctx) }), model)
-		if err := w.collect(results, err, path, concept); err != nil {
-			return err
-		}
+	if err := w.validateModel(v, path, concept); err != nil {
+		return err
 	}
 	if concept {
 		return nil
 	}
+	return w.walkChildren(v, path, depth+1)
+}
+
+func (w *walker) validateRegistered(v reflect.Value, path string, concept bool) error {
+	registration, registered := w.graph.entries[v.Type()]
+	if !registered {
+		return nil
+	}
+	results, err := registration.invoke(w.ctx, w.scope, v.Interface())
+	return w.collect(results, err, path, concept)
+}
+
+func (w *walker) validateModel(v reflect.Value, path string, concept bool) error {
+	model, ok := v.Interface().(ModelValidator)
+	if !ok {
+		return nil
+	}
+	results, err := Invoke(w.ctx, ValidatorFunc[ModelValidator](func(ctx context.Context, m ModelValidator) ([]Result, error) { return m.Validate(ctx) }), model)
+	return w.collect(results, err, path, concept)
+}
+
+func (w *walker) walkChildren(v reflect.Value, path string, depth int) error {
 	// Dereference the representation without re-running value methods/validators:
 	// pointer and value registrations are distinct runtime nodes, not fallbacks.
-	for v.Kind() == reflect.Pointer {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 		if v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
-			return w.walk(v, path, false, depth+1)
+			return w.walk(v, path, false, depth)
 		}
 	}
 	switch v.Kind() {
 	case reflect.Struct:
-		fields, err := modelshape.Children(v.Type())
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidRegistration, err)
-		}
-		for _, field := range fields {
-			tags, err := ParseTags(field.Tag.Get("validate"))
-			if err != nil {
-				return err
-			}
-			child := modelshape.Value(v, field.Index)
-			if child.IsValid() && !child.CanInterface() {
-				continue
-			}
-			if err := w.walk(child, member(path, field.Name), tags.SkipConcept, depth+1); err != nil {
-				return err
-			}
-		}
+		return w.walkStruct(v, path, depth)
 	case reflect.Array, reflect.Slice:
-		for i := 0; i < v.Len(); i++ {
-			if err := w.walk(v.Index(i), path, false, depth+1); err != nil {
-				return err
-			}
+		return w.walkElements(v, path, depth)
+	default:
+		return nil
+	}
+}
+
+func (w *walker) walkStruct(v reflect.Value, path string, depth int) error {
+	return forEachGraphField(v.Type(), func(field modelshape.Field) error {
+		return w.walkField(v, field, path, depth)
+	})
+}
+
+func (w *walker) walkField(v reflect.Value, field modelshape.Field, path string, depth int) error {
+	tags, err := ParseTags(field.Tag.Get("validate"))
+	if err != nil {
+		return err
+	}
+	child := modelshape.Value(v, field.Index)
+	if child.IsValid() && !child.CanInterface() {
+		return nil
+	}
+	return w.walk(child, member(path, field.Name), tags.SkipConcept, depth)
+}
+
+func (w *walker) walkElements(v reflect.Value, path string, depth int) error {
+	for i := 0; i < v.Len(); i++ {
+		if err := w.walk(v.Index(i), path, false, depth); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -183,86 +220,6 @@ func (w *walker) check() error {
 		return w.scope.CheckContext(w.ctx)
 	}
 	return w.ctx.Err()
-}
-
-// collect treats joined branches separately and keeps InvocationError terminal.
-func (w *walker) collect(results []Result, err error, path string, concept bool) error {
-	if check := w.check(); check != nil {
-		return errors.Join(err, check)
-	}
-	w.results = append(w.results, atPath(results, path, concept)...)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		if _, terminal := err.(*InvocationError); !terminal {
-			for _, branch := range joined.Unwrap() {
-				if stop := w.collect(nil, branch, path, concept); stop != nil {
-					return stop
-				}
-			}
-			return nil
-		}
-	}
-	if failure, ok := err.(Failure); ok {
-		w.errors = append(w.errors, &graphFailure{cause: err, results: atPath(failure.ValidationResults(), path, concept)})
-		return nil
-	}
-	if cause := errors.Unwrap(err); cause != nil {
-		before := len(w.errors)
-		if stop := w.collect(nil, cause, path, concept); stop != nil {
-			if len(w.errors) != before {
-				return stop
-			}
-			return err
-		}
-		// Keep outer diagnostic identities while using the mapped child findings.
-		if len(w.errors) == before+1 {
-			if failure, ok := w.errors[before].(Failure); ok {
-				w.errors[before] = &graphFailure{cause: err, results: failure.ValidationResults()}
-			}
-		}
-		return nil
-	}
-	return err
-}
-
-type graphFailure struct {
-	cause   error
-	results []Result
-}
-
-func (e *graphFailure) Error() string               { return "model validation failed" }
-func (e *graphFailure) Unwrap() error               { return e.cause }
-func (e *graphFailure) ValidationResults() []Result { return cloneResults(e.results) }
-
-func atPath(results []Result, path string, concept bool) []Result {
-	results = cloneResults(results)
-	for i := range results {
-		if concept && path != "" {
-			results[i].Members = []string{path}
-			continue
-		}
-		for j, name := range results[i].Members {
-			if concept && strings.EqualFold(name, "value") {
-				name = ""
-			}
-			results[i].Members[j] = member(path, name)
-		}
-	}
-	return results
-}
-func member(path, name string) string {
-	if path == "" {
-		return name
-	}
-	if name == "" {
-		return path
-	}
-	return path + "." + name
 }
 
 // CheckType validates statically visible graph/tag shapes without invoking
@@ -301,17 +258,29 @@ func (g *Graph) checkShape(t reflect.Type, visited map[reflect.Type]bool, depth 
 	case reflect.Pointer, reflect.Array, reflect.Slice:
 		return g.checkShape(t.Elem(), visited, depth+1)
 	case reflect.Struct:
-		fields, err := modelshape.Children(t)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidRegistration, err)
+		return g.checkStructShape(t, visited, depth+1)
+	default:
+		return nil
+	}
+}
+
+func (g *Graph) checkStructShape(t reflect.Type, visited map[reflect.Type]bool, depth int) error {
+	return forEachGraphField(t, func(field modelshape.Field) error {
+		if _, err := ParseTags(field.Tag.Get("validate")); err != nil {
+			return err
 		}
-		for _, field := range fields {
-			if _, err := ParseTags(field.Tag.Get("validate")); err != nil {
-				return err
-			}
-			if err := g.checkShape(field.Type, visited, depth+1); err != nil {
-				return err
-			}
+		return g.checkShape(field.Type, visited, depth)
+	})
+}
+
+func forEachGraphField(t reflect.Type, walkField func(modelshape.Field) error) error {
+	fields, err := modelshape.Children(t)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRegistration, err)
+	}
+	for _, field := range fields {
+		if err := walkField(field); err != nil {
+			return err
 		}
 	}
 	return nil

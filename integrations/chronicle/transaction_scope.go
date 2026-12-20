@@ -116,7 +116,7 @@ func (i *Integration) observeCommit(ctx context.Context, inv *commands.Invocatio
 	}
 	// Without an attributed immediate-append observation Arc cannot distinguish
 	// no work from an unobserved commit, so operations fail closed.
-	if isNil(i.options.Appends) || !tx.observed || tx.unsubscribe == nil {
+	if !i.hasAppendObservation(tx) {
 		return unknown, ErrUnsupported
 	}
 	if tx.immediate.Disposition != commands.NoPersistedWork {
@@ -127,6 +127,11 @@ func (i *Integration) observeCommit(ctx context.Context, inv *commands.Invocatio
 	}
 	return commands.CompletionReport{Disposition: commands.NoPersistedWork}, nil
 }
+
+func (i *Integration) hasAppendObservation(tx *transaction) bool {
+	return !isNil(i.options.Appends) && tx.observed && tx.unsubscribe != nil
+}
+
 func (i *Integration) transaction(ctx context.Context, inv *commands.Invocation) (*transaction, error) {
 	if inv == nil || inv.CommandContext().IsValidationOnly() {
 		return nil, commands.ErrExecutionMismatch
@@ -175,93 +180,68 @@ func (i *Integration) stage(ctx context.Context, inv *commands.Invocation, batch
 	if err != nil {
 		return err
 	}
-	if tx.bound && (tx.coordinates != frame.coordinates || tx.actor != frame.actor) {
+	if tx.boundToDifferentFrame(frame) {
 		return ErrMismatch
 	}
+	return i.stageBatch(ctx, inv, tx, frame, batch)
+}
+
+func (tx *transaction) boundToDifferentFrame(frame *commandFrame) bool {
+	return tx.bound && (tx.coordinates != frame.coordinates || tx.actor != frame.actor)
+}
+
+func (i *Integration) stageBatch(ctx context.Context, inv *commands.Invocation, tx *transaction, frame *commandFrame, batch Batch) error {
 	// Preflight the complete enrollment before connection, scope reads or staging.
-	for _, entry := range batch.Entries {
-		if err = i.preflight(EventValue{entry: entry, explicit: true}); err != nil {
-			return err
-		}
+	if err := i.preflightEntries(batch.Entries); err != nil {
+		return err
 	}
-	for index, scope := range batch.Scopes {
-		if err = validateScope(scope); err != nil {
-			return err
-		}
-		if scope.Expectation.Kind == Resolve {
-			if isNil(i.options.Concurrency) {
-				return ErrUnsupported
-			}
-			resolved, resolveErr := i.options.Concurrency.ResolveScope(frame.context(ctx), ScopeRequest{Coordinates: frame.coordinates, Filter: scope.Filter})
-			if resolveErr != nil {
-				return resolveErr
-			}
-			resolved.Label = scope.Label
-			batch.Scopes[index] = resolved
-		}
+	if stop, err := i.resolveExplicitScopes(ctx, frame, batch.Scopes); stop {
+		return err
 	}
 	if len(batch.Entries) == 0 && len(batch.Scopes) == 0 {
 		return nil
 	}
-	if frame.options.ConcurrencySourceType || frame.options.ConcurrencyStreamType || frame.options.ConcurrencyStreamID {
-		if isNil(i.options.Concurrency) {
-			return ErrUnsupported
-		}
-		for _, entry := range batch.Entries {
-			explicit := false
-			for _, scope := range batch.Scopes {
-				if scope.Label == string(entry.Source) {
-					explicit = true
-					break
-				}
-			}
-			if explicit {
-				continue
-			}
-			filter := Filter{Source: entry.Source}
-			if frame.options.ConcurrencySourceType {
-				filter.Route.SourceType = entry.Route.SourceType
-			}
-			if frame.options.ConcurrencyStreamType {
-				filter.Route.StreamType = entry.Route.StreamType
-			}
-			if frame.options.ConcurrencyStreamID {
-				filter.Route.StreamID = entry.Route.StreamID
-			}
-			cacheKey := string(entry.Source) + "\x00" + filter.Route.SourceType + "\x00" + filter.Route.StreamType + "\x00" + filter.Route.StreamID
-			scope, found := frame.scopes[cacheKey]
-			if !found {
-				scope, err = i.options.Concurrency.ResolveScope(frame.context(ctx), ScopeRequest{Coordinates: frame.coordinates, Filter: filter})
-				if err != nil {
-					return err
-				}
-				frame.scopes[cacheKey] = scope
-			}
-			batch.Scopes = append(batch.Scopes, scope)
-		}
-	}
-	// Keep only scope diagnostics, never event payloads. Repeated identical checks
-	// are enrolled once; incompatible source boundaries fail before any append.
-	unique := map[string]LabeledScope{}
-	var scopes []LabeledScope
-	for _, scope := range batch.Scopes {
-		if err = validateScope(scope); err != nil {
+	return i.stageWithScopes(ctx, inv, tx, frame, batch)
+}
+
+func (i *Integration) preflightEntries(entries []Entry) error {
+	for _, entry := range entries {
+		if err := i.preflight(EventValue{entry: entry, explicit: true}); err != nil {
 			return err
 		}
-		if prior, found := tx.scopes[scope.Label]; found {
-			if !reflect.DeepEqual(prior, scope) {
-				return ErrMismatch
-			}
+	}
+	return nil
+}
+
+func (i *Integration) resolveExplicitScopes(ctx context.Context, frame *commandFrame, scopes []LabeledScope) (bool, error) {
+	for index, scope := range scopes {
+		if err := validateScope(scope); err != nil {
+			return true, err
+		}
+		if scope.Expectation.Kind != Resolve {
 			continue
 		}
-		if prior, found := unique[scope.Label]; found {
-			if !reflect.DeepEqual(prior, scope) {
-				return ErrMismatch
-			}
-			continue
+		if isNil(i.options.Concurrency) {
+			return true, ErrUnsupported
 		}
-		unique[scope.Label] = scope
-		scopes = append(scopes, scope)
+		resolved, err := i.options.Concurrency.ResolveScope(frame.context(ctx), ScopeRequest{Coordinates: frame.coordinates, Filter: scope.Filter})
+		if err != nil {
+			return true, err
+		}
+		resolved.Label = scope.Label
+		scopes[index] = resolved
+	}
+	return false, nil
+}
+
+func (i *Integration) stageWithScopes(ctx context.Context, inv *commands.Invocation, tx *transaction, frame *commandFrame, batch Batch) error {
+	scopes, stop, err := i.addDefaultScopes(ctx, frame, batch)
+	if stop {
+		return err
+	}
+	scopes, unique, stop, err := tx.pendingScopes(scopes)
+	if stop {
+		return err
 	}
 	batch.Scopes = scopes
 	if err = i.bind(ctx, tx, frame); err != nil {
@@ -278,6 +258,98 @@ func (i *Integration) stage(ctx context.Context, inv *commands.Invocation, batch
 	}
 	return nil
 }
+
+func (i *Integration) addDefaultScopes(ctx context.Context, frame *commandFrame, batch Batch) ([]LabeledScope, bool, error) {
+	if !frame.usesDefaultScopes() {
+		return batch.Scopes, false, nil
+	}
+	if isNil(i.options.Concurrency) {
+		return nil, true, ErrUnsupported
+	}
+	for _, entry := range batch.Entries {
+		if hasScopeLabel(batch.Scopes, string(entry.Source)) {
+			continue
+		}
+		scope, err := i.defaultScope(ctx, frame, entry)
+		if err != nil {
+			return nil, true, err
+		}
+		batch.Scopes = append(batch.Scopes, scope)
+	}
+	return batch.Scopes, false, nil
+}
+
+func (frame *commandFrame) usesDefaultScopes() bool {
+	return frame.options.ConcurrencySourceType || frame.options.ConcurrencyStreamType || frame.options.ConcurrencyStreamID
+}
+
+func hasScopeLabel(scopes []LabeledScope, label string) bool {
+	for _, scope := range scopes {
+		if scope.Label == label {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *Integration) defaultScope(ctx context.Context, frame *commandFrame, entry Entry) (LabeledScope, error) {
+	filter := frame.defaultScopeFilter(entry)
+	cacheKey := string(entry.Source) + "\x00" + filter.Route.SourceType + "\x00" + filter.Route.StreamType + "\x00" + filter.Route.StreamID
+	scope, found := frame.scopes[cacheKey]
+	if !found {
+		var err error
+		scope, err = i.options.Concurrency.ResolveScope(frame.context(ctx), ScopeRequest{Coordinates: frame.coordinates, Filter: filter})
+		if err != nil {
+			return scope, err
+		}
+		frame.scopes[cacheKey] = scope
+	}
+	return scope, nil
+}
+
+func (frame *commandFrame) defaultScopeFilter(entry Entry) Filter {
+	filter := Filter{Source: entry.Source}
+	if frame.options.ConcurrencySourceType {
+		filter.Route.SourceType = entry.Route.SourceType
+	}
+	if frame.options.ConcurrencyStreamType {
+		filter.Route.StreamType = entry.Route.StreamType
+	}
+	if frame.options.ConcurrencyStreamID {
+		filter.Route.StreamID = entry.Route.StreamID
+	}
+	return filter
+}
+
+func (tx *transaction) pendingScopes(batchScopes []LabeledScope) ([]LabeledScope, map[string]LabeledScope, bool, error) {
+	// Keep only scope diagnostics, never event payloads. Repeated identical checks
+	// are enrolled once; incompatible source boundaries fail before any append.
+	unique := map[string]LabeledScope{}
+	var scopes []LabeledScope
+	for _, scope := range batchScopes {
+		if err := validateScope(scope); err != nil {
+			return nil, nil, true, err
+		}
+		if prior, found := tx.priorScope(unique, scope.Label); found {
+			if !reflect.DeepEqual(prior, scope) {
+				return nil, nil, true, ErrMismatch
+			}
+			continue
+		}
+		unique[scope.Label] = scope
+		scopes = append(scopes, scope)
+	}
+	return scopes, unique, false, nil
+}
+
+func (tx *transaction) priorScope(unique map[string]LabeledScope, label string) (LabeledScope, bool) {
+	if prior, found := tx.scopes[label]; found {
+		return prior, true
+	}
+	prior, found := unique[label]
+	return prior, found
+}
+
 func (i *Integration) complete(ctx context.Context, inv *commands.Invocation, result commands.Result[any]) (commands.CompletionReport, error) {
 	tx, err := i.transaction(ctx, inv)
 	if err != nil {
@@ -307,6 +379,21 @@ func (i *Integration) finish(ctx context.Context, inv *commands.Invocation, tx *
 	tx.mu.Lock()
 	poison, immediate := tx.poisoned, tx.immediate
 	tx.mu.Unlock()
+	result, err := i.finishOwner(ctx, inv, tx, success, poison)
+	failure := errors.Join(poison, err)
+	if success && poison == nil {
+		failure = result.Failure(inv.CommandContext().Command(), err)
+	}
+	result.Report = mergeObserved(result.Report, immediate)
+	failure = reportNoWorkFailure(ctx, inv, result.Report, failure)
+	i.logUncertainOutcome(ctx, inv, tx, result.Report)
+	tx.mu.Lock()
+	tx.result, tx.failure = result, failure
+	tx.mu.Unlock()
+	return result.Report, failure
+}
+
+func (i *Integration) finishOwner(ctx context.Context, inv *commands.Invocation, tx *transaction, success bool, poison error) (CommitResult, error) {
 	result := CommitResult{}
 	var err error
 	if !success || poison != nil {
@@ -324,21 +411,24 @@ func (i *Integration) finish(ctx context.Context, inv *commands.Invocation, tx *
 			result, err = tx.owner.Commit(frame.context(ctx))
 		}
 	}
-	failure := errors.Join(poison, err)
-	if success && poison == nil {
-		failure = result.Failure(inv.CommandContext().Command(), err)
-	}
-	result.Report = mergeObserved(result.Report, immediate)
-	if failure != nil && result.Report.Disposition == commands.NoPersistedWork {
+	return result, err
+}
+
+func reportNoWorkFailure(ctx context.Context, inv *commands.Invocation, report commands.CompletionReport, failure error) error {
+	if failure != nil && report.Disposition == commands.NoPersistedWork {
 		// Explicit no-work evidence prevents Arc from treating an errored terminal
 		// callback with no observation as an uncertain persistence attempt.
-		failure = errors.Join(failure, commands.ReportCommit(ctx, inv, result.Report))
+		return errors.Join(failure, commands.ReportCommit(ctx, inv, report))
 	}
-	if logger := i.options.Logger; logger != nil && (result.Report.Disposition == commands.OutcomeUnknown || result.Report.Disposition == commands.MixedCommit) {
+	return failure
+}
+
+func (i *Integration) logUncertainOutcome(ctx context.Context, inv *commands.Invocation, tx *transaction, report commands.CompletionReport) {
+	logger := i.options.Logger
+	if logger == nil {
+		return
+	}
+	if report.Disposition == commands.OutcomeUnknown || report.Disposition == commands.MixedCommit {
 		logger.ErrorContext(ctx, "Chronicle outcome unknown; reconcile before resubmission", "correlationId", inv.CommandContext().CorrelationID(), "store", tx.coordinates.Store, "namespace", tx.coordinates.Namespace, "sequence", tx.coordinates.Sequence)
 	}
-	tx.mu.Lock()
-	tx.result, tx.failure = result, failure
-	tx.mu.Unlock()
-	return result.Report, failure
 }

@@ -22,6 +22,10 @@ var (
 // Zero limits default to 1024 distinct IDs and 64 outstanding operations.
 type SubscriptionOptions struct{ MaxIDs, MaxOperations, MaxQueryIDBytes int }
 
+func (o SubscriptionOptions) valid() bool {
+	return o.MaxIDs >= 0 && o.MaxOperations >= 0 && o.MaxQueryIDBytes >= 0
+}
+
 // Operation is an internal identity token with independent cancellation. Tokens
 // are compared by pointer identity. Context lifetime is connection-owned. Done
 // closes only after the worker has joined its source/resources and calls Joined.
@@ -50,6 +54,19 @@ type subscriptionState struct {
 	current  *Operation
 }
 
+func (state subscriptionState) subscribeIsStale(revision *Revision) bool {
+	return state.revision != nil && (revision == nil || *revision <= *state.revision)
+}
+
+func (state subscriptionState) unsubscribeIsNoOp(revision *Revision, exists bool) bool {
+	if state.revision != nil {
+		if revision == nil || *revision < *state.revision {
+			return true
+		}
+	}
+	return !exists && revision == nil
+}
+
 // Subscriptions owns revision high-water marks for one physical connection.
 // Tombstones are never evicted while it lives. Replaced but unjoined workers
 // count toward capacity. No callback or network operation runs under its mutex.
@@ -64,7 +81,7 @@ type Subscriptions struct {
 
 // NewSubscriptions validates copied limits without starting work.
 func NewSubscriptions(ctx context.Context, options SubscriptionOptions) (*Subscriptions, error) {
-	if ctx == nil || options.MaxIDs < 0 || options.MaxOperations < 0 || options.MaxQueryIDBytes < 0 {
+	if ctx == nil || !options.valid() {
 		return nil, ErrControl
 	}
 	if options.MaxIDs == 0 {
@@ -95,7 +112,11 @@ func (s *Subscriptions) StaleSubscribe(id string, revision *Revision) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.states[id]
-	return state.revision != nil && (revision == nil || *revision <= *state.revision)
+	return state.subscribeIsStale(revision)
+}
+
+func (s *Subscriptions) atIDCapacityLocked(exists bool) bool {
+	return !exists && len(s.states) >= s.options.MaxIDs
 }
 
 // Subscribe reserves one opening owner, or returns nil for duplicate/stale controls.
@@ -112,11 +133,11 @@ func (s *Subscriptions) Subscribe(id string, revision *Revision) (operation, rep
 		return nil, nil, ErrDraining
 	}
 	state, exists := s.states[id]
-	if state.revision != nil && (revision == nil || *revision <= *state.revision) {
+	if state.subscribeIsStale(revision) {
 		s.mu.Unlock()
 		return nil, nil, nil
 	}
-	if !exists && len(s.states) >= s.options.MaxIDs || len(s.operations) >= s.options.MaxOperations {
+	if s.atIDCapacityLocked(exists) || len(s.operations) >= s.options.MaxOperations {
 		s.mu.Unlock()
 		return nil, nil, ErrCapacity
 	}
@@ -145,15 +166,11 @@ func (s *Subscriptions) Unsubscribe(id string, revision *Revision) error {
 		return ErrDraining
 	}
 	state, exists := s.states[id]
-	if state.revision != nil && (revision == nil || *revision < *state.revision) {
+	if state.unsubscribeIsNoOp(revision, exists) {
 		s.mu.Unlock()
 		return nil
 	}
-	if !exists && revision == nil {
-		s.mu.Unlock()
-		return nil
-	}
-	if !exists && len(s.states) >= s.options.MaxIDs {
+	if s.atIDCapacityLocked(exists) {
 		s.mu.Unlock()
 		return ErrCapacity
 	}

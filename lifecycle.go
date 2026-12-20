@@ -103,27 +103,14 @@ func (a *Application) Start(ctx context.Context) error {
 	l.state = stateStarting
 	l.startDone = make(chan struct{})
 	l.mu.Unlock()
-	var entered []lifecycleEntry
-	var err error
-	for _, hook := range l.hooks {
-		entered = append(entered, hook)
-		err = boundary.Call(ctx, hook.participant.Start)
-		if err != nil {
-			break
-		}
-	}
-	if err == nil {
-		err = ctx.Err()
-	}
+	return a.startHooks(ctx)
+}
+
+func (a *Application) startHooks(ctx context.Context) error {
+	l := &a.life
+	entered, err := enterLifecycleHooks(ctx, l.hooks)
 	if err != nil {
-		cleanup, cancel, cleanupErr := boundary.CleanupContext(ctx, a.options.CleanupTimeout)
-		if cleanupErr == nil {
-			for i := len(entered) - 1; i >= 0; i-- {
-				cleanupErr = errors.Join(cleanupErr, boundary.Call(cleanup, entered[i].participant.Stop))
-			}
-			cancel()
-		}
-		err = errors.Join(err, cleanupErr)
+		err = a.rollbackStartup(ctx, entered, err)
 	}
 	l.mu.Lock()
 	l.startErr = err
@@ -138,6 +125,29 @@ func (a *Application) Start(ctx context.Context) error {
 	a.warnStartupSettings(ctx, err)
 	return err
 }
+
+func enterLifecycleHooks(ctx context.Context, hooks []lifecycleEntry) ([]lifecycleEntry, error) {
+	var entered []lifecycleEntry
+	for _, hook := range hooks {
+		entered = append(entered, hook)
+		if err := boundary.Call(ctx, hook.participant.Start); err != nil {
+			return entered, err
+		}
+	}
+	return entered, ctx.Err()
+}
+
+func (a *Application) rollbackStartup(ctx context.Context, entered []lifecycleEntry, err error) error {
+	cleanup, cancel, cleanupErr := boundary.CleanupContext(ctx, a.options.CleanupTimeout)
+	if cleanupErr == nil {
+		for i := len(entered) - 1; i >= 0; i-- {
+			cleanupErr = errors.Join(cleanupErr, boundary.Call(cleanup, entered[i].participant.Stop))
+		}
+		cancel()
+	}
+	return errors.Join(err, cleanupErr)
+}
+
 func (a *Application) startResult() error {
 	a.life.mu.Lock()
 	defer a.life.mu.Unlock()
@@ -204,11 +214,7 @@ func (a *Application) Shutdown(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
-		if l.state == stateStopped || l.state == stateFailed {
-			err := l.stopErr
-			if l.state == stateFailed {
-				err = l.startErr
-			}
+		if err, terminal := l.shutdownResult(); terminal {
 			l.mu.Unlock()
 			return err
 		}
@@ -226,66 +232,91 @@ func (a *Application) Shutdown(ctx context.Context) error {
 		l.shutdownDone = make(chan struct{})
 		idle := l.idle
 		l.mu.Unlock()
-		a.drainHubs()
-		var err error
-		if observations, ok := a.queries.(queries.ObservablePipeline); ok {
-			err = observations.CloseObservations(ctx)
+		return a.finishShutdown(ctx, idle)
+	}
+}
+
+// shutdownResult is called under mu and returns a result only in a terminal state.
+func (l *lifetime) shutdownResult() (error, bool) {
+	if l.state == stateStopped || l.state == stateFailed {
+		err := l.stopErr
+		if l.state == stateFailed {
+			err = l.startErr
 		}
-		err = errors.Join(err, a.closeHubs(ctx))
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			// Cancellation is not a join. Retain transports, scopes and hooks for
-			// a later shutdown attempt, including failed-opening cleanup.
-			l.mu.Lock()
-			for _, cancel := range l.active {
-				cancel()
-			}
-			close(l.shutdownDone)
-			l.shutdownDone = nil
-			l.mu.Unlock()
-			return errors.Join(err, ctx.Err())
-		}
-		err = errors.Join(err, a.shutdownServer(ctx))
-		select {
-		case <-idle:
-		case <-ctx.Done():
-			l.mu.Lock()
-			for _, cancel := range l.active {
-				cancel()
-			}
-			close(l.shutdownDone)
-			l.shutdownDone = nil
-			l.mu.Unlock()
-			return errors.Join(err, ctx.Err())
-		}
-		// Work is joined before disposal. A budget expired at this point leaves hooks
-		// untouched so a later caller can continue safely.
+		return err, true
+	}
+	return nil, false
+}
+
+func (a *Application) finishShutdown(ctx context.Context, idle <-chan struct{}) error {
+	l := &a.life
+	a.drainHubs()
+	var err error
+	if observations, ok := a.queries.(queries.ObservablePipeline); ok {
+		err = observations.CloseObservations(ctx)
+	}
+	err = errors.Join(err, a.closeHubs(ctx))
+	if shutdownInterrupted(ctx, err) {
+		// Cancellation is not a join. Retain transports, scopes and hooks for
+		// a later shutdown attempt, including failed-opening cleanup.
+		l.cancelShutdownWork()
+		return errors.Join(err, ctx.Err())
+	}
+	err = errors.Join(err, a.shutdownServer(ctx))
+	select {
+	case <-idle:
+	case <-ctx.Done():
+		l.cancelShutdownWork()
+		return errors.Join(err, ctx.Err())
+	}
+	// Work is joined before disposal. A budget expired at this point leaves hooks
+	// untouched so a later caller can continue safely.
+	if ctx.Err() != nil {
+		l.mu.Lock()
+		l.signalShutdownDone()
+		l.mu.Unlock()
+		return errors.Join(err, ctx.Err())
+	}
+	return l.stopHooks(ctx, err)
+}
+
+func shutdownInterrupted(ctx context.Context, err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil
+}
+
+func (l *lifetime) cancelShutdownWork() {
+	l.mu.Lock()
+	for _, cancel := range l.active {
+		cancel()
+	}
+	l.signalShutdownDone()
+	l.mu.Unlock()
+}
+
+// signalShutdownDone is called under mu by the owner of this shutdown attempt.
+func (l *lifetime) signalShutdownDone() {
+	close(l.shutdownDone)
+	l.shutdownDone = nil
+}
+
+func (l *lifetime) stopHooks(ctx context.Context, err error) error {
+	for len(l.entered) > 0 {
 		if ctx.Err() != nil {
 			l.mu.Lock()
-			close(l.shutdownDone)
-			l.shutdownDone = nil
+			l.stopErr = errors.Join(l.stopErr, err)
+			l.signalShutdownDone()
 			l.mu.Unlock()
 			return errors.Join(err, ctx.Err())
 		}
-		for len(l.entered) > 0 {
-			if ctx.Err() != nil {
-				l.mu.Lock()
-				l.stopErr = errors.Join(l.stopErr, err)
-				close(l.shutdownDone)
-				l.shutdownDone = nil
-				l.mu.Unlock()
-				return errors.Join(err, ctx.Err())
-			}
-			i := len(l.entered) - 1
-			err = errors.Join(err, boundary.Call(ctx, l.entered[i].participant.Stop))
-			l.entered = l.entered[:i]
-		}
-		err = errors.Join(l.stopErr, err)
-		l.mu.Lock()
-		l.stopErr = err
-		l.state = stateStopped
-		close(l.shutdownDone)
-		l.shutdownDone = nil
-		l.mu.Unlock()
-		return err
+		i := len(l.entered) - 1
+		err = errors.Join(err, boundary.Call(ctx, l.entered[i].participant.Stop))
+		l.entered = l.entered[:i]
 	}
+	err = errors.Join(l.stopErr, err)
+	l.mu.Lock()
+	l.stopErr = err
+	l.state = stateStopped
+	l.signalShutdownDone()
+	l.mu.Unlock()
+	return err
 }

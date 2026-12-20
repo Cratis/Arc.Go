@@ -177,7 +177,7 @@ type Recorder struct {
 
 // NewRecorder constructs bounded state without I/O, callbacks or goroutines.
 func NewRecorder(options Options) (*Recorder, error) {
-	if options.ArtifactLimit < 0 || options.ArtifactLimit > 1000 || options.EventCapacity < 0 || options.EventCapacity > 65536 {
+	if !validCapacity(options.ArtifactLimit, 1000) || !validCapacity(options.EventCapacity, 65536) {
 		return nil, errors.New("invalid diagnostics capacity")
 	}
 	if options.ArtifactLimit == 0 {
@@ -187,6 +187,10 @@ func NewRecorder(options Options) (*Recorder, error) {
 		options.EventCapacity = 256
 	}
 	return &Recorder{limit: options.ArtifactLimit, labels: make(map[string]struct{}), metrics: make(map[key]Metric), events: make([]Observation, options.EventCapacity)}, nil
+}
+
+func validCapacity(capacity, maximum int) bool {
+	return capacity >= 0 && capacity <= maximum
 }
 
 // Register admits frozen artifact identities, sorted within this batch. Earlier
@@ -205,11 +209,15 @@ func (r *Recorder) Register(names []string) {
 		if len(r.labels) >= r.limit {
 			break
 		}
-		if name == "" || name == Other || len(name) > 512 {
+		if !registrableLabel(name) {
 			continue
 		}
 		r.labels[strings.Clone(name)] = struct{}{}
 	}
+}
+
+func registrableLabel(name string) bool {
+	return name != "" && name != Other && len(name) <= 512
 }
 
 // Label returns a registered identity or _other without retaining unknown input.
@@ -237,6 +245,13 @@ func (r *Recorder) Record(event Observation) {
 	if r.limit == 0 {
 		return
 	}
+	event = r.normalizeObservation(event)
+	r.accumulateMetric(event)
+	r.enqueueObservation(event)
+}
+
+// normalizeObservation requires r.mu.
+func (r *Recorder) normalizeObservation(event Observation) Observation {
 	if _, ok := r.labels[event.Artifact]; !ok {
 		event.Artifact = Other
 	} else {
@@ -254,9 +269,18 @@ func (r *Recorder) Record(event Observation) {
 	if event.Outcome > Error {
 		event.Outcome = Error
 	}
-	if event.Seconds < 0 || math.IsNaN(event.Seconds) || math.IsInf(event.Seconds, 0) {
+	if invalidDuration(event.Seconds) {
 		event.Seconds = 0
 	}
+	return event
+}
+
+func invalidDuration(seconds float64) bool {
+	return seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0)
+}
+
+// accumulateMetric requires r.mu.
+func (r *Recorder) accumulateMetric(event Observation) {
 	k := key{event.Artifact, event.Operation, event.Transport, event.Phase, event.Outcome}
 	metric := r.metrics[k]
 	seconds := metric.Seconds + event.Seconds
@@ -267,6 +291,10 @@ func (r *Recorder) Record(event Observation) {
 	metric.Seconds = seconds
 	metric.Count++
 	r.metrics[k] = metric
+}
+
+// enqueueObservation requires r.mu.
+func (r *Recorder) enqueueObservation(event Observation) {
 	if event.Phase == Delivered {
 		return
 	}
@@ -317,9 +345,25 @@ func (r *Recorder) Snapshot() Snapshot {
 // may invoke callbacks concurrently/out of order. A blocked callback blocks Drain;
 // no timeout goroutine is created. Applications must own cancellation/export I/O.
 func (r *Recorder) Drain(limit int, observe func(Observation) error) DrainReport {
-	if r == nil || limit <= 0 || observe == nil {
+	if r == nil {
 		return DrainReport{}
 	}
+	if limit <= 0 || observe == nil {
+		return DrainReport{}
+	}
+	batch := r.dequeue(limit)
+	report := DrainReport{Removed: len(batch)}
+	for _, event := range batch {
+		exportObservation(observe, event, &report)
+	}
+	r.mu.Lock()
+	r.exportErrors += uint64(report.Errors)
+	r.exportPanics += uint64(report.Panics)
+	r.mu.Unlock()
+	return report
+}
+
+func (r *Recorder) dequeue(limit int) []Observation {
 	r.mu.Lock()
 	n := min(limit, r.count)
 	batch := make([]Observation, n)
@@ -330,25 +374,19 @@ func (r *Recorder) Drain(limit int, observe func(Observation) error) DrainReport
 	}
 	r.count -= n
 	r.mu.Unlock()
-	report := DrainReport{Removed: n}
-	for _, event := range batch {
-		func() {
-			returned := false
-			defer func() {
-				if !returned {
-					_ = recover()
-					report.Panics++
-				}
-			}()
-			if observe(event) != nil {
-				report.Errors++
-			}
-			returned = true
-		}()
+	return batch
+}
+
+func exportObservation(observe func(Observation) error, event Observation, report *DrainReport) {
+	returned := false
+	defer func() {
+		if !returned {
+			_ = recover()
+			report.Panics++
+		}
+	}()
+	if observe(event) != nil {
+		report.Errors++
 	}
-	r.mu.Lock()
-	r.exportErrors += uint64(report.Errors)
-	r.exportPanics += uint64(report.Panics)
-	r.mu.Unlock()
-	return report
+	returned = true
 }

@@ -50,31 +50,36 @@ func ParseSSEControl(body []byte, subscribe bool) (SSEControl, error) {
 	if err := uniqueJSON(body); err != nil {
 		return SSEControl{}, err
 	}
-	var control SSEControl
-	if subscribe {
-		if err := json.Unmarshal(body, &control); err != nil {
-			return SSEControl{}, ErrControl
-		}
-	} else {
-		// request is not part of the unsubscribe DTO; treat it like any other
-		// unknown field instead of applying subscribe-specific value constraints.
-		var unsubscribe struct {
-			ConnectionID string    `json:"connectionId"`
-			QueryID      string    `json:"queryId"`
-			Revision     *Revision `json:"revision"`
-		}
-		if err := json.Unmarshal(body, &unsubscribe); err != nil {
-			return SSEControl{}, ErrControl
-		}
-		control.ConnectionID, control.QueryID, control.Revision = unsubscribe.ConnectionID, unsubscribe.QueryID, unsubscribe.Revision
+	control, err := decodeSSEControl(body, subscribe)
+	if err != nil {
+		return SSEControl{}, ErrControl
 	}
 	if !validControlID(control.ConnectionID) || !validControlID(control.QueryID) {
 		return SSEControl{}, ErrControl
 	}
-	if subscribe && !validSSESubscription(control.Request) {
+	if subscribe && !validSubscriptionRequest(control.Request) {
 		return SSEControl{}, ErrControl
 	}
 	return control, nil
+}
+
+func decodeSSEControl(body []byte, subscribe bool) (SSEControl, error) {
+	if subscribe {
+		var control SSEControl
+		err := json.Unmarshal(body, &control)
+		return control, err
+	}
+	// request is not part of the unsubscribe DTO; treat it like any other
+	// unknown field instead of applying subscribe-specific value constraints.
+	var unsubscribe struct {
+		ConnectionID string    `json:"connectionId"`
+		QueryID      string    `json:"queryId"`
+		Revision     *Revision `json:"revision"`
+	}
+	if err := json.Unmarshal(body, &unsubscribe); err != nil {
+		return SSEControl{}, err
+	}
+	return SSEControl{ConnectionID: unsubscribe.ConnectionID, QueryID: unsubscribe.QueryID, Revision: unsubscribe.Revision}, nil
 }
 
 // ParseInitialSSESubscription reads the subscribe envelope of a hub GET. The
@@ -92,7 +97,7 @@ func ParseInitialSSESubscription(body []byte) (SSEControl, error) {
 		return SSEControl{}, ErrControl
 	}
 	control := SSEControl{QueryID: initial.QueryID, Revision: initial.Revision, Request: initial.Request}
-	if !validControlID(control.QueryID) || !validSSESubscription(control.Request) {
+	if !validControlID(control.QueryID) || !validSubscriptionRequest(control.Request) {
 		return SSEControl{}, ErrControl
 	}
 	return control, nil
@@ -100,8 +105,11 @@ func ParseInitialSSESubscription(body []byte) (SSEControl, error) {
 
 func validControlID(id string) bool { return id != "" && len(id) <= 256 }
 
-func validSSESubscription(request *SubscriptionRequest) bool {
-	if request == nil || request.QueryName == "" || len(request.QueryName) > 1024 || len(request.Arguments) > 128 {
+func validSubscriptionRequest(request *SubscriptionRequest) bool {
+	if request == nil || request.QueryName == "" {
+		return false
+	}
+	if len(request.QueryName) > 1024 || len(request.Arguments) > 128 {
 		return false
 	}
 	for name := range request.Arguments {
@@ -137,48 +145,55 @@ func ParseWSControl(body []byte, hub bool) (WSControl, error) {
 	}
 	switch {
 	case strings.EqualFold(envelope.Type, "Ping"), strings.EqualFold(envelope.Type, "Pong"):
-		var ping struct {
-			Timestamp *int64 `json:"timestamp"`
-		}
-		if err := json.Unmarshal(body, &ping); err != nil {
-			return WSControl{}, ErrControl
-		}
-		kind := "Ping"
-		if strings.EqualFold(envelope.Type, "Pong") {
-			kind = "Pong"
-		}
-		return WSControl{Type: kind, Timestamp: ping.Timestamp}, nil
+		return parseWSHeartbeat(body, envelope.Type)
 	case hub && strings.EqualFold(envelope.Type, "Subscribe"):
-		var subscribe struct {
-			QueryID  string               `json:"queryId"`
-			Revision *Revision            `json:"revision"`
-			Payload  *SubscriptionRequest `json:"payload"`
-		}
-		if err := json.Unmarshal(body, &subscribe); err != nil {
-			return WSControl{}, ErrControl
-		}
-		request := subscribe.Payload
-		if subscribe.QueryID == "" || len(subscribe.QueryID) > 256 || request == nil || request.QueryName == "" || len(request.QueryName) > 1024 || len(request.Arguments) > 128 {
-			return WSControl{}, ErrControl
-		}
-		for name := range request.Arguments {
-			if name == "" {
-				return WSControl{}, ErrControl
-			}
-		}
-		return WSControl{Type: "Subscribe", QueryID: subscribe.QueryID, Revision: subscribe.Revision, Request: request}, nil
+		return parseWSSubscribe(body)
 	case hub && strings.EqualFold(envelope.Type, "Unsubscribe"):
-		var unsubscribe struct {
-			QueryID  string    `json:"queryId"`
-			Revision *Revision `json:"revision"`
-		}
-		if err := json.Unmarshal(body, &unsubscribe); err != nil || unsubscribe.QueryID == "" || len(unsubscribe.QueryID) > 256 {
-			return WSControl{}, ErrControl
-		}
-		return WSControl{Type: "Unsubscribe", QueryID: unsubscribe.QueryID, Revision: unsubscribe.Revision}, nil
+		return parseWSUnsubscribe(body)
 	default:
 		return WSControl{}, ErrControl
 	}
+}
+
+func parseWSHeartbeat(body []byte, messageType string) (WSControl, error) {
+	var ping struct {
+		Timestamp *int64 `json:"timestamp"`
+	}
+	if err := json.Unmarshal(body, &ping); err != nil {
+		return WSControl{}, ErrControl
+	}
+	kind := "Ping"
+	if strings.EqualFold(messageType, "Pong") {
+		kind = "Pong"
+	}
+	return WSControl{Type: kind, Timestamp: ping.Timestamp}, nil
+}
+
+func parseWSSubscribe(body []byte) (WSControl, error) {
+	var subscribe struct {
+		QueryID  string               `json:"queryId"`
+		Revision *Revision            `json:"revision"`
+		Payload  *SubscriptionRequest `json:"payload"`
+	}
+	if err := json.Unmarshal(body, &subscribe); err != nil {
+		return WSControl{}, ErrControl
+	}
+	request := subscribe.Payload
+	if !validControlID(subscribe.QueryID) || !validSubscriptionRequest(request) {
+		return WSControl{}, ErrControl
+	}
+	return WSControl{Type: "Subscribe", QueryID: subscribe.QueryID, Revision: subscribe.Revision, Request: request}, nil
+}
+
+func parseWSUnsubscribe(body []byte) (WSControl, error) {
+	var unsubscribe struct {
+		QueryID  string    `json:"queryId"`
+		Revision *Revision `json:"revision"`
+	}
+	if err := json.Unmarshal(body, &unsubscribe); err != nil || !validControlID(unsubscribe.QueryID) {
+		return WSControl{}, ErrControl
+	}
+	return WSControl{Type: "Unsubscribe", QueryID: unsubscribe.QueryID, Revision: unsubscribe.Revision}, nil
 }
 
 func uniqueJSON(body []byte) error {
@@ -218,33 +233,54 @@ func jsonMembers(decoder *json.Decoder, opening json.Delim, depth int) error {
 	}
 	seen := map[string]bool{}
 	for decoder.More() {
-		if opening == '{' {
-			token, err := decoder.Token()
-			name, ok := token.(string)
-			if err != nil || !ok {
-				return ErrControl
-			}
-			folded := foldedJSONName(name)
-			if seen[folded] {
-				return ErrControl
-			}
-			seen[folded] = true
-		}
-		token, err := decoder.Token()
-		if err != nil {
+		if opening == '{' && !recordJSONMemberName(decoder, seen) {
 			return ErrControl
 		}
-		if delim, ok := token.(json.Delim); ok {
-			if delim != '{' && delim != '[' {
-				return ErrControl
-			}
-			if err := jsonMembers(decoder, delim, depth+1); err != nil {
-				return err
-			}
+		if err := jsonMemberValue(decoder, depth); err != nil {
+			return err
 		}
 	}
+	return jsonContainerEnd(decoder, opening)
+}
+
+func recordJSONMemberName(decoder *json.Decoder, seen map[string]bool) bool {
+	token, err := decoder.Token()
+	name, ok := token.(string)
+	if err != nil || !ok {
+		return false
+	}
+	folded := foldedJSONName(name)
+	if seen[folded] {
+		return false
+	}
+	seen[folded] = true
+	return true
+}
+
+func jsonMemberValue(decoder *json.Decoder, depth int) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return ErrControl
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if delim != '{' && delim != '[' {
+		return ErrControl
+	}
+	return jsonMembers(decoder, delim, depth+1)
+}
+
+func jsonContainerEnd(decoder *json.Decoder, opening json.Delim) error {
 	end, err := decoder.Token()
-	if err != nil || opening == '{' && end != json.Delim('}') || opening == '[' && end != json.Delim(']') {
+	if err != nil {
+		return ErrControl
+	}
+	if opening == '{' && end != json.Delim('}') {
+		return ErrControl
+	}
+	if opening == '[' && end != json.Delim(']') {
 		return ErrControl
 	}
 	return nil

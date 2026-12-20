@@ -40,46 +40,54 @@ func compileCollection(t reflect.Type, explicit *collectionIdentity) (*collectio
 	}
 	item := t.Elem()
 	shape := &collectionShape{typ: t, identity: explicit}
-	if explicit != nil {
-		if explicit.itemType != item {
-			return nil, ErrResponseType
-		}
+	if explicit == nil {
+		shape.identity = findCollectionIdentity(item)
 		return shape, nil
 	}
+	if explicit.itemType != item {
+		return nil, ErrResponseType
+	}
+	return shape, nil
+}
+
+func findCollectionIdentity(item reflect.Type) *collectionIdentity {
 	base := item
 	if base.Kind() == reflect.Pointer {
 		base = base.Elem()
 	}
 	if base.Kind() != reflect.Struct {
-		return shape, nil
+		return nil
 	}
 	for _, field := range reflect.VisibleFields(base) {
 		if field.PkgPath != "" || !strings.EqualFold(field.Name, "id") {
 			continue
 		}
 		index := append([]int{}, field.Index...)
-		shape.identity = &collectionIdentity{itemType: item, get: func(value any) (any, error) {
-			v := reflect.ValueOf(value)
-			if nilValue(value) {
-				return nil, nil
-			}
-			if v.Kind() == reflect.Pointer {
-				v = v.Elem()
-			}
-			for _, i := range index {
-				if v.Kind() == reflect.Pointer {
-					if v.IsNil() {
-						return nil, nil
-					}
-					v = v.Elem()
-				}
-				v = v.Field(i)
-			}
-			return v.Interface(), nil
+		return &collectionIdentity{itemType: item, get: func(value any) (any, error) {
+			return readCollectionIdentity(value, index), nil
 		}}
-		break
 	}
-	return shape, nil
+	return nil
+}
+
+func readCollectionIdentity(value any, index []int) any {
+	v := reflect.ValueOf(value)
+	if nilValue(value) {
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	for _, i := range index {
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return nil
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v.Interface()
 }
 
 func identityKey(value any) (string, error) {
@@ -106,26 +114,34 @@ func (s *collectionShape) freeze(value any) (*collectionSnapshot, error) {
 	}
 	snapshot := &collectionSnapshot{items: make([]frozenItem, 0, v.Len())}
 	for i := 0; i < v.Len(); i++ {
-		item := v.Index(i).Interface()
-		encoded, err := serialization.Marshal(item)
+		item, err := s.freezeItem(v.Index(i).Interface())
 		if err != nil {
 			return nil, err
 		}
-		key := string(encoded)
-		if s.identity != nil {
-			id, err := s.identity.get(item)
-			if err != nil {
-				return nil, err
-			}
-			key, err = identityKey(id)
-			if err != nil {
-				return nil, err
-			}
-		}
-		snapshot.items = append(snapshot.items, frozenItem{key, encoded})
-		snapshot.bytes += int64(len(key)) + int64(len(encoded)) + 128
+		snapshot.items = append(snapshot.items, item)
+		snapshot.bytes += int64(len(item.key)) + int64(len(item.json)) + 128
 	}
 	return snapshot, nil
+}
+
+func (s *collectionShape) freezeItem(item any) (frozenItem, error) {
+	encoded, err := serialization.Marshal(item)
+	if err != nil {
+		return frozenItem{}, err
+	}
+	key := string(encoded)
+	if s.identity == nil {
+		return frozenItem{key, encoded}, nil
+	}
+	id, err := s.identity.get(item)
+	if err != nil {
+		return frozenItem{}, err
+	}
+	key, err = identityKey(id)
+	if err != nil {
+		return frozenItem{}, err
+	}
+	return frozenItem{key, encoded}, nil
 }
 
 func indexItems(s *collectionSnapshot, identity bool) (map[string]json.RawMessage, []string) {
@@ -162,18 +178,25 @@ func (s *collectionShape) changes(previous, current *collectionSnapshot) *Change
 	next, nextOrder := indexItems(current, identity)
 	if !identity {
 		// Reference JSON-set comparison preserves repeated additions/removals.
-		for _, item := range current.items {
-			if _, exists := old[item.key]; !exists {
-				changes.Added = append(changes.Added, json.RawMessage(bytes.Clone(item.json)))
-			}
-		}
-		for _, item := range previous.items {
-			if _, exists := next[item.key]; !exists {
-				changes.Removed = append(changes.Removed, json.RawMessage(bytes.Clone(item.json)))
-			}
-		}
+		changes.Added = appendMissingItems(changes.Added, current.items, old)
+		changes.Removed = appendMissingItems(changes.Removed, previous.items, next)
 		return changes
 	}
+	addIdentityUpdates(changes, nextOrder, old, next)
+	addIdentityRemovals(changes, oldOrder, old, next)
+	return changes
+}
+
+func appendMissingItems(result []any, items []frozenItem, other map[string]json.RawMessage) []any {
+	for _, item := range items {
+		if _, exists := other[item.key]; !exists {
+			result = append(result, json.RawMessage(bytes.Clone(item.json)))
+		}
+	}
+	return result
+}
+
+func addIdentityUpdates(changes *ChangeSet, nextOrder []string, old, next map[string]json.RawMessage) {
 	for _, key := range nextOrder {
 		before, exists := old[key]
 		if !exists {
@@ -182,12 +205,14 @@ func (s *collectionShape) changes(previous, current *collectionSnapshot) *Change
 			changes.Replaced = append(changes.Replaced, json.RawMessage(bytes.Clone(next[key])))
 		}
 	}
+}
+
+func addIdentityRemovals(changes *ChangeSet, oldOrder []string, old, next map[string]json.RawMessage) {
 	for _, key := range oldOrder {
 		if _, exists := next[key]; !exists {
 			changes.Removed = append(changes.Removed, json.RawMessage(bytes.Clone(old[key])))
 		}
 	}
-	return changes
 }
 
 // ComputeChanges freezes both snapshots through the Arc codec and computes item
@@ -220,42 +245,69 @@ func ComputeChanges[T any](previous, current []T) (*ChangeSet, error) {
 // intentionally conservative: transformations and malformed hints cannot drop data.
 func (s *collectionShape) knownChanges(previous, current *collectionSnapshot) *ChangeSet {
 	ordinary := s.changes(previous, current)
-	if previous == nil || s.identity == nil || current.hints.changes == nil ||
-		current.hints.generation == "" || current.hints.generation != previous.hints.generation ||
-		current.hints.previous == 0 || current.hints.previous != previous.hints.version ||
-		current.hints.version <= current.hints.previous {
+	if previous == nil || s.identity == nil {
 		return ordinary
 	}
+	if !hasContinuousHints(previous, current) {
+		return ordinary
+	}
+	known := changesFromHints(previous, current)
+	if known != nil && equalChangeSets(known, ordinary) {
+		return known
+	}
+	return ordinary
+}
+
+func hasContinuousHints(previous, current *collectionSnapshot) bool {
+	if current.hints.changes == nil || current.hints.generation == "" {
+		return false
+	}
+	if current.hints.generation != previous.hints.generation || current.hints.previous == 0 {
+		return false
+	}
+	if current.hints.previous != previous.hints.version {
+		return false
+	}
+	return current.hints.version > current.hints.previous
+}
+
+func changesFromHints(previous, current *collectionSnapshot) *ChangeSet {
 	old, _ := indexItems(previous, true)
 	next, _ := indexItems(current, true)
 	known := &ChangeSet{}
 	for _, change := range current.hints.changes {
 		key, err := identityKey(change.ID)
-		if err != nil {
-			return ordinary
-		}
-		switch change.Kind {
-		case CollectionAdded:
-			if item, ok := next[key]; ok {
-				known.Added = append(known.Added, json.RawMessage(bytes.Clone(item)))
-			}
-		case CollectionReplaced:
-			if item, ok := next[key]; ok {
-				known.Replaced = append(known.Replaced, json.RawMessage(bytes.Clone(item)))
-			}
-		case CollectionRemoved:
-			if item, ok := old[key]; ok {
-				known.Removed = append(known.Removed, json.RawMessage(bytes.Clone(item)))
-			}
-		default:
-			return ordinary
+		if err != nil || !appendHint(known, change.Kind, key, old, next) {
+			return nil
 		}
 	}
-	if equalChangeItems(known.Added, ordinary.Added) && equalChangeItems(known.Replaced, ordinary.Replaced) && equalChangeItems(known.Removed, ordinary.Removed) {
-		return known
-	}
-	return ordinary
+	return known
 }
+
+func appendHint(known *ChangeSet, kind CollectionChangeKind, key string, old, next map[string]json.RawMessage) bool {
+	switch kind {
+	case CollectionAdded:
+		appendIndexedItem(&known.Added, next, key)
+	case CollectionReplaced:
+		appendIndexedItem(&known.Replaced, next, key)
+	case CollectionRemoved:
+		appendIndexedItem(&known.Removed, old, key)
+	default:
+		return false
+	}
+	return true
+}
+
+func appendIndexedItem(items *[]any, index map[string]json.RawMessage, key string) {
+	if item, ok := index[key]; ok {
+		*items = append(*items, json.RawMessage(bytes.Clone(item)))
+	}
+}
+
+func equalChangeSets(a, b *ChangeSet) bool {
+	return equalChangeItems(a.Added, b.Added) && equalChangeItems(a.Replaced, b.Replaced) && equalChangeItems(a.Removed, b.Removed)
+}
+
 func equalChangeItems(a, b []any) bool {
 	if len(a) != len(b) {
 		return false

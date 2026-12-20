@@ -133,28 +133,32 @@ func (c *subjectCore[T]) open(ctx context.Context) (Stream[T], error) {
 // Current returns a detached current value when configured, preserving presence.
 func (s *State[T]) Current(ctx context.Context) (T, bool, error) {
 	var zero T
-	if s == nil || s.core == nil || ctx == nil {
+	if s == nil || s.core == nil {
+		return zero, false, ErrInvalidOptions
+	}
+	if ctx == nil {
 		return zero, false, ErrInvalidOptions
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
-	c := s.core
+	return s.core.readCurrent()
+}
+
+func (c *subjectCore[T]) readCurrent() (T, bool, error) {
+	var zero T
 	c.mu.Lock()
 	value, present, terminal := c.current, c.present, c.terminal
 	c.mu.Unlock()
-	if terminal != nil && terminal != io.EOF {
+	if subjectFailed(terminal) {
 		return zero, false, terminal
 	}
 	if !present {
 		return zero, false, nil
 	}
-	if c.options.Clone != nil {
-		var err error
-		value, err = c.options.Clone(value)
-		if err != nil {
-			return zero, false, err
-		}
+	value, err := c.clone(value)
+	if err != nil {
+		return zero, false, err
 	}
 	return value, true, nil
 }
@@ -180,12 +184,9 @@ func (c *subjectCore[T]) publish(ctx context.Context, value T) error {
 		return err
 	}
 	defer func() { <-c.gate }()
-	if c.options.Clone != nil {
-		var err error
-		value, err = c.options.Clone(value)
-		if err != nil {
-			return err
-		}
+	value, err := c.clone(value)
+	if err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -200,24 +201,28 @@ func (c *subjectCore[T]) publish(ctx context.Context, value T) error {
 	}
 	var report PublishError
 	for s := range c.subs {
-		if err := s.ctx.Err(); err != nil {
-			s.terminate(err)
-			delete(c.subs, s)
-			continue
-		}
-		select {
-		case s.values <- value:
-			report.Delivered++
-		default:
-			s.terminate(ErrOverflow)
-			delete(c.subs, s)
-			report.Overflowed++
-		}
+		c.publishToLocked(s, value, &report)
 	}
 	if report.Overflowed != 0 {
 		return &report
 	}
 	return nil
+}
+
+func (c *subjectCore[T]) publishToLocked(s *subjectStream[T], value T, report *PublishError) {
+	if err := s.ctx.Err(); err != nil {
+		s.terminate(err)
+		delete(c.subs, s)
+		return
+	}
+	select {
+	case s.values <- value:
+		report.Delivered++
+	default:
+		s.terminate(ErrOverflow)
+		delete(c.subs, s)
+		report.Overflowed++
+	}
 }
 
 // Complete closes the subject normally. Queued values precede io.EOF.
@@ -239,19 +244,27 @@ func (s *State[T]) Complete() error {
 // Fail terminates subscriptions with err, discarding buffered stale values.
 // Nil and io.EOF are invalid failures. Repeating the same terminal action is safe.
 func (s *Subject[T]) Fail(err error) error {
-	if s == nil || s.core == nil || err == nil || err == io.EOF {
+	if s == nil || s.core == nil {
 		return ErrInvalidOptions
 	}
-	return s.core.finish(err)
+	return s.core.fail(err)
 }
 
 // Fail prevents subsequent reads from presenting a stale successful current value.
 func (s *State[T]) Fail(err error) error {
-	if s == nil || s.core == nil || err == nil || err == io.EOF {
+	if s == nil || s.core == nil {
 		return ErrInvalidOptions
 	}
-	return s.core.finish(err)
+	return s.core.fail(err)
 }
+
+func (c *subjectCore[T]) fail(err error) error {
+	if err == nil || err == io.EOF {
+		return ErrInvalidOptions
+	}
+	return c.finish(err)
+}
+
 func (c *subjectCore[T]) finish(err error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -281,23 +294,20 @@ func (s *subjectStream[T]) Next(ctx context.Context) (T, error) {
 		return zero, err
 	}
 	defer s.consumer.leave()
+	return s.next(ctx)
+}
+
+func (s *subjectStream[T]) next(ctx context.Context) (T, error) {
+	var zero T
 	for {
-		if err := ctx.Err(); err != nil {
+		terminal, err := s.checkReceive(ctx)
+		if err != nil {
 			return zero, err
-		}
-		if err := s.ctx.Err(); err != nil {
-			return zero, err
-		}
-		s.core.mu.Lock()
-		terminal := s.terminal
-		s.core.mu.Unlock()
-		if terminal != nil && terminal != io.EOF {
-			return zero, terminal
 		}
 		// Preserve accepted emissions ahead of normal completion.
 		select {
 		case value := <-s.values:
-			return s.clone(value)
+			return s.core.clone(value)
 		default:
 		}
 		if terminal != nil {
@@ -311,22 +321,50 @@ func (s *subjectStream[T]) Next(ctx context.Context) (T, error) {
 		case <-s.done:
 			continue
 		case value := <-s.values:
-			s.core.mu.Lock()
-			terminal = s.terminal
-			s.core.mu.Unlock()
-			if terminal != nil && terminal != io.EOF {
-				return zero, terminal
-			}
-			return s.clone(value)
+			return s.cloneUnlessFailed(value)
 		}
 	}
 }
-func (s *subjectStream[T]) clone(value T) (T, error) {
-	if s.core.options.Clone != nil {
-		return s.core.options.Clone(value)
+
+// checkReceive lets normal completion reach the queue but returns other errors immediately.
+func (s *subjectStream[T]) checkReceive(ctx context.Context) (terminal, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	terminal = s.readTerminal()
+	if subjectFailed(terminal) {
+		return nil, terminal
+	}
+	return terminal, nil
+}
+
+func (s *subjectStream[T]) readTerminal() error {
+	s.core.mu.Lock()
+	terminal := s.terminal
+	s.core.mu.Unlock()
+	return terminal
+}
+
+func subjectFailed(terminal error) bool { return terminal != nil && terminal != io.EOF }
+
+func (s *subjectStream[T]) cloneUnlessFailed(value T) (T, error) {
+	if terminal := s.readTerminal(); subjectFailed(terminal) {
+		var zero T
+		return zero, terminal
+	}
+	return s.core.clone(value)
+}
+
+func (c *subjectCore[T]) clone(value T) (T, error) {
+	if c.options.Clone != nil {
+		return c.options.Clone(value)
 	}
 	return value, nil
 }
+
 func (s *subjectStream[T]) Close(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidOptions
