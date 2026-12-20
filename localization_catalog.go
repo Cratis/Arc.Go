@@ -6,6 +6,7 @@ package arc
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/cratis/arc.go/internal/localization"
@@ -23,23 +24,42 @@ func (b *Builder) AddCatalog(catalog MessageCatalog) error {
 	}
 	additions := make(MessageCatalog, len(catalog))
 	for tag, entries := range catalog {
-		canonical, ok := localization.CanonicalBase(tag)
-		key := strings.ToLower(canonical)
-		if !ok {
-			return fmt.Errorf("%w: invalid catalog language %q", ErrInvalidOptions, tag)
-		}
-		if additions[key] == nil {
-			additions[key] = make(map[string]string, len(entries))
-		}
-		for id, text := range entries {
-			_, duplicate := additions[key][id]
-			_, registered := b.messageCatalog[key][id]
-			if id == "" || duplicate || registered {
-				return fmt.Errorf("%w: empty or duplicate catalog message ID %q for %q", ErrInvalidOptions, id, tag)
-			}
-			additions[key][id] = text
+		if err := b.stageCatalogLanguage(additions, tag, entries); err != nil {
+			return err
 		}
 	}
+	b.mergeCatalog(additions)
+	return nil
+}
+
+func (b *Builder) stageCatalogLanguage(additions MessageCatalog, tag string, entries map[string]string) error {
+	canonical, ok := localization.CanonicalBase(tag)
+	key := strings.ToLower(canonical)
+	if !ok {
+		return fmt.Errorf("%w: invalid catalog language %q", ErrInvalidOptions, tag)
+	}
+	if additions[key] == nil {
+		additions[key] = make(map[string]string, len(entries))
+	}
+	for id, text := range entries {
+		if !b.isNewCatalogMessage(additions, key, id) {
+			return fmt.Errorf("%w: empty or duplicate catalog message ID %q for %q", ErrInvalidOptions, id, tag)
+		}
+		additions[key][id] = text
+	}
+	return nil
+}
+
+func (b *Builder) isNewCatalogMessage(additions MessageCatalog, key, id string) bool {
+	_, duplicate := additions[key][id]
+	_, registered := b.messageCatalog[key][id]
+	if id == "" {
+		return false
+	}
+	return !duplicate && !registered
+}
+
+func (b *Builder) mergeCatalog(additions MessageCatalog) {
 	if b.messageCatalog == nil {
 		b.messageCatalog = make(MessageCatalog)
 	}
@@ -48,11 +68,8 @@ func (b *Builder) AddCatalog(catalog MessageCatalog) error {
 			b.messageCatalog[tag] = entries
 			continue
 		}
-		for id, text := range entries {
-			b.messageCatalog[tag][id] = text
-		}
+		maps.Copy(b.messageCatalog[tag], entries)
 	}
-	return nil
 }
 
 // Message looks up a registered ID using the configured language policy, then
