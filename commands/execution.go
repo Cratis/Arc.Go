@@ -37,7 +37,7 @@ func (e *Execution) IsRoot() bool { return e != nil && e.frame != nil && e.frame
 
 // Check verifies callback admission, current frame and security continuity.
 func (e *Execution) Check(ctx context.Context) error {
-	if e == nil || e.state == nil || e.invocation == nil {
+	if !e.hasCallbackContext() {
 		return ErrNoContext
 	}
 	e.invocation.mu.Lock()
@@ -64,6 +64,10 @@ func (e *Execution) Check(ctx context.Context) error {
 	return nil
 }
 
+func (e *Execution) hasCallbackContext() bool {
+	return e != nil && e.state != nil && e.invocation != nil
+}
+
 // CheckRecordedFailures checks callback/security continuity and fails if this
 // frame or an ancestor has already recorded a failure, including an ignored nested
 // Execute result. Advisory nested Validate remains advisory during Execute.
@@ -75,12 +79,16 @@ func (e *Execution) CheckRecordedFailures(ctx context.Context) error {
 	}
 	return withState(ctx, e.invocation, func(current *Execution) error {
 		for frame := current.frame; frame != nil; frame = frame.parent {
-			if frame.err != nil || !frame.result.IsSuccess() || (frame.nestedSet && !frame.nested.IsSuccess()) || frame.nestedErr != nil {
+			if frame.hasRecordedFailure() {
 				return errors.Join(ErrExecutionFailed, frame.err, frame.nestedErr)
 			}
 		}
 		return nil
 	})
+}
+
+func (f *frame) hasRecordedFailure() bool {
+	return f.err != nil || !f.result.IsSuccess() || (f.nestedSet && !f.nested.IsSuccess()) || f.nestedErr != nil
 }
 
 func (f *frame) mergeNested() {
@@ -128,48 +136,67 @@ func (b *boundPipeline) ValidateScoped(ctx context.Context, scope *execution.Sco
 func (b *boundPipeline) run(ctx context.Context, scope *execution.Scope, command any, validate bool, options []ExecuteOptions) (result Result[any], err error) {
 	ctx, attempt := beginDiagnostics(ctx, b, command, validate)
 	defer func() { finishDiagnostics(attempt, ctx, result, err) }()
-	b.mu.Lock()
-	if b.stopped {
-		b.mu.Unlock()
-		return b.rejected(ctx, ErrExecutionClosed, validate)
+	if err := b.beginRun(); err != nil {
+		return b.rejected(ctx, err, validate)
 	}
-	if b.busy {
-		b.mu.Unlock()
-		return b.rejected(ctx, ErrConcurrentExecution, validate)
-	}
-	b.busy = true
-	b.done = make(chan struct{})
-	b.mu.Unlock()
 	defer func() { b.mu.Lock(); b.busy = false; close(b.done); b.mu.Unlock() }()
 	if err := b.invocation.owner.Check(ctx); err != nil {
 		return b.rejected(ctx, err, validate)
 	}
 	child, _ := b.pipeline.LookupCommand(command)
 	if b.frame.registration.operations || child.operations {
-		b.frame.owner.mu.Lock()
-		b.frame.owner.operationAttempts++
-		b.frame.owner.mu.Unlock()
-		result := FromError[any](contextID(ctx), ErrInvalidOperation)
-		// Forward refusal must be visible to persistence guards inside this
-		// callback, not just to callWith after the callback returns. Recovery
-		// uses per-callback attempts without contaminating the original failure.
-		if b.frame.operations == nil || !b.frame.operations.recovered {
-			b.record(result, ErrInvalidOperation)
-		}
-		return result, ErrInvalidOperation
+		return b.rejectNestedOperation(ctx)
 	}
-	b.frame.owner.mu.Lock()
-	completing := b.frame.owner.completing
-	b.frame.owner.mu.Unlock()
-	if completing || scope != b.scope || (b.frame.snapshot.validationOnly && !validate) {
+	if !b.matchesExecutionBoundary(scope, validate) {
 		return b.rejected(ctx, ErrExecutionMismatch, validate)
 	}
 	ctx = context.WithValue(ctx, commandContextKey{}, b.invocation.CommandContext())
 	result, err = b.pipeline.run(ctx, commandRun{borrowed: scope, command: command, validationOnly: validate, parent: b.frame, options: options})
-	if !result.IsSuccess() && (!validate || b.frame.snapshot.validationOnly) {
+	if !result.IsSuccess() && b.recordsNestedFailure(validate) {
 		b.record(result, err)
 	}
 	return result, err
+}
+
+func (b *boundPipeline) beginRun() error {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return ErrExecutionClosed
+	}
+	if b.busy {
+		b.mu.Unlock()
+		return ErrConcurrentExecution
+	}
+	b.busy = true
+	b.done = make(chan struct{})
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *boundPipeline) rejectNestedOperation(ctx context.Context) (Result[any], error) {
+	b.frame.owner.mu.Lock()
+	b.frame.owner.operationAttempts++
+	b.frame.owner.mu.Unlock()
+	result := FromError[any](contextID(ctx), ErrInvalidOperation)
+	// Forward refusal must be visible to persistence guards inside this
+	// callback, not just to callWith after the callback returns. Recovery
+	// uses per-callback attempts without contaminating the original failure.
+	if b.frame.operations == nil || !b.frame.operations.recovered {
+		b.record(result, ErrInvalidOperation)
+	}
+	return result, ErrInvalidOperation
+}
+
+func (b *boundPipeline) matchesExecutionBoundary(scope *execution.Scope, validate bool) bool {
+	b.frame.owner.mu.Lock()
+	completing := b.frame.owner.completing
+	b.frame.owner.mu.Unlock()
+	return !completing && scope == b.scope && (!b.frame.snapshot.validationOnly || validate)
+}
+
+func (b *boundPipeline) recordsNestedFailure(validate bool) bool {
+	return !validate || b.frame.snapshot.validationOnly
 }
 
 // expire joins a child that the application incorrectly left running. Completion
@@ -195,7 +222,7 @@ func (b *boundPipeline) rejected(ctx context.Context, err error, validate bool) 
 		b.frame.owner.mu.Unlock()
 		return result, err
 	}
-	if !validate || b.frame.snapshot.validationOnly {
+	if b.recordsNestedFailure(validate) {
 		b.record(result, err)
 	}
 	return result, err
