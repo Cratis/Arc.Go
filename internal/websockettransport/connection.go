@@ -45,25 +45,32 @@ func (w *captureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // IsUpgrade selects only a valid RFC handshake shape, never HEAD or a query
 // merely containing an Upgrade header. Accept validates the handshake again.
 func IsUpgrade(r *http.Request) bool {
-	if r.Method != "GET" || !r.ProtoAtLeast(1, 1) || r.Header.Get("Sec-WebSocket-Version") != "13" {
+	if r.Method != http.MethodGet || !r.ProtoAtLeast(1, 1) {
 		return false
 	}
-	contains := func(name, want string) bool {
-		for _, value := range r.Header.Values(name) {
-			for _, token := range strings.Split(value, ",") {
-				if strings.EqualFold(strings.TrimSpace(token), want) {
-					return true
-				}
-			}
-		}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" || !validWebSocketKey(r.Header.Values("Sec-WebSocket-Key")) {
 		return false
 	}
-	keys := r.Header.Values("Sec-WebSocket-Key")
+	return hasHeaderToken(r.Header.Values("Connection"), "Upgrade") && hasHeaderToken(r.Header.Values("Upgrade"), "websocket")
+}
+
+func validWebSocketKey(keys []string) bool {
 	if len(keys) != 1 {
 		return false
 	}
 	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(keys[0]))
-	return err == nil && len(key) == 16 && contains("Connection", "Upgrade") && contains("Upgrade", "websocket")
+	return err == nil && len(key) == 16
+}
+
+func hasHeaderToken(values []string, want string) bool {
+	for _, value := range values {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Accept upgrades a request after the host has validated its exact origin
