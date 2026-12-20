@@ -37,7 +37,10 @@ func (a *Application) compileReaders() error {
 		}); err != nil {
 			return err
 		}
-		if method != "GET" && method != "QUERY" || seen[method] {
+		if method != "GET" && method != "QUERY" {
+			return ErrInvalidOptions
+		}
+		if seen[method] {
 			return ErrInvalidOptions
 		}
 		seen[method] = true
@@ -45,24 +48,46 @@ func (a *Application) compileReaders() error {
 	}
 	return nil
 }
+
 func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e metadata.Endpoint) {
 	method := r.Method
 	if method == "HEAD" {
 		method = "GET"
 	}
+	reader, ok := a.admitQueryReader(w, r, method, e.Path)
+	if !ok {
+		return
+	}
+	id := correlation.FromContext(r.Context())
+	values, ok := a.queryParameters(w, r, id)
+	if !ok {
+		return
+	}
+	name := queries.FullyQualifiedQueryName(e.Identity)
+	transport := a.selectDirectQueryTransport(r, name)
+	a.removeQueryLocalizationHint(r, transport, values)
+	input, ok := a.readQueryInput(w, r, method, id, values)
+	if !ok {
+		return
+	}
+	request, err := readQueryRequest(r.Context(), reader.reader, input)
+	if err != nil {
+		a.publish(w, r, 400, queries.FromError[any](id, err))
+		return
+	}
+	a.performQuery(w, r, name, request, transport)
+}
+
+func (a *Application) admitQueryReader(w http.ResponseWriter, r *http.Request, method, path string) (compiledReader, bool) {
 	reader := a.readers[method]
-	health := e.Path == queryHealthPath && a.options.QueryHealth != nil
+	health := path == queryHealthPath && a.options.QueryHealth != nil
 	if health {
 		privateCache(w)
 		if !healthAllowed(r.Context(), a.options.QueryHealth.Roles) {
 			a.publish(w, r, http.StatusForbidden, healthDenied(r.Context()))
-			return
+			return compiledReader{}, false
 		}
-		// Framework health never activates application request readers.
-		reader = compiledReader{reader: queries.QueryStringRequestReader{}}
-		if method == "QUERY" {
-			reader = compiledReader{reader: queries.BodyRequestReader{}}
-		}
+		reader = healthQueryReader(method)
 	}
 	if cache := reader.cache; cache != "" {
 		w.Header().Set("Cache-Control", cache)
@@ -73,45 +98,69 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 	if health {
 		privateCache(w)
 	}
-	id := correlation.FromContext(r.Context())
-	var input queries.ReaderInput
+	return reader, true
+}
+
+func healthQueryReader(method string) compiledReader {
+	// Framework health never activates application request readers.
+	if method == "QUERY" {
+		return compiledReader{reader: queries.BodyRequestReader{}}
+	}
+	return compiledReader{reader: queries.QueryStringRequestReader{}}
+}
+
+func (a *Application) queryParameters(w http.ResponseWriter, r *http.Request, id correlation.ID) (url.Values, bool) {
 	if len(r.URL.RawQuery) > a.options.HTTP.MaxQueryBytes {
 		a.publish(w, r, 413, queries.FromError[any](id, &queries.ReadError{Malformed: true}))
-		return
+		return nil, false
 	}
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		a.publish(w, r, 400, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
+		return nil, false
+	}
+	return values, true
+}
+
+func (a *Application) removeQueryLocalizationHint(r *http.Request, transport directQueryTransport, values url.Values) {
+	if a.localization == nil || transport == queryHTTP {
 		return
 	}
-	name := queries.FullyQualifiedQueryName(e.Identity)
-	transport := a.selectDirectQueryTransport(r, name)
-	if a.localization != nil && transport != queryHTTP && localizationHandshakeRequested(r) {
-		for key := range values {
-			if strings.EqualFold(key, uiLanguageHint) {
-				delete(values, key)
-			}
+	if !localizationHandshakeRequested(r) {
+		return
+	}
+	for key := range values {
+		if strings.EqualFold(key, uiLanguageHint) {
+			delete(values, key)
 		}
 	}
-	input.Query = values
-	if method != "GET" {
-		body, status, err := httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
-		if err != nil {
-			a.publish(w, r, status, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
-			return
-		}
-		input.Body = body
+}
+
+func (a *Application) readQueryInput(w http.ResponseWriter, r *http.Request, method string, id correlation.ID, values url.Values) (queries.ReaderInput, bool) {
+	input := queries.ReaderInput{Query: values}
+	if method == "GET" {
+		return input, true
 	}
+	body, status, err := httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
+	if err != nil {
+		a.publish(w, r, status, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
+		return queries.ReaderInput{}, false
+	}
+	input.Body = body
+	return input, true
+}
+
+func readQueryRequest(ctx context.Context, reader queries.RequestReader, input queries.ReaderInput) (queries.Request, error) {
 	var request queries.Request
-	err = boundary.Call(r.Context(), func(ctx context.Context) error {
+	err := boundary.Call(ctx, func(ctx context.Context) error {
 		var err error
-		request, err = reader.reader.Read(ctx, input)
+		request, err = reader.Read(ctx, input)
 		return err
 	})
-	if err != nil {
-		a.publish(w, r, 400, queries.FromError[any](id, err))
-		return
-	}
+	return request, err
+}
+
+func (a *Application) performQuery(w http.ResponseWriter, r *http.Request, name queries.FullyQualifiedQueryName, request queries.Request, transport directQueryTransport) {
 	ctx := httpPipelineContext(r.Context())
 	switch transport {
 	case queryWebSocket:
