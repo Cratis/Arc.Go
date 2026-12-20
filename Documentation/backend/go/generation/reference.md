@@ -20,8 +20,8 @@ Start with [generating model-bound adapters](index.md) for the authoring workflo
 | `-config` | None | Strict versioned JSON application profile; internal wire-contract analysis does not enable OpenAPI publication |
 | `-bindings-config` | Disabled | Separate strict version-1 JSON [constructor-service configuration](constructor-services.md#configuration-reference) |
 | `-typescript-out` | Disabled | Override profile `typescript.out` with an output root relative to the selected module |
-| `-openapi-out` | Disabled | Override profile `openapi.out` with a module-relative `.json` file; requires the profile's `openapi` section (see [OpenAPI](openapi.md)) |
-| `-screenplay-out` | Disabled | Set or override profile `screenplay.out` with a module-relative `.play` file; requires a `formatVersion` 2 profile (see [Screenplay](screenplay.md)) |
+| `-openapi-out` | Disabled | Override profile `openapi.out` with a `.json` file, module-relative or an absolute path inside the module; requires the profile's `openapi` section (see [OpenAPI](openapi.md)) |
+| `-screenplay-out` | Disabled | Set or override profile `screenplay.out` with a `.play` file, module-relative or an absolute path inside the module; requires a `formatVersion` 2 profile (see [Screenplay](screenplay.md)) |
 | `-emit-go` | True | Explicitly supplied value overrides profile `typescript.emitGo`; false is unsupported for mixed generation |
 
 The Go environment also selects the build configuration. Generate and compile

@@ -1,9 +1,9 @@
 ---
 title: Go release policy
-description: Arc.Go is experimental v0 with root tags from v0.1.0 to v0.13.0; learn PR release labels, v0.x versioning rules, and how publication verifies tags and the Go proxy.
+description: Arc.Go is experimental v0 with root tags from v0.1.0; learn PR release labels, v0.x versioning rules, and how publication verifies tags and the Go proxy.
 ---
 
-Arc.Go is experimental v0 software. The root module `github.com/cratis/arc.go` has Git tags from `v0.1.0` through `v0.13.0` (the latest is `v0.13.0`). Releases remain v0.x until an approved stable launch, and APIs may change between minor releases.
+Arc.Go is experimental v0 software. The root module `github.com/cratis/arc.go` has Git tags from `v0.1.0`; the latest is listed on the [releases page](https://github.com/Cratis/Arc.Go/releases). Releases remain v0.x until an approved stable launch, and APIs may change between minor releases.
 
 ## Release intent
 
