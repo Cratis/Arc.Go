@@ -68,20 +68,31 @@ func NewInt32Enum[T ~int32](members map[string]T) (*Int32Enum[T], error) {
 // failure it returns zero and ErrInvalidEnumValue, never a partially parsed OR
 // combination. Null is rejected; use a pointer/Optional for nullable values.
 func (e *Int32Enum[T]) ParseJSON(data []byte) (T, error) {
-	if e == nil || len(e.names) == 0 || !utf8.Valid(data) || !json.Valid(data) {
+	if e == nil || len(e.names) == 0 {
+		return 0, ErrInvalidEnumValue
+	}
+	if !utf8.Valid(data) || !json.Valid(data) {
 		return 0, ErrInvalidEnumValue
 	}
 	data = bytes.TrimSpace(data)
 	if data[0] != '"' {
-		var value int32
-		if bytes.Equal(data, []byte("null")) || json.Unmarshal(data, &value) != nil {
-			return 0, ErrInvalidEnumValue
-		}
-		if _, defined := e.values[T(value)]; !defined {
-			return 0, ErrInvalidEnumValue
-		}
-		return T(value), nil
+		return e.parseNumericJSON(data)
 	}
+	return e.parseStringJSON(data)
+}
+
+func (e *Int32Enum[T]) parseNumericJSON(data []byte) (T, error) {
+	var value int32
+	if bytes.Equal(data, []byte("null")) || json.Unmarshal(data, &value) != nil {
+		return 0, ErrInvalidEnumValue
+	}
+	if _, defined := e.values[T(value)]; !defined {
+		return 0, ErrInvalidEnumValue
+	}
+	return T(value), nil
+}
+
+func (e *Int32Enum[T]) parseStringJSON(data []byte) (T, error) {
 	var text string
 	if err := json.Unmarshal(data, &text); err != nil {
 		return 0, ErrInvalidEnumValue
@@ -92,7 +103,7 @@ func (e *Int32Enum[T]) ParseJSON(data []byte) (T, error) {
 	if text == "" {
 		return 0, ErrInvalidEnumValue
 	}
-	if text[0] == '+' || text[0] == '-' || text[0] >= '0' && text[0] <= '9' {
+	if startsEnumNumber(text) {
 		// .NET integer parsing accepts trailing NULs, but not embedded NULs
 		// or whitespace after a NUL. Preserve this pinned parser behavior.
 		number := strings.TrimRight(strings.TrimRight(text, "\x00"), " \t\r\n\v\f")
@@ -102,6 +113,14 @@ func (e *Int32Enum[T]) ParseJSON(data []byte) (T, error) {
 		}
 		return T(value), nil
 	}
+	return e.parseEnumNames(text)
+}
+
+func startsEnumNumber(text string) bool {
+	return text[0] == '+' || text[0] == '-' || text[0] >= '0' && text[0] <= '9'
+}
+
+func (e *Int32Enum[T]) parseEnumNames(text string) (T, error) {
 	var result T
 	for name := range strings.SplitSeq(text, ",") {
 		name = strings.TrimSpace(name)
@@ -124,11 +143,15 @@ func enumIdentifier(name string) bool {
 	for index := range len(name) {
 		character := name[index]
 		switch {
-		case character == '_', character >= 'A' && character <= 'Z', character >= 'a' && character <= 'z':
+		case enumIdentifierStart(character):
 		case index > 0 && character >= '0' && character <= '9':
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+func enumIdentifierStart(character byte) bool {
+	return character == '_' || character >= 'A' && character <= 'Z' || character >= 'a' && character <= 'z'
 }
