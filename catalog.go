@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cratis/arc.go/authorization"
+	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/queries"
 )
 
@@ -38,6 +39,32 @@ func (a *Application) compileCatalogs() error {
 	if a.discovery == discoveryUnavailable {
 		return nil
 	}
+	if err := a.compileIdentitySchema(); err != nil {
+		return err
+	}
+	if a.options.Introspection.Enabled != nil && !*a.options.Introspection.Enabled {
+		return nil
+	}
+	commands, err := a.commandCatalogEntries()
+	if err != nil {
+		return err
+	}
+	queryEntries, err := a.queryCatalogEntries()
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(commands, func(a, b commandCatalogEntry) int { return strings.Compare(a.Type, b.Type) })
+	slices.SortFunc(queryEntries, func(a, b queryCatalogEntry) int { return strings.Compare(a.FullyQualifiedName, b.FullyQualifiedName) })
+	if err := a.saveCatalogJSON("/.cratis/commands", commands); err != nil {
+		return err
+	}
+	if err := a.saveCatalogJSON("/.cratis/queries", queryEntries); err != nil {
+		return err
+	}
+	return a.compileAuthorization()
+}
+
+func (a *Application) compileIdentitySchema() error {
 	identitySchema := any(map[string]any{})
 	if a.details.name != "" {
 		var err error
@@ -46,73 +73,81 @@ func (a *Application) compileCatalogs() error {
 			return err
 		}
 	}
-	body, err := json.Marshal(identitySchema)
+	return a.saveCatalogJSON("/.cratis/identity-details/schema", identitySchema)
+}
+
+func (a *Application) saveCatalogJSON(path string, value any) error {
+	body, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	a.catalogJSON["/.cratis/identity-details/schema"] = body
-	if a.options.Introspection.Enabled != nil && !*a.options.Introspection.Enabled {
-		return nil
-	}
+	a.catalogJSON[path] = body
+	return nil
+}
+
+func (a *Application) commandCatalogEntries() ([]commandCatalogEntry, error) {
 	commands := []commandCatalogEntry{}
-	queryEntries := []queryCatalogEntry{}
 	for _, c := range a.catalog.Commands {
 		if c.ExcludeFromDiscovery {
 			continue
 		}
-		r, _ := a.commands.Lookup(c.Type.Identity())
+		identity := c.Type.Identity()
+		r, _ := a.commands.Lookup(identity)
 		schema, err := a.schema(r.CommandType())
 		if err != nil {
-			return &ConfigurationError{Component: "command schema", Name: c.Type.Identity(), Cause: err}
+			return nil, &ConfigurationError{Component: "command schema", Name: identity, Cause: err}
 		}
-		route := ""
-		for _, e := range a.endpoints {
-			if e.Identity == c.Type.Identity() && !e.ValidateOnly {
-				route = e.Path
-				break
-			}
-		}
-		commands = append(commands, commandCatalogEntry{c.Type.Name, a.catalogNamespace(c.Type.Namespace), route, c.Type.Identity(), c.DocumentationSummary, schema})
+		route := a.catalogRoute(identity, false)
+		commands = append(commands, commandCatalogEntry{c.Type.Name, a.catalogNamespace(c.Type.Namespace), route, identity, c.DocumentationSummary, schema})
 	}
+	return commands, nil
+}
+
+func (a *Application) queryCatalogEntries() ([]queryCatalogEntry, error) {
+	queryEntries := []queryCatalogEntry{}
 	for _, q := range a.catalog.Queries {
 		if q.ExcludeFromDiscovery {
 			continue
 		}
-		r, _ := a.queries.Lookup(queries.FullyQualifiedQueryName(q.Identity()))
-		properties := map[string]any{}
-		required := []string{}
-		for _, parameter := range r.Parameters() {
-			schema, err := a.schema(parameter.Type)
-			if err != nil {
-				return &ConfigurationError{Component: "query schema", Name: q.Identity() + "." + parameter.Name, Cause: err}
-			}
-			properties[parameter.Name] = schema
-			if parameter.Required && !parameter.HasDefault {
-				required = append(required, parameter.Name)
-			}
+		identity := q.Identity()
+		r, _ := a.queries.Lookup(queries.FullyQualifiedQueryName(identity))
+		schema, err := a.queryCatalogArgumentsSchema(identity, r)
+		if err != nil {
+			return nil, err
 		}
-		route := ""
-		for _, e := range a.endpoints {
-			if e.Identity == q.Identity() {
-				route = e.Path
-				break
-			}
+		route := a.catalogRoute(identity, true)
+		queryEntries = append(queryEntries, queryCatalogEntry{q.Name, a.catalogNamespace(q.ReadModel.Namespace), route, identity, q.ReadModel.Identity(), q.DocumentationSummary, schema})
+	}
+	return queryEntries, nil
+}
+
+func (a *Application) queryCatalogArgumentsSchema(identity string, r queries.Registration) (map[string]any, error) {
+	properties := map[string]any{}
+	required := []string{}
+	for _, parameter := range r.Parameters() {
+		schema, err := a.schema(parameter.Type)
+		if err != nil {
+			return nil, &ConfigurationError{Component: "query schema", Name: identity + "." + parameter.Name, Cause: err}
 		}
-		queryEntries = append(queryEntries, queryCatalogEntry{q.Name, a.catalogNamespace(q.ReadModel.Namespace), route, q.Identity(), q.ReadModel.Identity(), q.DocumentationSummary, map[string]any{"type": "object", "properties": properties, "required": required}})
+		properties[parameter.Name] = schema
+		if parameter.Required && !parameter.HasDefault {
+			required = append(required, parameter.Name)
+		}
 	}
-	slices.SortFunc(commands, func(a, b commandCatalogEntry) int { return strings.Compare(a.Type, b.Type) })
-	slices.SortFunc(queryEntries, func(a, b queryCatalogEntry) int { return strings.Compare(a.FullyQualifiedName, b.FullyQualifiedName) })
-	body, err = json.Marshal(commands)
-	if err != nil {
-		return err
+	return map[string]any{"type": "object", "properties": properties, "required": required}, nil
+}
+
+func (a *Application) catalogRoute(identity string, includeValidation bool) string {
+	for _, e := range a.endpoints {
+		if e.Identity != identity {
+			continue
+		}
+		if !includeValidation && e.ValidateOnly {
+			continue
+		}
+		return e.Path
 	}
-	a.catalogJSON["/.cratis/commands"] = body
-	body, err = json.Marshal(queryEntries)
-	if err != nil {
-		return err
-	}
-	a.catalogJSON["/.cratis/queries"] = body
-	return a.compileAuthorization()
+	return ""
 }
 
 // compileAuthorization builds the manifest GET /.cratis/authorization answers: the declared roles and the effective
@@ -128,26 +163,26 @@ func (a *Application) compileAuthorization() error {
 		operations = append(operations, authorization.Operation{Kind: authorization.OperationKindCommand, Name: c.Type.Identity(), Authorization: declared})
 	}
 	for _, q := range a.catalog.Queries {
-		declared := q.Authorization
-		if declared == nil {
-			declared = q.ReadModelAuthorization
-		}
-		if declared == nil {
-			declared = fallback
-		}
+		declared := queryCatalogAuthorization(q, fallback)
 		operations = append(operations, authorization.Operation{Kind: authorization.OperationKindQuery, Name: q.Identity(), Authorization: declared})
 	}
 	manifest, err := authorization.BuildManifest(a.options.Authorization.Roles, operations)
 	if err != nil {
 		return &ConfigurationError{Component: "authorization manifest", Name: "roles", Cause: err}
 	}
-	body, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	a.catalogJSON[authorizationPath] = body
-	return nil
+	return a.saveCatalogJSON(authorizationPath, manifest)
 }
+
+func queryCatalogAuthorization(q metadata.Query, fallback *metadata.Authorization) *metadata.Authorization {
+	if q.Authorization != nil {
+		return q.Authorization
+	}
+	if q.ReadModelAuthorization != nil {
+		return q.ReadModelAuthorization
+	}
+	return fallback
+}
+
 func (a *Application) catalogNamespace(namespace string) string {
 	if namespace == "" {
 		return ""
