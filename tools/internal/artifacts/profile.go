@@ -156,15 +156,15 @@ func hasNegativeSegmentStripping(profile ApplicationProfile) bool {
 
 func validateProfileImports(profile ApplicationProfile) error {
 	for _, mapping := range profile.Imports {
-		if !mapping.isUsable() {
+		if mapping.isIncompleteOrUnsafe() {
 			return fmt.Errorf("incomplete or unsafe import mapping")
 		}
 	}
 	return nil
 }
 
-func (mapping ImportMapping) isUsable() bool {
-	return !(mapping.Type == "" || mapping.Constructor == "" || mapping.Module == "" || strings.ContainsAny(mapping.Module, "\n\r'\"\\"))
+func (mapping ImportMapping) isIncompleteOrUnsafe() bool {
+	return mapping.Type == "" || mapping.Constructor == "" || mapping.Module == "" || strings.ContainsAny(mapping.Module, "\n\r'\"\\")
 }
 
 func (profile ApplicationProfile) routeOptions() metadata.Options {
