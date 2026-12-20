@@ -137,12 +137,12 @@ func EncodeOverrides(manifest OverrideManifest, switches map[string]Switch) stri
 // base64url only, no bits beyond the entries, and at most [MaximumOverrideLength] characters.
 // Errors are one of the ErrOverrides values.
 func DecodeOverrides(text string, manifest OverrideManifest) (Overrides, error) {
-	payload, err := manifest.overridePayload(text)
-	if err != nil {
+	payload, err, stopped := manifest.overridePayload(text)
+	if stopped {
 		return Overrides{}, err
 	}
-	bytes, err := manifest.decodeOverridePayload(payload)
-	if err != nil {
+	bytes, err, stopped := manifest.decodeOverridePayload(payload)
+	if stopped {
 		return Overrides{}, err
 	}
 	return manifest.unpackOverrides(bytes)
@@ -151,24 +151,25 @@ func DecodeOverrides(text string, manifest OverrideManifest) (Overrides, error) 
 // overridePayload is the body of an override whose envelope has been validated.
 type overridePayload string
 
-func (manifest OverrideManifest) overridePayload(text string) (overridePayload, error) {
+// The stop flag is independent of the value of the exported error variable.
+func (manifest OverrideManifest) overridePayload(text string) (overridePayload, error, bool) {
 	if len(text) > MaximumOverrideLength {
-		return "", ErrOverridesMalformed
+		return "", ErrOverridesMalformed, true
 	}
 	parts := strings.Split(text, ".")
 	if len(parts) != 3 {
-		return "", ErrOverridesMalformed
+		return "", ErrOverridesMalformed, true
 	}
 	if parts[0] != OverrideEncodingVersion {
-		return "", ErrOverridesUnsupportedEncoding
+		return "", ErrOverridesUnsupportedEncoding, true
 	}
 	if !isOverrideManifestVersion(parts[1]) {
-		return "", ErrOverridesMalformed
+		return "", ErrOverridesMalformed, true
 	}
 	if parts[1] != manifest.Version {
-		return "", ErrOverridesManifestVersionMismatch
+		return "", ErrOverridesManifestVersionMismatch, true
 	}
-	return overridePayload(parts[2]), nil
+	return overridePayload(parts[2]), nil, false
 }
 
 func isOverrideManifestVersion(version string) bool {
@@ -177,18 +178,18 @@ func isOverrideManifestVersion(version string) bool {
 	}) < 0
 }
 
-func (manifest OverrideManifest) decodeOverridePayload(payload overridePayload) ([]byte, error) {
+func (manifest OverrideManifest) decodeOverridePayload(payload overridePayload) ([]byte, error, bool) {
 	if !payload.hasCanonicalAlphabet() {
-		return nil, ErrOverridesMalformed
+		return nil, ErrOverridesMalformed, true
 	}
 	bytes, err := base64.RawURLEncoding.Strict().DecodeString(string(payload))
 	if err != nil {
-		return nil, ErrOverridesMalformed
+		return nil, ErrOverridesMalformed, true
 	}
 	if len(bytes) > (len(manifest.Entries)*2+7)/8 || bitsBeyond(bytes, len(manifest.Entries)) {
-		return nil, ErrOverridesMalformed
+		return nil, ErrOverridesMalformed, true
 	}
-	return bytes, nil
+	return bytes, nil, false
 }
 
 func (payload overridePayload) hasCanonicalAlphabet() bool {
