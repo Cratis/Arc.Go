@@ -238,7 +238,10 @@ func enumParserMatches(pkg *packages.Package, file *ast.File, named *types.Named
 // for the named enum, or nil when the node is not such a call.
 func (c enumParserCheck) parserLiteral(node ast.Node) *ast.CompositeLit {
 	call, ok := node.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 || !c.isNewInt32EnumCall(call) {
+	if !ok || len(call.Args) != 1 {
+		return nil
+	}
+	if !c.isNewInt32EnumCall(call) {
 		return nil
 	}
 	literal, ok := call.Args[0].(*ast.CompositeLit)
@@ -295,12 +298,16 @@ func (c enumParserCheck) entryMatches(element ast.Expr, seen map[string]bool) bo
 		return false
 	}
 	value, exists := c.members[name]
-	identifier, ok := entry.Value.(*ast.Ident)
-	if !exists || !ok || identifier.Name != name || !c.constantMatches(identifier, value) {
+	if !exists || !c.referencesMemberConstant(entry.Value, name, value) {
 		return false
 	}
 	seen[name] = true
 	return true
+}
+
+func (c enumParserCheck) referencesMemberConstant(expr ast.Expr, name string, value int32) bool {
+	identifier, ok := expr.(*ast.Ident)
+	return ok && identifier.Name == name && c.constantMatches(identifier, value)
 }
 
 func (c enumParserCheck) constantMatches(identifier *ast.Ident, value int32) bool {
