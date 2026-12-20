@@ -30,7 +30,7 @@ type DecisionParticipant interface {
 // refusal, poisons the transaction so it rolls back instead of committing work
 // without its guard.
 func (i *Integration) EnrollDecision(ctx context.Context, inv *commands.Invocation, evidence any) (err error) {
-	if i == nil || ctx == nil || isNil(evidence) {
+	if !i.validDecisionEnrollment(ctx, evidence) {
 		return ErrInvalid
 	}
 	tx, err := i.transaction(ctx, inv)
@@ -62,10 +62,14 @@ func (i *Integration) EnrollDecision(ctx context.Context, inv *commands.Invocati
 	return participant.EnrollDecision(frame.context(ctx), evidence)
 }
 
+func (i *Integration) validDecisionEnrollment(ctx context.Context, evidence any) bool {
+	return i != nil && ctx != nil && !isNil(evidence)
+}
+
 // bind begins the provider transaction on first use and refuses a frame whose
 // coordinates or actor differ from the bound transaction. The caller holds busy.
 func (i *Integration) bind(ctx context.Context, tx *transaction, frame *commandFrame) (err error) {
-	if tx.bound && (tx.coordinates != frame.coordinates || tx.actor != frame.actor) {
+	if tx.boundToDifferentFrame(frame) {
 		return ErrMismatch
 	}
 	if tx.owner != nil {
