@@ -29,11 +29,11 @@ The receiver has no name and the method does not depend on instance state. Manua
 composition adapts the direct call `Author{}.All(ctx, args)` with `queries.Function`.
 No dummy model instance is needed at an application composition site.
 
-Future generated discovery uses only declared, nongeneric methods with unnamed or
+[Generated discovery](../../generation/reference.md) uses only declared, nongeneric methods with unnamed or
 blank value receivers and supported owning-model returns. Promoted methods do not
 become queries. Explicit pointer/stateful query declarations must be diagnosed,
-not invoked reflectively. Generation is separate tooling work; these runtime APIs
-do not discover methods or read source comments.
+not invoked reflectively. These runtime APIs do not discover methods or read
+source comments; the generation tools do.
 
 ## Declare an owned function
 

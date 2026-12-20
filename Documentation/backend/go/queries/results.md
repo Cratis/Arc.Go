@@ -23,10 +23,10 @@ exception messages. Standard status selection is **200**, **403**, **400**, **20
 (not ready), then **500**, in that order. Like C#'s helper, a contradictory not-ready
 exception result still selects 202; normal producers should not construct that state.
 
-HTTP hosting separately selects **401** for credential rejection and **400** for
-QUERY reader failures, even when they carry exceptions. First-result waits and
-**408** remain unsupported; snapshot reads never pretend to wait. `StatusCode()` is not a universal HTTP
-error mapper.
+HTTP hosting separately selects **401** for credential rejection, **400** for
+QUERY reader failures, even when they carry exceptions, and **408** when an
+observable first-result wait expires (see [observable HTTP](observable-http.md)).
+Snapshot reads do not wait by default; an observable snapshot waits for its first result only when the request asks for it. `StatusCode()` is not a universal HTTP error mapper.
 
 ## Paging and change sets
 

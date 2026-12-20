@@ -8,8 +8,9 @@ description: Use Arc Go validation results, invoke typed validators and apply co
 
 Use `validation.Result` for feedback callers can act on, not exception messages.
 The foundation supplies typed invocation and severity policy as well as result
-contracts. Automatic validator discovery, graph traversal and command/query
-pipeline integration remain deferred.
+contracts. Registered graph validators, model `Validate` methods and explicit
+validators run in the [command](../commands/command-validation.md) and
+[query](../queries/validation.md) pipelines.
 
 ## Fields
 
