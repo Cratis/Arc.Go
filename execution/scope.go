@@ -90,13 +90,23 @@ func (s *Scope) CheckContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	principal, pp := identity.PrincipalFrom(ctx)
-	tenant, tp := tenancy.TenantFrom(ctx)
-	if pp != state.principalPresent || tp != state.tenantPresent || !state.principal.Equal(principal) || tenant != state.tenant {
-		return ErrIdentityChanged
+	if err := state.checkIdentity(ctx); err != nil {
+		return err
 	}
 	if checker, ok := state.resources.(di.ContextChecker); ok {
 		return invoke(ctx, func() error { return checker.CheckContext(ctx) })
+	}
+	return nil
+}
+
+func (state *scopeState) checkIdentity(ctx context.Context) error {
+	principal, pp := identity.PrincipalFrom(ctx)
+	tenant, tp := tenancy.TenantFrom(ctx)
+	if pp != state.principalPresent || tp != state.tenantPresent {
+		return ErrIdentityChanged
+	}
+	if !state.principal.Equal(principal) || tenant != state.tenant {
+		return ErrIdentityChanged
 	}
 	return nil
 }
@@ -108,7 +118,10 @@ func (s *Scope) checkLifetime() error {
 			return ErrScopeExpired
 		}
 	}
-	if s.state.closed || (s.view == nil && s.state.closing) {
+	if s.state.closed {
+		return ErrScopeClosed
+	}
+	if s.view == nil && s.state.closing {
 		return ErrScopeClosed
 	}
 	return nil
@@ -163,14 +176,8 @@ func (s *Scope) Use(ctx context.Context, call func(context.Context, *Scope) erro
 // Cleanup is synchronous and cooperative. Never call
 // an owning scope's Close from inside one of its own admitted callbacks.
 func (s *Scope) Close(ctx context.Context) (err error) {
-	if s == nil || s.state == nil {
-		return ErrInvalidScope
-	}
-	if s.view != nil {
-		return ErrScopeView
-	}
-	if ctx == nil {
-		return ErrInvalidArgument
+	if err := s.checkCloseArguments(ctx); err != nil {
+		return err
 	}
 	state := s.state
 	// Wrap only the returned diagnostic, never the cached state: retaining a
@@ -180,89 +187,139 @@ func (s *Scope) Close(ctx context.Context) (err error) {
 			err = &PendingScopeError{scope: s, err: err}
 		}
 	}()
+	ready, initiate, result := state.beginDisposal(ctx)
+	if !ready {
+		return result
+	}
+	joiner, resumable := state.resources.(ResourcesJoiner)
+	resumable = resumable && state.owned
+	if initiate {
+		state.initiateDisposal(ctx, resumable)
+	}
+	err = errors.Join(state.disposalErr, state.joinErr)
+	pending := false
+	if resumable {
+		err, pending = state.joinDisposal(ctx, joiner, err)
+	}
+	state.finishDisposal(err, pending)
+	return err
+}
+
+func (s *Scope) checkCloseArguments(ctx context.Context) error {
+	if s == nil || s.state == nil {
+		return ErrInvalidScope
+	}
+	if s.view != nil {
+		return ErrScopeView
+	}
+	if ctx == nil {
+		return ErrInvalidArgument
+	}
+	return nil
+}
+
+// stopAdmission waits until disposal can proceed, or returns the close outcome.
+func (state *scopeState) stopAdmission(ctx context.Context) (idleReached bool, err error) {
 	state.mu.Lock()
 	if state.closed {
 		err := state.closeErr
 		state.mu.Unlock()
-		return err
+		return false, err
 	}
 	state.closing = true
 	idle := state.idle
 	state.mu.Unlock()
 	select {
 	case <-idle:
+		return true, nil
 	case <-ctx.Done():
-		return errors.Join(ErrScopeJoinPending, ctx.Err())
+		return false, errors.Join(ErrScopeJoinPending, ctx.Err())
+	}
+}
+
+// beginDisposal reserves exclusive cleanup, unless another attempt owns it.
+func (state *scopeState) beginDisposal(ctx context.Context) (ready, initiate bool, err error) {
+	if idleReached, err := state.stopAdmission(ctx); !idleReached {
+		return false, false, err
 	}
 	state.mu.Lock()
 	if state.closed {
 		err := state.closeErr
 		state.mu.Unlock()
-		return err
+		return false, false, err
 	}
 	if state.disposing {
 		done := state.done
 		state.mu.Unlock()
-		select {
-		case <-done:
-			state.mu.Lock()
-			err := state.closeErr
-			state.mu.Unlock()
-			return err
-		case <-ctx.Done():
-			return errors.Join(ErrScopeJoinPending, ctx.Err())
-		}
+		return false, false, state.waitForDisposal(ctx, done)
 	}
 	if err := ctx.Err(); err != nil {
 		state.mu.Unlock()
-		return errors.Join(ErrScopeJoinPending, err)
+		return false, false, errors.Join(ErrScopeJoinPending, err)
 	}
 	state.disposing = true
 	state.done = make(chan struct{})
-	initiate := !state.disposalStarted
+	initiate = !state.disposalStarted
 	state.disposalStarted = true
 	state.mu.Unlock()
-	joiner, resumable := state.resources.(ResourcesJoiner)
-	resumable = resumable && state.owned
-	if initiate && state.owned && state.resources != nil {
-		// Once initiation is recorded, call Close even if cancellation races
-		// this point. The holder still receives the original bounded context.
-		err := invoke(context.WithoutCancel(ctx), func() error { return state.resources.Close(ctx) })
-		err = errors.Join(err, ctx.Err())
-		if resumable {
-			// Only an explicit join capability makes context errors provisional.
-			// Preserve other failures even when joined with a timeout.
-			err = withoutWaitErrors(err)
-		}
-		state.disposalErr = err // This attempt exclusively owns cleanup state.
+	return true, initiate, nil
+}
+
+func (state *scopeState) waitForDisposal(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		state.mu.Lock()
+		err := state.closeErr
+		state.mu.Unlock()
+		return err
+	case <-ctx.Done():
+		return errors.Join(ErrScopeJoinPending, ctx.Err())
 	}
-	err = errors.Join(state.disposalErr, state.joinErr)
-	pending := false
+}
+
+func (state *scopeState) initiateDisposal(ctx context.Context, resumable bool) {
+	if !state.owned || state.resources == nil {
+		return
+	}
+	// Once initiation is recorded, call Close even if cancellation races
+	// this point. The holder still receives the original bounded context.
+	err := invoke(context.WithoutCancel(ctx), func() error { return state.resources.Close(ctx) })
+	err = errors.Join(err, ctx.Err())
 	if resumable {
-		returned := false
-		joinErr := invoke(ctx, func() error {
-			err := joiner.Join(ctx)
-			returned = true
-			return err
-		})
-		// A returned non-context failure certifies completion even if its
-		// diagnostic is PanicError; only a recovered callback panic is unknown.
-		pending = !returned || errors.Is(joinErr, context.Canceled) || errors.Is(joinErr, context.DeadlineExceeded)
-		// Retain non-waiting diagnostics from every attempt. A later successful
-		// Join resolves waiting, not an earlier domain failure or panic.
-		state.joinErr = errors.Join(state.joinErr, withoutWaitErrors(joinErr))
-		err = errors.Join(err, joinErr)
-		if pending {
-			err = errors.Join(ErrScopeJoinPending, err)
-		}
+		// Only an explicit join capability makes context errors provisional.
+		// Preserve other failures even when joined with a timeout.
+		err = withoutWaitErrors(err)
 	}
+	state.disposalErr = err // This attempt exclusively owns cleanup state.
+}
+
+func (state *scopeState) joinDisposal(ctx context.Context, joiner ResourcesJoiner, err error) (error, bool) {
+	returned := false
+	joinErr := invoke(ctx, func() error {
+		err := joiner.Join(ctx)
+		returned = true
+		return err
+	})
+	// A returned non-context failure certifies completion even if its
+	// diagnostic is PanicError; only a recovered callback panic is unknown.
+	pending := !returned || isWaitError(joinErr)
+	// Retain non-waiting diagnostics from every attempt. A later successful
+	// Join resolves waiting, not an earlier domain failure or panic.
+	state.joinErr = errors.Join(state.joinErr, withoutWaitErrors(joinErr))
+	err = errors.Join(err, joinErr)
+	if pending {
+		err = errors.Join(ErrScopeJoinPending, err)
+	}
+	return err, pending
+}
+
+func (state *scopeState) finishDisposal(err error, pending bool) {
 	state.mu.Lock()
 	state.closeErr = err
 	state.closed = !pending
 	state.disposing = false
 	close(state.done)
 	state.mu.Unlock()
-	return err
 }
 
 // Strip only pure waiting leaves. A wrapped or joined non-context failure must
@@ -272,23 +329,31 @@ func withoutWaitErrors(err error) error {
 		return nil
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		var remaining error
-		for _, part := range joined.Unwrap() {
-			remaining = errors.Join(remaining, withoutWaitErrors(part))
-		}
-		if remaining == nil {
-			return nil
-		}
-		return &waitFilteredError{original: err, remaining: remaining}
+		return filterJoinedWaitErrors(err, joined.Unwrap())
 	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		remaining := withoutWaitErrors(wrapped.Unwrap())
-		if remaining == nil {
-			return nil
-		}
-		return &waitFilteredError{original: err, remaining: remaining}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok && isWaitError(err) {
+		return wrapFilteredWaitError(err, withoutWaitErrors(wrapped.Unwrap()))
 	}
 	return err
+}
+
+func isWaitError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func filterJoinedWaitErrors(original error, parts []error) error {
+	var remaining error
+	for _, part := range parts {
+		remaining = errors.Join(remaining, withoutWaitErrors(part))
+	}
+	return wrapFilteredWaitError(original, remaining)
+}
+
+func wrapFilteredWaitError(original, remaining error) error {
+	if remaining == nil {
+		return nil
+	}
+	return &waitFilteredError{original: original, remaining: remaining}
 }
 
 // Preserve wrapper identities and typed diagnostics while exposing only the
