@@ -75,69 +75,102 @@ var untypedWrites = map[string]bool{
 
 var registrations = map[string]int{"RegisterReadModel": 0, "RegisterReducer": 1, "RegisterReducerHandlers": 0}
 
+type readModelWriteScan struct {
+	pass       *goanalysis.Pass
+	configured readModelWrites
+	local      map[*types.TypeName]bool
+}
+
 func runReadModelWrites(pass *goanalysis.Pass, configured readModelWrites) any {
-	local := map[*types.TypeName]bool{}
+	scan := readModelWriteScan{pass: pass, configured: configured, local: map[*types.TypeName]bool{}}
 	for _, file := range pass.Files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			if call, ok := node.(*ast.CallExpr); ok {
-				if model := registeredModel(pass, call); model != nil {
-					local[model] = true
-					if model.Pkg() == pass.Pkg {
-						pass.ExportObjectFact(model, new(readModelFact))
-					}
-				}
-			}
-			return true
-		})
+		ast.Inspect(file, scan.recordRegistration)
 	}
-	backed := func(t types.Type) *types.TypeName {
-		for {
-			switch value := types.Unalias(t).(type) {
-			case *types.Pointer:
-				t = value.Elem()
-				continue
-			case *types.Slice:
-				t = value.Elem()
-				continue
-			case *types.Named:
-				name := value.Obj()
-				if local[name] || configured.models[qualified(name)] || pass.ImportObjectFact(name, new(readModelFact)) {
-					return name
-				}
-			}
+	for _, file := range pass.Files {
+		if !ast.IsGenerated(file) {
+			ast.Inspect(file, scan.checkWrite)
+		}
+	}
+	return nil
+}
+
+func (scan readModelWriteScan) recordRegistration(node ast.Node) bool {
+	call, ok := node.(*ast.CallExpr)
+	if !ok {
+		return true
+	}
+	model := registeredModel(scan.pass, call)
+	if model == nil {
+		return true
+	}
+	scan.local[model] = true
+	if model.Pkg() == scan.pass.Pkg {
+		scan.pass.ExportObjectFact(model, new(readModelFact))
+	}
+	return true
+}
+
+func (scan readModelWriteScan) checkWrite(node ast.Node) bool {
+	call, ok := node.(*ast.CallExpr)
+	if !ok {
+		return true
+	}
+	selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || !isDriverCollection(scan.pass, selector) {
+		return true
+	}
+	method := selector.Sel.Name
+	if model := scan.writtenModel(call, method); model != nil {
+		report(scan.pass, call, method, model.Name())
+		return true
+	}
+	if isCollectionWrite(method) {
+		scan.checkCollectionWrite(call, selector)
+	}
+	return true
+}
+
+func (scan readModelWriteScan) writtenModel(call *ast.CallExpr, method string) *types.TypeName {
+	position, typed := typedWrites[method]
+	if !typed || position >= len(call.Args) {
+		return nil
+	}
+	name := documentTypeName(scan.pass.TypesInfo.TypeOf(call.Args[position]))
+	if name != nil && scan.isBacked(name) {
+		return name
+	}
+	return nil
+}
+
+func isCollectionWrite(method string) bool {
+	_, typed := typedWrites[method]
+	return typed || untypedWrites[method]
+}
+
+func (scan readModelWriteScan) checkCollectionWrite(call *ast.CallExpr, selector *ast.SelectorExpr) {
+	name := collectionName(scan.pass, selector.X)
+	if name != "" && scan.configured.collections[name] {
+		report(scan.pass, call, selector.Sel.Name, name)
+	}
+}
+
+func (scan readModelWriteScan) isBacked(name *types.TypeName) bool {
+	return scan.local[name] || scan.configured.models[qualified(name)] || scan.pass.ImportObjectFact(name, new(readModelFact))
+}
+
+func documentTypeName(t types.Type) *types.TypeName {
+	for {
+		switch value := types.Unalias(t).(type) {
+		case *types.Pointer:
+			t = value.Elem()
+		case *types.Slice:
+			t = value.Elem()
+		case *types.Named:
+			return value.Obj()
+		default:
 			return nil
 		}
 	}
-	for _, file := range pass.Files {
-		if ast.IsGenerated(file) {
-			continue
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-			if !ok || !isDriverCollection(pass, selector) {
-				return true
-			}
-			method := selector.Sel.Name
-			if position, typed := typedWrites[method]; typed && position < len(call.Args) {
-				if model := backed(pass.TypesInfo.TypeOf(call.Args[position])); model != nil {
-					report(pass, call, method, model.Name())
-					return true
-				}
-			}
-			if _, typed := typedWrites[method]; !typed && !untypedWrites[method] {
-				return true
-			}
-			if name := collectionName(pass, selector.X); name != "" && configured.collections[name] {
-				report(pass, call, method, name)
-			}
-			return true
-		})
-	}
-	return nil
 }
 
 func report(pass *goanalysis.Pass, call *ast.CallExpr, method, model string) {
@@ -158,35 +191,52 @@ func qualified(name *types.TypeName) string {
 
 // registeredModel finds the read model type argument of a Chronicle registration call.
 func registeredModel(pass *goanalysis.Pass, call *ast.CallExpr) *types.TypeName {
-	function := ast.Unparen(call.Fun)
-	switch value := function.(type) {
-	case *ast.IndexExpr:
-		function = value.X
-	case *ast.IndexListExpr:
-		function = value.X
-	}
-	var identifier *ast.Ident
-	switch value := function.(type) {
-	case *ast.Ident:
-		identifier = value
-	case *ast.SelectorExpr:
-		identifier = value.Sel
-	default:
+	identifier := registrationIdentifier(call.Fun)
+	if identifier == nil {
 		return nil
 	}
-	object, ok := pass.TypesInfo.Uses[identifier].(*types.Func)
-	if !ok || object.Pkg() == nil || !strings.HasSuffix(object.Pkg().Path(), "chronicle.go") {
+	position, registers := registrationModelPosition(pass.TypesInfo.Uses[identifier])
+	if !registers {
 		return nil
 	}
-	position, registers := registrations[object.Name()]
 	instance, instantiated := pass.TypesInfo.Instances[identifier]
-	if !registers || !instantiated || position >= instance.TypeArgs.Len() {
+	if !instantiated || position >= instance.TypeArgs.Len() {
 		return nil
 	}
 	if named, ok := types.Unalias(instance.TypeArgs.At(position)).(*types.Named); ok {
 		return named.Obj()
 	}
 	return nil
+}
+
+func registrationIdentifier(expr ast.Expr) *ast.Ident {
+	function := ast.Unparen(expr)
+	switch value := function.(type) {
+	case *ast.IndexExpr:
+		function = value.X
+	case *ast.IndexListExpr:
+		function = value.X
+	}
+	switch value := function.(type) {
+	case *ast.Ident:
+		return value
+	case *ast.SelectorExpr:
+		return value.Sel
+	default:
+		return nil
+	}
+}
+
+func registrationModelPosition(object types.Object) (int, bool) {
+	function, ok := object.(*types.Func)
+	if !ok || function.Pkg() == nil {
+		return 0, false
+	}
+	if !strings.HasSuffix(function.Pkg().Path(), "chronicle.go") {
+		return 0, false
+	}
+	position, registers := registrations[function.Name()]
+	return position, registers
 }
 
 // isDriverCollection recognizes a method called on the MongoDB driver's Collection.
@@ -200,10 +250,14 @@ func isDriverCollection(pass *goanalysis.Pass, selector *ast.SelectorExpr) bool 
 		receiver = pointer.Elem()
 	}
 	named, ok := types.Unalias(receiver).(*types.Named)
-	if !ok || named.Obj().Name() != "Collection" || named.Obj().Pkg() == nil {
+	if !ok || named.Obj().Name() != "Collection" {
 		return false
 	}
-	path := named.Obj().Pkg().Path()
+	pkg := named.Obj().Pkg()
+	if pkg == nil {
+		return false
+	}
+	path := pkg.Path()
 	return strings.Contains(path, "go.mongodb.org/mongo-driver") && strings.HasSuffix(path, "/mongo")
 }
 
