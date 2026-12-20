@@ -32,24 +32,32 @@ type Name string
 // ValidName reports whether value is a rehearsal name: ^[A-Za-z][A-Za-z0-9-]{0,31}$, and not
 // Production or Main in any case.
 func ValidName(value string) bool {
-	if len(value) == 0 || len(value) > 32 || !letter(value[0]) {
+	if len(value) == 0 || len(value) > 32 {
+		return false
+	}
+	if !letter(value[0]) {
 		return false
 	}
 	for i := 1; i < len(value); i++ {
-		c := value[i]
-		if !letter(c) && (c < '0' || c > '9') && c != '-' {
+		if !rehearsalNameByte(value[i]) {
 			return false
 		}
 	}
+	return !isReservedName(value)
+}
+
+func isReservedName(value string) bool {
 	for _, name := range reserved {
 		if strings.EqualFold(name, value) {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func letter(c byte) bool { return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+func rehearsalNameByte(c byte) bool { return letter(c) || c >= '0' && c <= '9' || c == '-' }
 
 // ParseName returns value as a [Name]. It wraps [ErrInvalidName] when value is not a rehearsal name.
 func ParseName(value string) (Name, error) {
