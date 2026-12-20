@@ -31,14 +31,9 @@ func VerifyGeneratedEndpoints(profile string, expected, actual []Endpoint) error
 	if strings.TrimSpace(profile) == "" || len(expected) == 0 {
 		return fmt.Errorf("generated contract requires a profile and owned endpoints")
 	}
-	owned := map[string][]Endpoint{}
-	seen := map[Endpoint]bool{}
-	for _, endpoint := range expected {
-		if endpoint.Identity == "" || endpoint.Path == "" || (endpoint.Method != "POST" && endpoint.Method != "GET" && endpoint.Method != "QUERY") || seen[endpoint] {
-			return fmt.Errorf("generated contract %q: invalid or duplicate expected endpoint %v", profile, endpoint)
-		}
-		seen[endpoint] = true
-		owned[endpoint.Identity] = append(owned[endpoint.Identity], endpoint)
+	owned, err := groupExpectedEndpoints(profile, expected)
+	if err != nil {
+		return err
 	}
 	identities := make([]string, 0, len(owned))
 	for identity := range owned {
@@ -47,12 +42,7 @@ func VerifyGeneratedEndpoints(profile string, expected, actual []Endpoint) error
 	slices.Sort(identities)
 	for _, identity := range identities {
 		want := owned[identity]
-		var got []Endpoint
-		for _, endpoint := range actual {
-			if endpoint.Identity == identity {
-				got = append(got, endpoint)
-			}
-		}
+		got := endpointsForIdentity(actual, identity)
 		sortEndpoints(want)
 		sortEndpoints(got)
 		if !slices.Equal(want, got) {
@@ -60,6 +50,40 @@ func VerifyGeneratedEndpoints(profile string, expected, actual []Endpoint) error
 		}
 	}
 	return nil
+}
+
+func groupExpectedEndpoints(profile string, expected []Endpoint) (map[string][]Endpoint, error) {
+	owned := map[string][]Endpoint{}
+	seen := map[Endpoint]bool{}
+	for _, endpoint := range expected {
+		if !validExpectedEndpoint(endpoint) || seen[endpoint] {
+			return nil, fmt.Errorf("generated contract %q: invalid or duplicate expected endpoint %v", profile, endpoint)
+		}
+		seen[endpoint] = true
+		owned[endpoint.Identity] = append(owned[endpoint.Identity], endpoint)
+	}
+	return owned, nil
+}
+
+func validExpectedEndpoint(endpoint Endpoint) bool {
+	if endpoint.Identity == "" || endpoint.Path == "" {
+		return false
+	}
+	switch endpoint.Method {
+	case "POST", "GET", "QUERY":
+		return true
+	}
+	return false
+}
+
+func endpointsForIdentity(endpoints []Endpoint, identity string) []Endpoint {
+	var matches []Endpoint
+	for _, endpoint := range endpoints {
+		if endpoint.Identity == identity {
+			matches = append(matches, endpoint)
+		}
+	}
+	return matches
 }
 
 func sortEndpoints(endpoints []Endpoint) {
