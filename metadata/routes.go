@@ -56,27 +56,66 @@ func Resolve(catalog Catalog, options Options) ([]Endpoint, error) {
 	if options.SegmentsToSkip < 0 {
 		return nil, fmt.Errorf("segments to skip must not be negative")
 	}
+	artifacts, err := sortedArtifacts(catalog, options)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := countRouteGroups(artifacts, options)
+	if err != nil {
+		return nil, err
+	}
+	endpoints := make([]Endpoint, 0, len(artifacts)*2)
+	seen := make(map[string]string)
+	for _, a := range artifacts {
+		path := artifactPath(a, options, groups)
+		if err := validatePath(path); err != nil {
+			return nil, fmt.Errorf("route for %s: %w", a.identity, err)
+		}
+		endpoints, err = appendRoutes(endpoints, seen, artifactRoutes(a, path, options))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return endpoints, nil
+}
+
+func sortedArtifacts(catalog Catalog, options Options) ([]artifact, error) {
 	artifacts := make([]artifact, 0, len(catalog.Commands)+len(catalog.Queries))
 	for _, c := range catalog.Commands {
 		artifacts = append(artifacts, artifact{identity: c.Type.Identity(), namespace: c.Type.Namespace, name: c.Type.Name, path: c.Path, command: true})
 	}
 	for _, q := range catalog.Queries {
-		if err := validateType(q.ReadModel); err != nil {
+		a, err := queryArtifact(q, options.EnableQueryHTTPMethod)
+		if err != nil {
 			return nil, err
 		}
-		path := q.ReadModelPath
-		if q.Path != nil {
-			path = *q.Path
-		}
-		if q.HTTPMethod != QueryHTTPDefault && q.HTTPMethod != QueryHTTPGet && q.HTTPMethod != QueryHTTPQuery {
-			return nil, fmt.Errorf("unsupported query HTTP method %q", q.HTTPMethod)
-		}
-		if q.HTTPMethod == QueryHTTPQuery && !options.EnableQueryHTTPMethod {
-			return nil, fmt.Errorf("QUERY support disabled for %s", q.Identity())
-		}
-		artifacts = append(artifacts, artifact{identity: q.Identity(), namespace: q.ReadModel.Namespace, name: q.Name, path: path, httpMethod: q.HTTPMethod})
+		artifacts = append(artifacts, a)
 	}
 	slices.SortFunc(artifacts, func(a, b artifact) int { return strings.Compare(a.identity, b.identity) })
+	return artifacts, nil
+}
+
+func queryArtifact(q Query, enableQueryHTTPMethod bool) (artifact, error) {
+	if err := validateType(q.ReadModel); err != nil {
+		return artifact{}, err
+	}
+	path := q.ReadModelPath
+	if q.Path != nil {
+		path = *q.Path
+	}
+	switch q.HTTPMethod {
+	case QueryHTTPDefault, QueryHTTPGet:
+	case QueryHTTPQuery:
+		if !enableQueryHTTPMethod {
+			return artifact{}, fmt.Errorf("QUERY support disabled for %s", q.Identity())
+		}
+	default:
+		return artifact{}, fmt.Errorf("unsupported query HTTP method %q", q.HTTPMethod)
+	}
+	return artifact{identity: q.Identity(), namespace: q.ReadModel.Namespace, name: q.Name, path: path, httpMethod: q.HTTPMethod}, nil
+}
+
+func countRouteGroups(artifacts []artifact, options Options) (map[string]int, error) {
 	groups := make(map[string]int)
 	for i, a := range artifacts {
 		if err := validateType(TypeName{Namespace: a.namespace, Name: a.name}); err != nil {
@@ -87,39 +126,45 @@ func Resolve(catalog Catalog, options Options) ([]Endpoint, error) {
 		}
 		groups[group(a, options)]++
 	}
-	endpoints := make([]Endpoint, 0, len(artifacts)*2)
-	seen := make(map[string]string)
-	for _, a := range artifacts {
-		include := options.IncludeQueryName
-		if a.command {
-			include = options.IncludeCommandName
+	return groups, nil
+}
+
+func artifactPath(a artifact, options Options, groups map[string]int) string {
+	include := options.IncludeQueryName
+	if a.command {
+		include = options.IncludeCommandName
+	}
+	if a.path != "" {
+		return a.path
+	}
+	return route(a, options, include || groups[group(a, options)] > 1)
+}
+
+func artifactRoutes(a artifact, path string, options Options) []Endpoint {
+	if a.command {
+		return []Endpoint{{a.identity, "POST", path, false}, {a.identity, "POST", path + "/validate", true}}
+	}
+	if a.httpMethod == QueryHTTPQuery {
+		return []Endpoint{{Identity: a.identity, Method: "QUERY", Path: path}}
+	}
+	routes := []Endpoint{{Identity: a.identity, Method: "GET", Path: path}}
+	if options.EnableQueryHTTPMethod && a.httpMethod == QueryHTTPDefault {
+		routes = append(routes, Endpoint{Identity: a.identity, Method: "QUERY", Path: path})
+	}
+	return routes
+}
+
+func appendRoutes(endpoints []Endpoint, seen map[string]string, routes []Endpoint) ([]Endpoint, error) {
+	for _, endpoint := range routes {
+		if err := validatePath(endpoint.Path); err != nil {
+			return nil, fmt.Errorf("route for %s: %w", endpoint.Identity, err)
 		}
-		path := a.path
-		if path == "" {
-			path = route(a, options, include || groups[group(a, options)] > 1)
+		key := endpoint.Method + " " + strings.ToLower(endpoint.Path)
+		if first, ok := seen[key]; ok {
+			return nil, &CollisionError{key, first, endpoint.Identity}
 		}
-		if err := validatePath(path); err != nil {
-			return nil, fmt.Errorf("route for %s: %w", a.identity, err)
-		}
-		routes := []Endpoint{{Identity: a.identity, Method: "GET", Path: path}}
-		if a.command {
-			routes = []Endpoint{{a.identity, "POST", path, false}, {a.identity, "POST", path + "/validate", true}}
-		} else if a.httpMethod == QueryHTTPQuery {
-			routes = []Endpoint{{Identity: a.identity, Method: "QUERY", Path: path}}
-		} else if options.EnableQueryHTTPMethod && a.httpMethod == QueryHTTPDefault {
-			routes = append(routes, Endpoint{Identity: a.identity, Method: "QUERY", Path: path})
-		}
-		for _, endpoint := range routes {
-			if err := validatePath(endpoint.Path); err != nil {
-				return nil, fmt.Errorf("route for %s: %w", a.identity, err)
-			}
-			key := endpoint.Method + " " + strings.ToLower(endpoint.Path)
-			if first, ok := seen[key]; ok {
-				return nil, &CollisionError{key, first, a.identity}
-			}
-			seen[key] = a.identity
-			endpoints = append(endpoints, endpoint)
-		}
+		seen[key] = endpoint.Identity
+		endpoints = append(endpoints, endpoint)
 	}
 	return endpoints, nil
 }
@@ -153,15 +198,20 @@ func kebab(value string) string {
 	for i, c := range value {
 		if c == '_' {
 			b.WriteRune('-')
-		} else {
-			if i > 0 && unicode.IsUpper(c) && previous != '_' {
-				b.WriteRune('-')
-			}
-			b.WriteRune(unicode.ToLower(c))
+			previous = c
+			continue
 		}
+		if i > 0 && startsKebabWord(c, previous) {
+			b.WriteRune('-')
+		}
+		b.WriteRune(unicode.ToLower(c))
 		previous = c
 	}
 	return b.String()
+}
+
+func startsKebabWord(c, previous rune) bool {
+	return unicode.IsUpper(c) && previous != '_'
 }
 
 func validateType(t TypeName) error {
@@ -170,34 +220,52 @@ func validateType(t TypeName) error {
 		names = append(names, strings.Split(t.Namespace, ".")...)
 	}
 	for _, name := range names {
-		if name == "" {
-			return fmt.Errorf("empty identity segment in %q", t.Identity())
-		}
-		for i, c := range name {
-			if c != '_' && !unicode.IsLetter(c) && (i == 0 || !unicode.IsDigit(c)) {
-				return fmt.Errorf("invalid identity segment %q", name)
-			}
+		if err := validateIdentitySegment(t, name); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateIdentitySegment(t TypeName, name string) error {
+	if name == "" {
+		return fmt.Errorf("empty identity segment in %q", t.Identity())
+	}
+	for i, c := range name {
+		if !identityRune(c, i) {
+			return fmt.Errorf("invalid identity segment %q", name)
+		}
+	}
+	return nil
+}
+
+func identityRune(c rune, i int) bool {
+	if c == '_' || unicode.IsLetter(c) {
+		return true
+	}
+	return i > 0 && unicode.IsDigit(c)
 }
 
 func validatePath(path string) error {
 	if !strings.HasPrefix(path, "/") {
 		return fmt.Errorf("path must be absolute")
 	}
-	for _, c := range path {
-		if unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("{}?#%\\", c) {
-			return fmt.Errorf("path must be literal and unescaped")
-		}
+	if strings.IndexFunc(path, nonLiteralPathRune) >= 0 {
+		return fmt.Errorf("path must be literal and unescaped")
 	}
-	for _, s := range strings.Split(path, "/") {
-		if s == "." || s == ".." {
-			return fmt.Errorf("dot path segments are unsupported")
-		}
+	if slices.ContainsFunc(strings.Split(path, "/"), isDotSegment) {
+		return fmt.Errorf("dot path segments are unsupported")
 	}
 	if strings.Contains(path, "//") {
 		return fmt.Errorf("repeated slashes are unsupported in explicit paths")
 	}
 	return nil
+}
+
+func nonLiteralPathRune(c rune) bool {
+	return unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("{}?#%\\", c)
+}
+
+func isDotSegment(s string) bool {
+	return s == "." || s == ".."
 }
