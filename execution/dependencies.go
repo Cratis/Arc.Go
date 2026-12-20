@@ -59,7 +59,10 @@ func Resolve[T any](ctx context.Context, scope *Scope) (T, error) {
 // A scope returned alongside an error remains owned for OpenScope's cleanup.
 func ResourcesFrom(factory di.ScopeFactory) OpenResources {
 	return func(ctx context.Context) (Resources, error) {
-		if ctx == nil || factory == nil || nilResources(factory) {
+		if ctx == nil {
+			return nil, ErrInvalidArgument
+		}
+		if factory == nil || nilResources(factory) {
 			return nil, ErrInvalidArgument
 		}
 		if err := ctx.Err(); err != nil {
@@ -69,11 +72,16 @@ func ResourcesFrom(factory di.ScopeFactory) OpenResources {
 		if scope == nil || nilResources(scope) {
 			return nil, errors.Join(err, ErrResourceType)
 		}
-		if owner, ok := factory.(di.ScopeOwner); ok && !owner.Owns(scope) {
+		if !ownsDependencyScope(factory, scope) {
 			return scope, errors.Join(err, ErrScopeOwner)
 		}
 		return scope, err
 	}
+}
+
+func ownsDependencyScope(factory di.ScopeFactory, scope di.Scope) bool {
+	owner, ok := factory.(di.ScopeOwner)
+	return !ok || owner.Owns(scope)
 }
 
 // CheckOwner admits an ownership check against a configured provider. Call it
@@ -102,27 +110,31 @@ func (s *Scope) CheckOwner(ctx context.Context, owner di.ScopeOwner) error {
 // change. Checks support concurrent calls and never retain the captured context.
 func ContextGuard() di.CaptureContext {
 	return func(ctx context.Context) (di.ContextCheck, error) {
-		if ctx == nil {
-			return nil, ErrInvalidArgument
-		}
-		if err := ctx.Err(); err != nil {
+		if err := checkDependencyContext(ctx); err != nil {
 			return nil, err
 		}
 		principal, pp := identity.PrincipalFrom(ctx)
 		tenant, tp := tenancy.TenantFrom(ctx)
 		return func(ctx context.Context) error {
-			if ctx == nil {
-				return ErrInvalidArgument
-			}
-			if err := ctx.Err(); err != nil {
+			if err := checkDependencyContext(ctx); err != nil {
 				return err
 			}
 			currentPrincipal, currentPP := identity.PrincipalFrom(ctx)
 			currentTenant, currentTP := tenancy.TenantFrom(ctx)
-			if pp != currentPP || tp != currentTP || !principal.Equal(currentPrincipal) || tenant != currentTenant {
+			if pp != currentPP || tp != currentTP {
+				return ErrIdentityChanged
+			}
+			if !principal.Equal(currentPrincipal) || tenant != currentTenant {
 				return ErrIdentityChanged
 			}
 			return nil
 		}, nil
 	}
+}
+
+func checkDependencyContext(ctx context.Context) error {
+	if ctx == nil {
+		return ErrInvalidArgument
+	}
+	return ctx.Err()
 }
