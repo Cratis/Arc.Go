@@ -71,28 +71,30 @@ func runStaticSiteExample() error {
 		return err
 	}
 	server := httptest.NewServer(app)
-	requestErr := func() error {
-		client := server.Client()
-		client.Timeout = 5 * time.Second
-		for _, target := range []string{"/assets/app.js", "/app/tasks", "/api/site-message"} {
-			response, err := client.Get(server.URL + target)
-			if err != nil {
-				return err
-			}
-			_, readErr := io.Copy(io.Discard, response.Body)
-			closeErr := response.Body.Close()
-			if err := errors.Join(readErr, closeErr); err != nil {
-				return err
-			}
-			fmt.Println(target, response.StatusCode)
-		}
-		return nil
-	}()
+	requestErr := probeStaticSite(server)
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	serverErr := server.Config.Shutdown(cleanupCtx)
 	server.Close() // Join the external host before shutting down Arc.
 	return errors.Join(requestErr, serverErr, app.Shutdown(cleanupCtx))
+}
+
+func probeStaticSite(server *httptest.Server) error {
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+	for _, target := range []string{"/assets/app.js", "/app/tasks", "/api/site-message"} {
+		response, err := client.Get(server.URL + target)
+		if err != nil {
+			return err
+		}
+		_, readErr := io.Copy(io.Discard, response.Body)
+		closeErr := response.Body.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			return err
+		}
+		fmt.Println(target, response.StatusCode)
+	}
+	return nil
 }
 
 // newStaticSite borrows an immutable embedded or trusted read-only ordinary FS.
@@ -116,29 +118,52 @@ func newStaticSite(site fs.FS) http.Handler {
 }
 
 func staticSiteName(u *url.URL) (string, bool) {
-	if u == nil || !strings.HasPrefix(u.Path, "/") || strings.ContainsAny(u.Path, "\\%") ||
-		u.EscapedPath() != (&url.URL{Path: u.Path}).EscapedPath() {
+	if !validStaticSiteURL(u) {
 		return "", false
 	}
 	if u.Path == "/" {
 		return "index.html", true
 	}
 	relative := strings.TrimPrefix(u.Path, "/")
-	if !fs.ValidPath(relative) {
+	if !visibleStaticSitePath(relative) {
 		return "", false
-	}
-	for _, segment := range strings.Split(relative, "/") {
-		if strings.HasPrefix(segment, ".") || strings.ContainsAny(segment, "\x00\r\n") {
-			return "", false
-		}
 	}
 	if strings.HasPrefix(relative, "assets/") {
 		return relative, true
 	}
-	if (relative == "app" || strings.HasPrefix(relative, "app/")) && !strings.Contains(relative, ".") {
+	if staticAppRoute(relative) {
 		return "index.html", true
 	}
 	return "", false
+}
+
+func validStaticSiteURL(u *url.URL) bool {
+	switch {
+	case u == nil, !strings.HasPrefix(u.Path, "/"), strings.ContainsAny(u.Path, "\\%"),
+		u.EscapedPath() != (&url.URL{Path: u.Path}).EscapedPath():
+		return false
+	}
+	return true
+}
+
+func visibleStaticSitePath(relative string) bool {
+	if !fs.ValidPath(relative) {
+		return false
+	}
+	for _, segment := range strings.Split(relative, "/") {
+		if strings.HasPrefix(segment, ".") || strings.ContainsAny(segment, "\x00\r\n") {
+			return false
+		}
+	}
+	return true
+}
+
+func staticAppRoute(relative string) bool {
+	switch {
+	case relative == "app", strings.HasPrefix(relative, "app/"):
+		return !strings.Contains(relative, ".")
+	}
+	return false
 }
 
 func serveStaticSiteFile(w http.ResponseWriter, r *http.Request, site fs.FS, name string) {
@@ -167,11 +192,7 @@ func serveStaticSiteFile(w http.ResponseWriter, r *http.Request, site fs.FS, nam
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	if _, err := content.Seek(0, io.SeekEnd); err != nil {
-		staticSiteError(w, err)
-		return
-	}
-	if _, err := content.Seek(0, io.SeekStart); err != nil {
+	if err := seekStaticSiteFile(content); err != nil {
 		staticSiteError(w, err)
 		return
 	}
@@ -183,6 +204,14 @@ func serveStaticSiteFile(w http.ResponseWriter, r *http.Request, site fs.FS, nam
 	// ServeContent owns HEAD/length and transfer semantics. Its later seek errors
 	// are redacted, and read/write failures never trigger a second response.
 	http.ServeContent(w, r, name, info.ModTime(), siteReadSeeker{content})
+}
+
+func seekStaticSiteFile(content io.Seeker) error {
+	if _, err := content.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	_, err := content.Seek(0, io.SeekStart)
+	return err
 }
 
 func staticSiteError(w http.ResponseWriter, err error) {
