@@ -18,9 +18,12 @@ import (
 )
 
 func TestAnonymousAuthorizationDenialIs403AndCredentialFailureIs401(t *testing.T) {
-	for _, failed := range []bool{false, true} {
+	for _, tc := range []struct {
+		failed bool
+		status int
+	}{{false, 403}, {true, 401}} {
 		b, err := arc.NewBuilder(arc.Options{Authentication: []authentication.Handler{authentication.HandlerFunc(func(context.Context, *http.Request) (authentication.Result, error) {
-			if failed {
+			if tc.failed {
 				return authentication.Failed("SECRET"), nil
 			}
 			return authentication.Anonymous(), nil
@@ -42,19 +45,20 @@ func TestAnonymousAuthorizationDenialIs403AndCredentialFailureIs401(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, method := range []string{"POST", "GET", "QUERY"} {
-			w := httptest.NewRecorder()
-			a.ServeHTTP(w, httptest.NewRequest(method, "/protected", strings.NewReader("{}")))
-			status := 403
-			if failed {
-				status = 401
-			}
-			if w.Code != status || !strings.Contains(w.Body.String(), `"isAuthorized":false`) {
-				t.Fatal(method, w.Code, w.Body.String())
-			}
-			if method == "QUERY" && w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatal(w.Header())
-			}
+		requireHostingAuthorizationDenial(t, a, tc.status)
+	}
+}
+
+func requireHostingAuthorizationDenial(t *testing.T, a *arc.Application, status int) {
+	t.Helper()
+	for _, method := range []string{"POST", "GET", "QUERY"} {
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, httptest.NewRequest(method, "/protected", strings.NewReader("{}")))
+		if w.Code != status || !strings.Contains(w.Body.String(), `"isAuthorized":false`) {
+			t.Fatal(method, w.Code, w.Body.String())
+		}
+		if method == "QUERY" && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(w.Header())
 		}
 	}
 }
@@ -83,25 +87,31 @@ func TestScopedIdentitySuppressesActivationAndCleanupSuppressesSuccess(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, authenticated := range []bool{false, true} {
+	requireHostingIdentityResponse(t, a)
+	switch {
+	case opened != 1, provided != 1, closed != 1:
+		t.Fatal(opened, provided, closed)
+	}
+}
+
+func requireHostingIdentityResponse(t *testing.T, a *arc.Application) {
+	t.Helper()
+	for _, tc := range []struct {
+		authenticated bool
+		status        int
+	}{{false, 401}, {true, 500}} {
 		r := httptest.NewRequest("GET", "/.cratis/me", nil)
-		if authenticated {
+		if tc.authenticated {
 			r = r.WithContext(identity.WithPrincipal(t.Context(), identity.System()))
 		}
 		w := httptest.NewRecorder()
 		a.ServeHTTP(w, r)
-		want := 401
-		if authenticated {
-			want = 500
-		}
-		if w.Code != want || w.Body.Len() != 0 {
+		if w.Code != tc.status || w.Body.Len() != 0 {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	if opened != 1 || provided != 1 || closed != 1 {
-		t.Fatal(opened, provided, closed)
-	}
 }
+
 func TestDisabledCatalogsDoNotDisableIdentityDiscovery(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{Environment: "Development", Introspection: arc.IntrospectionOptions{Enabled: boolPointer(false)}})
 	if err != nil {
@@ -150,10 +160,15 @@ func FuzzCanonicalRouting(f *testing.F) {
 		if err != nil {
 			return
 		}
-		w := httptest.NewRecorder()
-		a.ServeHTTP(w, r)
-		if w.Code >= 300 && w.Code < 400 {
-			t.Fatal("unexpected canonical redirect", path)
-		}
+		requireHostingCanonicalRouting(t, a, r, path)
 	})
+}
+
+func requireHostingCanonicalRouting(t *testing.T, a *arc.Application, r *http.Request, path string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	if w.Code >= 300 && w.Code < 400 {
+		t.Fatal("unexpected canonical redirect", path)
+	}
 }
