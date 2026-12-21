@@ -66,8 +66,28 @@ func newTwoInstanceNode(t *testing.T, collectionName string) *twoInstanceNode {
 	node.watcher = liveWatcher(t, node.provider, mongodb.WatcherOptions{
 		MaxDatabases: 2, MaxSubscribers: 8, MaxSubscribersPerQuery: 8, Buffer: 16,
 	})
-	binding, err := mongodb.NewCollection[providerTask](node.provider.client, mongodb.CollectionOptions{
-		Database: node.provider.base, Name: collectionName, Ownership: mongodb.ApplicationOwned,
+	binding, renderer := newTwoInstanceRenderer(t, node.provider, collectionName)
+	builder, err := arc.NewBuilder(node.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.registerObservation(t, builder, binding, renderer)
+	node.app, err = builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.app.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	node.server = httptest.NewServer(node.app)
+	t.Cleanup(func() { node.stop(t) })
+	return node
+}
+
+func newTwoInstanceRenderer(t *testing.T, provider *providerFixture, collectionName string) (*mongodb.Collection[providerTask], *mongodb.Renderer[providerTask]) {
+	t.Helper()
+	binding, err := mongodb.NewCollection[providerTask](provider.client, mongodb.CollectionOptions{
+		Database: provider.base, Name: collectionName, Ownership: mongodb.ApplicationOwned,
 		SortFields: []queries.SortField{"id", "name"},
 	})
 	if err != nil {
@@ -82,24 +102,14 @@ func newTwoInstanceNode(t *testing.T, collectionName string) *twoInstanceNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	builder, err := arc.NewBuilder(arc.Options{
-		Authentication: []authentication.Handler{authentication.HandlerFunc(func(_ context.Context, request *http.Request) (authentication.Result, error) {
-			// Test-only credential mapping, not authentication inferred from routing.
-			var subject string
-			switch request.Header.Get("Authorization") {
-			case "Bearer two-instance-reader":
-				subject = "reader"
-			case "Bearer two-instance-other":
-				subject = "other"
-			default:
-				return authentication.Anonymous(), nil
-			}
-			return authentication.Authenticated(identity.NewPrincipal(identity.PrincipalData{ID: subject, AuthenticationType: "two-instance fixture"}))
-		})},
-		RequireTenant: true,
-		Membership: tenancy.MembershipFunc(func(_ context.Context, p identity.Principal, tenant tenancy.ID) (bool, error) {
-			return p.IsAuthenticated() && (p.ID() == "reader" || p.ID() == "other") && (tenant == node.provider.a || tenant == node.provider.b), nil
-		}),
+	return binding, renderer
+}
+
+func (node *twoInstanceNode) options() arc.Options {
+	return arc.Options{
+		Authentication: []authentication.Handler{authentication.HandlerFunc(twoInstanceAuthentication)},
+		RequireTenant:  true,
+		Membership:     tenancy.MembershipFunc(node.admitTenant),
 		OpenResources: func(context.Context) (execution.Resources, error) {
 			node.opened.Add(1)
 			return &twoInstanceResources{closed: &node.closed}, nil
@@ -111,10 +121,35 @@ func newTwoInstanceNode(t *testing.T, collectionName string) *twoInstanceNode {
 			MaxQueryIDs: 4, MaxOutboundJobs: 8, MaxQueuedBytes: 64 << 10,
 			MaxStreamingBytes: 128 << 10, CloseGrace: 5 * time.Second,
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
+}
+
+func twoInstanceAuthentication(_ context.Context, request *http.Request) (authentication.Result, error) {
+	// Test-only credential mapping, not authentication inferred from routing.
+	var subject string
+	switch request.Header.Get("Authorization") {
+	case "Bearer two-instance-reader":
+		subject = "reader"
+	case "Bearer two-instance-other":
+		subject = "other"
+	default:
+		return authentication.Anonymous(), nil
+	}
+	return authentication.Authenticated(identity.NewPrincipal(identity.PrincipalData{ID: subject, AuthenticationType: "two-instance fixture"}))
+}
+
+func (node *twoInstanceNode) admitTenant(_ context.Context, p identity.Principal, tenant tenancy.ID) (bool, error) {
+	if !p.IsAuthenticated() {
+		return false, nil
+	}
+	if p.ID() != "reader" && p.ID() != "other" {
+		return false, nil
+	}
+	return tenant == node.provider.a || tenant == node.provider.b, nil
+}
+
+func (node *twoInstanceNode) registerObservation(t *testing.T, builder *arc.Builder, binding *mongodb.Collection[providerTask], renderer *mongodb.Renderer[providerTask]) {
+	t.Helper()
 	if err := queries.RegisterRenderer[mongodb.Find[providerTask], []providerTask](builder.Queries(), func(context.Context, *execution.Scope) (queries.Renderer[mongodb.Find[providerTask], []providerTask], error) {
 		return renderer, nil
 	}); err != nil {
@@ -125,16 +160,6 @@ func newTwoInstanceNode(t *testing.T, collectionName string) *twoInstanceNode {
 	}), queries.WithPath[queries.NoArguments]("/observe"), queries.WithAuthorization[queries.NoArguments](metadata.Authorization{}), queries.WithCollectionIdentity[queries.NoArguments](func(row providerTask) (any, error) { return row.ID, nil })); err != nil {
 		t.Fatal(err)
 	}
-	node.app, err = builder.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := node.app.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	node.server = httptest.NewServer(node.app)
-	t.Cleanup(func() { node.stop(t) })
-	return node
 }
 
 func (n *twoInstanceNode) stop(t *testing.T) {
@@ -236,12 +261,20 @@ func openTwoInstanceStream(t *testing.T, router *httptest.Server, path string, h
 	reader.Buffer(make([]byte, 4096), 32<<10)
 	stream := &twoInstanceStream{reader: reader}
 	if path == twoInstanceHubPath {
-		message := stream.message(t)
-		if message.Type != "Connected" || !message.SupportsSubscriptionRevisions || json.Unmarshal(message.Payload, &stream.id) != nil || stream.id == "" {
-			t.Fatal("hub connection handshake", message)
-		}
+		stream.readHandshake(t)
 	}
 	return stream
+}
+
+func (s *twoInstanceStream) readHandshake(t *testing.T) {
+	t.Helper()
+	message := s.message(t)
+	if message.Type != "Connected" || !message.SupportsSubscriptionRevisions {
+		t.Fatal("hub connection handshake", message)
+	}
+	if json.Unmarshal(message.Payload, &s.id) != nil || s.id == "" {
+		t.Fatal("hub connection handshake", message)
+	}
 }
 
 type twoInstanceMessage struct {
@@ -272,7 +305,8 @@ func (s *twoInstanceStream) frame(t *testing.T, value any) {
 		t.Fatal("missing SSE frame", s.reader.Err())
 	}
 	line := s.reader.Text()
-	if !strings.HasPrefix(line, "data: ") || !s.reader.Scan() || s.reader.Text() != "" {
+	switch {
+	case !strings.HasPrefix(line, "data: "), !s.reader.Scan(), s.reader.Text() != "":
 		t.Fatal("invalid SSE framing", line, s.reader.Err())
 	}
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), value); err != nil {
@@ -296,7 +330,10 @@ func (s *twoInstanceStream) full(t *testing.T, want ...providerTask) {
 
 func assertTwoInstanceFull(t *testing.T, result twoInstanceResult, want []providerTask) {
 	t.Helper()
-	if !result.Success || !result.Ready || !result.Authorized || result.ChangeSet != nil || !reflect.DeepEqual(result.Data, want) {
+	if !result.isAuthorizedBaseline() || result.ChangeSet != nil {
+		t.Fatalf("full authorized baseline = %+v, want %+v without changes", result, want)
+	}
+	if !reflect.DeepEqual(result.Data, want) {
 		t.Fatalf("full authorized baseline = %+v, want %+v without changes", result, want)
 	}
 }
@@ -307,28 +344,35 @@ func (s *twoInstanceStream) ended(t *testing.T, abrupt bool) {
 		t.Fatal("unexpected frame after instance shutdown", s.reader.Text())
 	}
 	err := s.reader.Err()
-	if err != nil && (!abrupt || !errors.Is(err, io.ErrUnexpectedEOF)) {
-		t.Fatal("stream did not terminate at instance shutdown", err)
+	switch {
+	case err == nil, abrupt && errors.Is(err, io.ErrUnexpectedEOF):
+		return
 	}
+	t.Fatal("stream did not terminate at instance shutdown", err)
 }
 
 func twoInstanceControl(t *testing.T, router *httptest.Server, headers http.Header, connectionID, action, queryID string, revision, status int) {
 	t.Helper()
-	body := map[string]any{"connectionId": connectionID, "queryId": queryID, "revision": revision}
-	if action == "subscribe" {
-		body["request"] = map[string]any{"queryName": "providerTask.Observe", "transferMode": "delta"}
-	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
+	control := twoInstanceControlRequest{headers: headers, connectionID: connectionID, action: action, queryID: queryID, revision: revision, status: status}
+	control.post(t, router)
+}
+
+type twoInstanceControlRequest struct {
+	headers                       http.Header
+	connectionID, action, queryID string
+	revision, status              int
+}
+
+func (c twoInstanceControlRequest) post(t *testing.T, router *httptest.Server) {
+	t.Helper()
+	encoded := c.encodeTwoInstanceControl(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.URL+twoInstanceHubPath+"/"+action, strings.NewReader(string(encoded)))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.URL+twoInstanceHubPath+"/"+c.action, strings.NewReader(string(encoded)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header = headers.Clone()
+	request.Header = c.headers.Clone()
 	request.Header.Set("Content-Type", "application/json")
 	response, err := router.Client().Do(request)
 	if err != nil {
@@ -340,9 +384,23 @@ func twoInstanceControl(t *testing.T, router *httptest.Server, headers http.Head
 		}
 	}()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 1024))
-	if err != nil || response.StatusCode != status || len(data) != 0 {
-		t.Fatalf("%s status/body = %d/%q, want %d/empty: %v", action, response.StatusCode, data, status, err)
+	switch {
+	case err != nil, response.StatusCode != c.status, len(data) != 0:
+		t.Fatalf("%s status/body = %d/%q, want %d/empty: %v", c.action, response.StatusCode, data, c.status, err)
 	}
+}
+
+func (c twoInstanceControlRequest) encodeTwoInstanceControl(t *testing.T) []byte {
+	t.Helper()
+	body := map[string]any{"connectionId": c.connectionID, "queryId": c.queryID, "revision": c.revision}
+	if c.action == "subscribe" {
+		body["request"] = map[string]any{"queryName": "providerTask.Observe", "transferMode": "delta"}
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
 func (s *twoInstanceStream) hubResults(t *testing.T, revision int, full bool, want providerTask, queryIDs ...string) {
@@ -352,20 +410,47 @@ func (s *twoInstanceStream) hubResults(t *testing.T, revision int, full bool, wa
 		remaining[id] = true
 	}
 	for range queryIDs {
-		message := s.message(t)
-		if message.Type != "QueryResult" || !remaining[message.QueryID] || message.Revision != revision {
-			t.Fatal("unexpected/duplicate multiplexed delivery", message)
-		}
-		delete(remaining, message.QueryID)
-		var result twoInstanceResult
-		if err := json.Unmarshal(message.Payload, &result); err != nil {
-			t.Fatal(err)
-		}
+		result := s.readHubResult(t, remaining, revision)
 		if full {
 			assertTwoInstanceFull(t, result, []providerTask{want})
-		} else if !result.Success || !result.Ready || !result.Authorized || result.Data != nil || result.ChangeSet == nil || len(result.ChangeSet.Added) != 0 || len(result.ChangeSet.Removed) != 0 || !reflect.DeepEqual(result.ChangeSet.Replaced, []providerTask{want}) {
-			t.Fatalf("delta did not use this subscription's delivered baseline: %+v", result)
+		} else {
+			assertTwoInstanceDelta(t, result, want)
 		}
+	}
+}
+
+func (s *twoInstanceStream) readHubResult(t *testing.T, remaining map[string]bool, revision int) twoInstanceResult {
+	t.Helper()
+	message := s.message(t)
+	switch {
+	case message.Type != "QueryResult", !remaining[message.QueryID], message.Revision != revision:
+		t.Fatal("unexpected/duplicate multiplexed delivery", message)
+	}
+	delete(remaining, message.QueryID)
+	var result twoInstanceResult
+	if err := json.Unmarshal(message.Payload, &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func (r twoInstanceResult) isAuthorizedBaseline() bool {
+	return [3]bool{r.Success, r.Ready, r.Authorized} == [3]bool{true, true, true}
+}
+
+func assertTwoInstanceDelta(t *testing.T, result twoInstanceResult, want providerTask) {
+	t.Helper()
+	if !result.isAuthorizedBaseline() || result.Data != nil {
+		t.Fatalf("delta did not use this subscription's delivered baseline: %+v", result)
+	}
+	if result.ChangeSet == nil {
+		t.Fatalf("delta did not use this subscription's delivered baseline: %+v", result)
+	}
+	if len(result.ChangeSet.Added) != 0 || len(result.ChangeSet.Removed) != 0 {
+		t.Fatalf("delta did not use this subscription's delivered baseline: %+v", result)
+	}
+	if !reflect.DeepEqual(result.ChangeSet.Replaced, []providerTask{want}) {
+		t.Fatalf("delta did not use this subscription's delivered baseline: %+v", result)
 	}
 }
 
@@ -385,7 +470,8 @@ func twoInstanceRow(id int32, name, owner string) bson.D {
 func changeTwoInstanceRow(t *testing.T, node *twoInstanceNode, tenant tenancy.ID, collection string, row providerTask) {
 	t.Helper()
 	result, err := node.provider.collection(t, tenant, collection).UpdateOne(t.Context(), bson.D{{Key: "_id", Value: row.ID}}, bson.D{{Key: "$set", Value: bson.D{{Key: "Name", Value: row.Name}}}})
-	if err != nil || result.MatchedCount != 1 || result.ModifiedCount != 1 {
+	switch {
+	case err != nil, result.MatchedCount != 1, result.ModifiedCount != 1:
 		t.Fatal("required acknowledged row mutation", result, err)
 	}
 }
