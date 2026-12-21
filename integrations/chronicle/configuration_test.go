@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/commands"
 	c "github.com/cratis/arc.go/integrations/chronicle"
 )
@@ -30,10 +31,7 @@ func TestConfiguredCommandsRequireExactRegistrationAtBuild(t *testing.T) {
 			case "pointer configured value registered":
 				must(t, commands.Register[Change](builder, commands.Void(func(Change, context.Context) error { return nil })))
 			}
-			app, err := builder.Build()
-			if app != nil || !errors.Is(err, c.ErrInvalid) || !strings.Contains(err.Error(), "ConfigureCommand[") || !strings.Contains(err.Error(), "exact registered command type") {
-				t.Fatalf("Build = %v, %v", app, err)
-			}
+			assertChronicleConfigurationBuildRejected(t, builder)
 			if factory.begins != 0 {
 				t.Fatal("Build activated Chronicle")
 			}
@@ -61,4 +59,13 @@ func TestConfiguredPointerCommandCanRegisterAfterInstall(t *testing.T) {
 	must(t, commands.Register[*Change](builder, commands.Void(func(*Change, context.Context) error { return nil })))
 	_, err := builder.Build()
 	must(t, err)
+}
+
+func assertChronicleConfigurationBuildRejected(t *testing.T, builder *arc.Builder) {
+	t.Helper()
+	app, err := builder.Build()
+	switch {
+	case app != nil, !errors.Is(err, c.ErrInvalid), !strings.Contains(err.Error(), "ConfigureCommand["), !strings.Contains(err.Error(), "exact registered command type"):
+		t.Fatalf("Build = %v, %v", app, err)
+	}
 }
