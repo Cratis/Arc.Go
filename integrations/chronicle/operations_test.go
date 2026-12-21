@@ -198,7 +198,8 @@ func TestOperationObservationIsOpenedAfterValidationAndBeforeBusinessCallbacks(t
 	app := operationSetup(t, p, true)
 	result, err := app.Commands().Execute(t.Context(), OperationBooking{ID: "a", Deferred: true})
 	must(t, err)
-	if !result.IsSuccess() || result.Completion().Disposition != commands.Committed || recovery(t, result).Status != commands.RecoveryNotNeeded {
+	assertCommittedOperation(t, result)
+	if recovery(t, result).Status != commands.RecoveryNotNeeded {
 		t.Fatal(result.Details(), result.Completion())
 	}
 	if got, want := p.steps(), "validate,subscribe,handle,dependencies,begin,stage,execute,unsubscribe,commit"; got != want {
@@ -229,7 +230,10 @@ func TestApplicationValidatorAppendsBeforeBeginAreOutsideObservation(t *testing.
 	app := operationSetup(t, p, true)
 	result, err := app.Commands().Execute(t.Context(), OperationBooking{ID: "a",
 		ValidationAppend: commands.Committed, Operation: seatReservation{Fail: true}})
-	if result.IsSuccess() || !errors.Is(err, errOperationFailed) || result.Completion().Disposition != commands.NoPersistedWork {
+	if result.IsSuccess() || !errors.Is(err, errOperationFailed) {
+		t.Fatal(result.Details(), result.Completion(), err)
+	}
+	if result.Completion().Disposition != commands.NoPersistedWork {
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	// The direct application write happened before publication/subscription, so
@@ -299,42 +303,74 @@ func TestPreEntryImmediateHazardsRefuseOperationsBeforeEntry(t *testing.T) {
 			p := newOperationProvider(commands.Committed)
 			app := operationSetup(t, p, true)
 			result, err := app.Commands().Execute(t.Context(), OperationBooking{ID: "a", Deferred: true, BeforeOps: scenario.immediate})
-			executed := p.count("execute") == 1
 			if scenario.refused {
-				if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) || executed || p.count("commit") != 0 || p.count("stage") != 0 {
-					t.Fatal(result.Details(), err, p.steps())
-				}
-				if summary := recovery(t, result); summary.StartedCount != 0 || summary.Status != commands.RecoveryNotNeeded {
-					t.Fatal(summary)
-				}
+				assertPreEntryRefusal(t, p, result, err)
 				return
 			}
-			if !executed {
-				t.Fatal("operation was not entered", p.steps(), err)
-			}
-			if scenario.immediate == commands.NotCommitted {
-				// The recorded rejection poisons the owner: deferred work rolls back
-				// and the entered operation is compensated against known facts.
-				if result.IsSuccess() || p.count("rollback") != 1 || p.count("commit") != 0 || recovery(t, result).Status != commands.RecoveryCompleted {
-					t.Fatal(result.Details(), err, p.steps())
-				}
-				return
-			}
-			if !result.IsSuccess() || err != nil {
-				t.Fatal(result.Details(), err)
-			}
+			assertEnteredOperation(t, p, result, err, scenario.immediate)
 		})
 	}
+}
+
+func assertPreEntryRefusal(t *testing.T, p *operationProvider, result commands.Result[any], err error) {
+	t.Helper()
+	if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) {
+		t.Fatal(result.Details(), err, p.steps())
+	}
+	if p.count("execute") == 1 || !operationStepCountsMatch(p, map[string]int{"commit": 0, "stage": 0}) {
+		t.Fatal(result.Details(), err, p.steps())
+	}
+	if summary := recovery(t, result); summary.StartedCount != 0 || summary.Status != commands.RecoveryNotNeeded {
+		t.Fatal(summary)
+	}
+}
+
+func assertEnteredOperation(t *testing.T, p *operationProvider, result commands.Result[any], err error, immediate commands.CommitDisposition) {
+	t.Helper()
+	if p.count("execute") != 1 {
+		t.Fatal("operation was not entered", p.steps(), err)
+	}
+	if immediate == commands.NotCommitted {
+		assertRejectedAppendRecovery(t, p, result, err)
+		return
+	}
+	if !result.IsSuccess() || err != nil {
+		t.Fatal(result.Details(), err)
+	}
+}
+
+func assertRejectedAppendRecovery(t *testing.T, p *operationProvider, result commands.Result[any], err error) {
+	t.Helper()
+	// The recorded rejection poisons the owner: deferred work rolls back
+	// and the entered operation is compensated against known facts.
+	if result.IsSuccess() {
+		t.Fatal(result.Details(), err, p.steps())
+	}
+	if !operationStepCountsMatch(p, map[string]int{"rollback": 1, "commit": 0}) || recovery(t, result).Status != commands.RecoveryCompleted {
+		t.Fatal(result.Details(), err, p.steps())
+	}
+}
+
+func operationStepCountsMatch(p *operationProvider, want map[string]int) bool {
+	for step, count := range want {
+		if p.count(step) != count {
+			return false
+		}
+	}
+	return true
 }
 
 func TestOperationsWithoutAttributedObservationFailClosed(t *testing.T) {
 	p := newOperationProvider(commands.Committed)
 	app := operationSetup(t, p, false)
 	result, err := app.Commands().Execute(t.Context(), OperationBooking{ID: "a", Deferred: true})
-	if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) || !errors.Is(err, c.ErrUnsupported) {
+	if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) {
 		t.Fatal(result.Details(), err)
 	}
-	if p.count("execute") != 0 || p.count("begin") != 0 || p.count("stage") != 0 || p.count("commit") != 0 {
+	if !errors.Is(err, c.ErrUnsupported) {
+		t.Fatal(result.Details(), err)
+	}
+	if !operationStepCountsMatch(p, map[string]int{"execute": 0, "begin": 0, "stage": 0, "commit": 0}) {
 		t.Fatal(p.steps())
 	}
 }
@@ -344,8 +380,16 @@ func TestEmptyOperationCommandsUseTheOrdinaryTerminalPath(t *testing.T) {
 	app := operationSetup(t, p, true)
 	result, err := app.Commands().Execute(t.Context(), OperationBooking{ID: "a", Deferred: true, NoOps: true})
 	must(t, err)
-	if !result.IsSuccess() || result.Completion().Disposition != commands.Committed || p.count("execute") != 0 || p.count("commit") != 1 {
+	switch {
+	case !result.IsSuccess(), result.Completion().Disposition != commands.Committed, !operationStepCountsMatch(p, map[string]int{"execute": 0, "commit": 1}):
 		t.Fatal(result.Details(), p.steps())
+	}
+}
+
+func assertCommittedOperation(t *testing.T, result commands.Result[any]) {
+	t.Helper()
+	if !result.IsSuccess() || result.Completion().Disposition != commands.Committed {
+		t.Fatal(result.Details(), result.Completion())
 	}
 }
 
@@ -384,13 +428,21 @@ func TestExplicitAggregateCommitIsRefusedInOperationCommands(t *testing.T) {
 				return commands.NewOperations(seatReservation{})
 			}), commands.WithOperations[ExplicitCommit]()))
 			result, err := start(t, builder).Commands().Execute(t.Context(), ExplicitCommit{ID: "a", Propagate: scenario.propagate, Empty: scenario.empty})
-			if !errors.Is(refusal, commands.ErrInvalidOperation) || result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) {
-				t.Fatal(refusal, result.Details(), err)
-			}
-			if _, present := result.Response(); present || f.commits != 0 || p.count("execute") != 0 || len(f.entries) != 0 {
+			assertExplicitOperationCommitRefusal(t, result, err, refusal)
+			_, present := result.Response()
+			switch {
+			case present, f.commits != 0, p.count("execute") != 0, len(f.entries) != 0:
 				t.Fatal(f.commits, f.rollbacks, p.steps(), f.entries)
 			}
 		})
+	}
+}
+
+func assertExplicitOperationCommitRefusal(t *testing.T, result commands.Result[any], err, refusal error) {
+	t.Helper()
+	switch {
+	case !errors.Is(refusal, commands.ErrInvalidOperation), result.IsSuccess(), !errors.Is(err, commands.ErrInvalidOperation):
+		t.Fatal(refusal, result.Details(), err)
 	}
 }
 
@@ -410,7 +462,10 @@ func TestExplicitAggregateCommitInOrdinaryCommandsIsUnchanged(t *testing.T) {
 	})))
 	result, err := start(t, builder).Commands().Execute(t.Context(), ExplicitCommit{ID: "a"})
 	must(t, err)
-	if !result.IsSuccess() || f.commits != 1 || !slices.ContainsFunc(f.entries, func(e c.Entry) bool { return e.Event.(Changed).Name == "early" }) {
+	if !result.IsSuccess() || f.commits != 1 {
+		t.Fatal(result.Details(), f)
+	}
+	if !slices.ContainsFunc(f.entries, func(e c.Entry) bool { return e.Event.(Changed).Name == "early" }) {
 		t.Fatal(result.Details(), f)
 	}
 }
