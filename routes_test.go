@@ -34,7 +34,8 @@ func TestExactRoutingMethodsAndCanonicalPaths(t *testing.T) {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			a.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
-			if w.Code != tc.status || w.Body.Len() != 0 || w.Header().Get("Allow") != tc.allow {
+			switch {
+			case w.Code != tc.status, w.Body.Len() != 0, w.Header().Get("Allow") != tc.allow:
 				t.Fatalf("%d %s %v", w.Code, w.Body.String(), w.Header())
 			}
 		})
@@ -60,22 +61,27 @@ func TestRawCatchAllCannotStealFrameworkRoutes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, tc := range []struct {
-				method, path string
-				status       int
-			}{{"GET", "/items/", 200}, {"POST", "/items/", 405}, {"GET", "/.cratis/me", 401}, {"GET", "/.cratis/commands", 404}, {"GET", "/.cratis/unmapped", 404}, {"GET", "/.CRATIS/unknown", 404}, {"GET", "/items/child", 204}} {
-				w := httptest.NewRecorder()
-				r := httptest.NewRequest(tc.method, tc.path, nil)
-				r.Host = "example.invalid"
-				a.ServeHTTP(w, r)
-				if w.Code != tc.status {
-					t.Fatal(tc, w.Code, w.Body.String())
-				}
-			}
+			assertRawCatchAllFrameworkRoutes(t, a)
 			if calls != 1 {
 				t.Fatal("fallback stole Arc routes", calls)
 			}
 		})
+	}
+}
+
+func assertRawCatchAllFrameworkRoutes(t *testing.T, a *arc.Application) {
+	t.Helper()
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{{"GET", "/items/", 200}, {"POST", "/items/", 405}, {"GET", "/.cratis/me", 401}, {"GET", "/.cratis/commands", 404}, {"GET", "/.cratis/unmapped", 404}, {"GET", "/.CRATIS/unknown", 404}, {"GET", "/items/child", 204}} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Host = "example.invalid"
+		a.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatal(tc, w.Code, w.Body.String())
+		}
 	}
 }
 
