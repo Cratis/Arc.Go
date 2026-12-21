@@ -53,13 +53,18 @@ func TestActionRequestPinnedDefaultMerge(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %#v, %v; want %#v", got, err, tc.want)
 			}
-			if got.Maybe != nil {
-				*got.Maybe = 99
-				if seven != 7 {
-					t.Fatal("merged value aliases request input")
-				}
-			}
+			assertActionRequestMaybeDoesNotAlias(t, got.Maybe, &seven)
 		})
+	}
+}
+
+func assertActionRequestMaybeDoesNotAlias(t *testing.T, merged, request *int) {
+	t.Helper()
+	if merged != nil {
+		*merged = 99
+		if *request != 7 {
+			t.Fatal("merged value aliases request input")
+		}
 	}
 }
 
@@ -72,12 +77,19 @@ func TestActionRequestDefaultRequestDoesNotReplaceBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, body := range []string{`{"count":42,"flag":true}`, `{"count":0,"flag":false}`} {
-		got, err := bind([]byte(body), input{})
+	cases := []struct {
+		body string
+		want input
+	}{
+		{`{"count":42,"flag":true}`, input{42, true}},
+		{`{"count":0,"flag":false}`, input{}},
+	}
+	for _, tc := range cases {
+		got, err := bind([]byte(tc.body), input{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if body == `{"count":42,"flag":true}` && got != (input{42, true}) || body == `{"count":0,"flag":false}` && got != (input{}) {
+		if got != tc.want {
 			t.Fatalf("unexpected merge: %#v", got)
 		}
 	}
