@@ -32,6 +32,21 @@ func TestTypeScriptCommandFixture(t *testing.T) {
 		t.Fatalf("incomplete command inventory: %d", len(outputs))
 	}
 	snapshot := filepath.Join(fixture, "Generated")
+	expected := assertCommandFixtureOutputs(t, snapshot, outputs)
+	assertCommandFixtureInventory(t, snapshot, expected)
+	reversed := *graph
+	reversed.Commands = append([]CommandDescriptor(nil), graph.Commands...)
+	for l, r := 0, len(reversed.Commands)-1; l < r; l, r = l+1, r-1 {
+		reversed.Commands[l], reversed.Commands[r] = reversed.Commands[r], reversed.Commands[l]
+	}
+	again, err := renderTypeScriptCommands(&reversed)
+	if err != nil || !reflect.DeepEqual(outputs, again) {
+		t.Fatalf("command order changed output: %v", err)
+	}
+}
+
+func assertCommandFixtureOutputs(t *testing.T, snapshot string, outputs []typescriptOutput) []string {
+	t.Helper()
 	var expected []string
 	for _, output := range outputs {
 		expected = append(expected, filepath.FromSlash(output.path))
@@ -43,6 +58,11 @@ func TestTypeScriptCommandFixture(t *testing.T) {
 			t.Fatalf("stale command fixture %s", file)
 		}
 	}
+	return expected
+}
+
+func assertCommandFixtureInventory(t *testing.T, snapshot string, expected []string) {
+	t.Helper()
 	var actual []string
 	if err := filepath.WalkDir(snapshot, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -62,15 +82,6 @@ func TestTypeScriptCommandFixture(t *testing.T) {
 	}
 	if !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("inventory: got %v want %v", actual, expected)
-	}
-	reversed := *graph
-	reversed.Commands = append([]CommandDescriptor(nil), graph.Commands...)
-	for l, r := 0, len(reversed.Commands)-1; l < r; l, r = l+1, r-1 {
-		reversed.Commands[l], reversed.Commands[r] = reversed.Commands[r], reversed.Commands[l]
-	}
-	again, err := renderTypeScriptCommands(&reversed)
-	if err != nil || !reflect.DeepEqual(outputs, again) {
-		t.Fatalf("command order changed output: %v", err)
 	}
 }
 
@@ -132,7 +143,8 @@ func TestCommandPreflightRejectsUnsupportedCompletePlans(t *testing.T) {
 			graph := commandGraph(t)
 			tc.mutate(graph)
 			outputs, err := renderTypeScriptCommands(graph)
-			if outputs != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
+			switch {
+			case outputs != nil, err == nil, !strings.Contains(err.Error(), tc.message):
 				t.Fatalf("outputs %v, error %v; want %s and nil output", outputs, err, tc.message)
 			}
 		})
@@ -202,16 +214,21 @@ func TestCommandPortableRulesPairedCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			messages := []string{}
-			for _, result := range results {
-				messages = append(messages, result.Message)
-				if result.Severity != validation.Error {
-					t.Fatal(result)
-				}
-			}
-			if !reflect.DeepEqual(messages, tc.Messages) {
-				t.Fatalf("got %v want %v", messages, tc.Messages)
-			}
+			assertPortableCommandCorpusMessages(t, results, tc.Messages)
 		})
+	}
+}
+
+func assertPortableCommandCorpusMessages(t *testing.T, results []validation.Result, expected []string) {
+	t.Helper()
+	messages := []string{}
+	for _, result := range results {
+		messages = append(messages, result.Message)
+		if result.Severity != validation.Error {
+			t.Fatal(result)
+		}
+	}
+	if !reflect.DeepEqual(messages, expected) {
+		t.Fatalf("got %v want %v", messages, expected)
 	}
 }
