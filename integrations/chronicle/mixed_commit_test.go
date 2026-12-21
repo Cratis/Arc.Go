@@ -35,7 +35,12 @@ func TestImmediateCommitAndDeferredRejectionReportMixedCommit(t *testing.T) {
 	}), commands.WithNoResponse[Change]()))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
 	var completion *commands.CompletionError
-	if result.IsSuccess() || !errors.As(err, &completion) || result.Completion().Disposition != commands.MixedCommit || completion.Report.Disposition != commands.MixedCommit || f.commits != 1 {
+	switch {
+	case result.IsSuccess(),
+		!errors.As(err, &completion),
+		result.Completion().Disposition != commands.MixedCommit,
+		completion.Report.Disposition != commands.MixedCommit,
+		f.commits != 1:
 		t.Fatal(result, err, f)
 	}
 }
