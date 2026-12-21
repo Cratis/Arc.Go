@@ -50,17 +50,23 @@ func TestRequestLogsJoinTheServerSpanWithoutChangingTheBaseLogger(t *testing.T) 
 		t.Fatalf("got %d %q", r.Status, r.Body)
 	}
 	span := spanNamed(t, recorder, "GET "+tracePath)
-	var record map[string]any
-	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
-		t.Fatal(err)
-	}
-	if record["traceId"] != traceID || record["spanId"] != span.SpanContext().SpanID().String() || record["msg"] != "queried" {
-		t.Fatalf("log record = %v", record)
-	}
+	assertLoggerRequestSpanRecord(t, output.Bytes(), span)
 	output.Reset()
 	logger.Info("outside request")
 	if bytes.Contains(output.Bytes(), []byte("traceId")) || bytes.Contains(output.Bytes(), []byte("spanId")) {
 		t.Fatalf("base logger was changed: %s", output.Bytes())
+	}
+}
+
+func assertLoggerRequestSpanRecord(t *testing.T, output []byte, span sdktrace.ReadOnlySpan) {
+	t.Helper()
+	var record map[string]any
+	if err := json.Unmarshal(output, &record); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case record["traceId"] != traceID, record["spanId"] != span.SpanContext().SpanID().String(), record["msg"] != "queried":
+		t.Fatalf("log record = %v", record)
 	}
 }
 
