@@ -17,7 +17,9 @@ func TestHubFlatControlsAndTextNullArguments(t *testing.T) {
 	text, field, direction, mode := "Ada", "title", "DeSc", "FuLl"
 	page, size := int32(2), int32(25)
 	request, transfer, err := hubRequest(streaming.SubscriptionRequest{QueryName: "Task.All", Arguments: map[string]*string{"prefix": &text, "optional": nil}, Page: &page, PageSize: &size, SortBy: &field, SortDirection: &direction, TransferMode: &mode})
-	if err != nil || transfer != queries.Full || request.Parameters().Paging.Page != 2 || request.Parameters().Paging.Size != 25 || request.Parameters().Sorting.Direction != queries.Descending {
+	switch {
+	case err != nil, transfer != queries.Full, request.Parameters().Paging.Page != 2,
+		request.Parameters().Paging.Size != 25, request.Parameters().Sorting.Direction != queries.Descending:
 		t.Fatal(request, transfer, err)
 	}
 	text = "changed"
@@ -27,16 +29,20 @@ func TestHubFlatControlsAndTextNullArguments(t *testing.T) {
 	if got, present := request.Arguments().Get("optional"); !present || got != nil {
 		t.Fatal(got, present)
 	}
-	request, transfer, err = hubRequest(streaming.SubscriptionRequest{SortBy: &field})
-	if err != nil || transfer != queries.Legacy || request.Parameters().Sorting.Direction != queries.Unspecified {
-		t.Fatal(request, transfer, err)
-	}
+	assertLegacyHubControls(t, streaming.SubscriptionRequest{SortBy: &field}, queries.Unspecified)
 	direction, mode = "invalid", "unknown"
-	request, transfer, err = hubRequest(streaming.SubscriptionRequest{SortBy: &field, SortDirection: &direction, TransferMode: &mode})
-	if err != nil || transfer != queries.Legacy || request.Parameters().Sorting.Direction != queries.Ascending {
+	assertLegacyHubControls(t, streaming.SubscriptionRequest{SortBy: &field, SortDirection: &direction, TransferMode: &mode}, queries.Ascending)
+}
+
+func assertLegacyHubControls(t *testing.T, input streaming.SubscriptionRequest, direction queries.SortDirection) {
+	t.Helper()
+	request, transfer, err := hubRequest(input)
+	switch {
+	case err != nil, transfer != queries.Legacy, request.Parameters().Sorting.Direction != direction:
 		t.Fatal(request, transfer, err)
 	}
 }
+
 func TestHubOptionsValidateOriginsAndLimits(t *testing.T) {
 	for _, options := range []ObservableOptions{
 		{MaxConnections: -1}, {MaxConnectionsPerOwner: -1}, {MaxSubscriptions: -1}, {MaxOpenings: -1}, {MaxOpeningsPerConnection: -1}, {MaxQueryIDs: -1}, {MaxOutboundJobs: -1}, {MaxQueuedBytes: -1}, {MaxStreamingBytes: -1}, {KeepAliveInterval: -1}, {ConnectionLifetime: -1},
@@ -78,8 +84,14 @@ func TestClosedHubCookieCleanupPreservesLiveEvidence(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	cookies := response.Cookies()
-	if len(cookies) != 1 || cookies[0].Name != hubCookiePrefix+"closed" || cookies[0].MaxAge != -1 || cookies[0].Path != hubSSEPath || !cookies[0].HttpOnly {
+	assertExpiredClosedHubCookie(t, response.Cookies())
+}
+
+func assertExpiredClosedHubCookie(t *testing.T, cookies []*http.Cookie) {
+	t.Helper()
+	switch {
+	case len(cookies) != 1, cookies[0].Name != hubCookiePrefix+"closed", cookies[0].MaxAge != -1,
+		cookies[0].Path != hubSSEPath, !cookies[0].HttpOnly:
 		t.Fatal(cookies)
 	}
 }
