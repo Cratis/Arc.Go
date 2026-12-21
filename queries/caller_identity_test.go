@@ -276,13 +276,13 @@ func TestCallerIdentityUnsupportedDeclarationsFailRegistrationNamingTheParameter
 func TestRegistrationRejectsRepeatedQueryTags(t *testing.T) {
 	type (
 		identitySecond struct {
-			Owner string `json:"owner" query:"" query:"callerIdentity=id"`
+			Owner string `json:"owner" query:"" query:"callerIdentity=id"` //nolint:staticcheck // A repeated query tag is the case under test.
 		}
 		identityFirst struct {
-			Owner string `query:"callerIdentity=id" query:""`
+			Owner string `query:"callerIdentity=id" query:""` //nolint:staticcheck // A repeated query tag is the case under test.
 		}
 		noIdentity struct {
-			Owner string `query:"" query:"default=x"`
+			Owner string `query:"" query:"default=x"` //nolint:staticcheck // A repeated query tag is the case under test.
 		}
 		hiddenIdentity struct {
 			Hidden identitySecond `json:"-"`
