@@ -20,11 +20,13 @@ type author struct {
 	Name string `json:"name" bson:"Name"`
 }
 
+type databaseNamingCase struct {
+	base, tenant, want string
+	valid              bool
+}
+
 func TestDatabaseNames(t *testing.T) {
-	for _, tc := range []struct {
-		base, tenant, want string
-		valid              bool
-	}{
+	for _, tc := range []databaseNamingCase{
 		{"Library", "[NotSet]", "Library", true},
 		{"Library", "Default", "Library", true},
 		{"Library", "default", "Library+default", true},
@@ -38,17 +40,7 @@ func TestDatabaseNames(t *testing.T) {
 		{strings.Repeat("a", 62), "x", "", false},
 	} {
 		t.Run(tc.base+"/"+tc.tenant, func(t *testing.T) {
-			tenant, err := tenancy.ParseID(tc.tenant)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := DatabaseName(tc.base, tenant)
-			if tc.valid && (err != nil || got != tc.want) {
-				t.Fatalf("got %q error %v", got, err)
-			}
-			if !tc.valid && (!errors.Is(err, ErrConfiguration) || got != "") {
-				t.Fatalf("got %q error %v", got, err)
-			}
+			assertDatabaseNameCase(t, tc)
 		})
 	}
 	for _, character := range "/\\. \"$*<>:|?\x00" {
@@ -58,6 +50,27 @@ func TestDatabaseNames(t *testing.T) {
 	}
 	if _, err := DatabaseName("bad\xff", tenancy.Default()); !errors.Is(err, ErrConfiguration) {
 		t.Fatal(err)
+	}
+}
+
+func assertDatabaseNameCase(t *testing.T, tc databaseNamingCase) {
+	t.Helper()
+	tenant, err := tenancy.ParseID(tc.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DatabaseName(tc.base, tenant)
+	if tc.valid {
+		switch {
+		case err != nil, got != tc.want:
+			t.Fatalf("got %q error %v", got, err)
+		}
+	}
+	if !tc.valid {
+		switch {
+		case !errors.Is(err, ErrConfiguration), got != "":
+			t.Fatalf("got %q error %v", got, err)
+		}
 	}
 }
 
@@ -74,10 +87,12 @@ func TestBindingCopiesConfigurationAndBorrowsClient(t *testing.T) {
 	config.Database = "changed"
 	config.Ownership = ApplicationOwned
 	fields[0] = "changed"
-	if binding.options.Database != "Library" || binding.options.Ownership != ChronicleOwned || binding.options.SortFields[0] != "id" {
+	switch {
+	case binding.options.Database != "Library", binding.options.Ownership != ChronicleOwned, binding.options.SortFields[0] != "id":
 		t.Fatal("retained caller configuration")
 	}
-	if binding.client != client || binding.sortNames["Name"] != "Name" || binding.sortNames["Id"] != "_id" {
+	switch {
+	case binding.client != client, binding.sortNames["Name"] != "Name", binding.sortNames["Id"] != "_id":
 		t.Fatal("invalid binding")
 	}
 	if _, exists := reflect.TypeOf(binding).MethodByName("Close"); exists {
@@ -87,25 +102,36 @@ func TestBindingCopiesConfigurationAndBorrowsClient(t *testing.T) {
 	if err != nil || second.registry == binding.registry {
 		t.Fatalf("shared registry, error %v", err)
 	}
+	assertConcurrentTenantHandles(t, binding, client)
+}
+
+func assertConcurrentTenantHandles(t *testing.T, binding *Collection[author], client *mongo.Client) {
+	t.Helper()
 	var workers sync.WaitGroup
 	for _, name := range []string{"Tenant-A", "Tenant-B", "租户"} {
 		workers.Go(func() {
-			tenant, err := tenancy.ParseID(name)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			handle, err := binding.forTenant(tenant)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if handle.Database().Name() != "Library+"+name || handle.Name() != "Authors" || handle.Database().Client() != client {
-				t.Error("tenant/client coordinates changed")
-			}
+			assertTenantCollectionHandle(t, binding, client, name)
 		})
 	}
 	workers.Wait()
+}
+
+func assertTenantCollectionHandle(t *testing.T, binding *Collection[author], client *mongo.Client, name string) {
+	t.Helper()
+	tenant, err := tenancy.ParseID(name)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	handle, err := binding.forTenant(tenant)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	switch {
+	case handle.Database().Name() != "Library+"+name, handle.Name() != "Authors", handle.Database().Client() != client:
+		t.Error("tenant/client coordinates changed")
+	}
 }
 
 func TestInvalidBindings(t *testing.T) {
@@ -138,18 +164,10 @@ func TestInvalidBindings(t *testing.T) {
 	type pointerID struct {
 		ID *int32 `json:"id" bson:"_id"`
 	}
-	if _, err := NewCollection[noID](client, config); !errors.Is(err, ErrUnsupportedModel) {
-		t.Fatal(err)
-	}
-	if _, err := NewCollection[sliceID](client, config); !errors.Is(err, ErrUnsupportedModel) {
-		t.Fatal(err)
-	}
-	if _, err := NewCollection[pointerID](client, config); !errors.Is(err, ErrUnsupportedModel) {
-		t.Fatal(err)
-	}
-	if _, err := NewCollection[*author](client, config); !errors.Is(err, ErrUnsupportedModel) {
-		t.Fatal(err)
-	}
+	assertUnsupportedCollectionModel[noID](t, client, config)
+	assertUnsupportedCollectionModel[sliceID](t, client, config)
+	assertUnsupportedCollectionModel[pointerID](t, client, config)
+	assertUnsupportedCollectionModel[*author](t, client, config)
 	type ambiguous struct {
 		ID int32 `json:"id" bson:"_id"`
 		A  int32 `json:"name"`
@@ -160,12 +178,33 @@ func TestInvalidBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	config.SortFields = nil
+	assertValidCollectionNames(t, client, config)
+	assertResolvedNamespaceOverflow(t, client, config)
+	var zero Collection[author]
+	if _, err := zero.forTenant(tenancy.Default()); !errors.Is(err, ErrConfiguration) {
+		t.Fatal(err)
+	}
+}
+
+func assertUnsupportedCollectionModel[T any](t *testing.T, client *mongo.Client, config CollectionOptions) {
+	t.Helper()
+	if _, err := NewCollection[T](client, config); !errors.Is(err, ErrUnsupportedModel) {
+		t.Fatal(err)
+	}
+}
+
+func assertValidCollectionNames(t *testing.T, client *mongo.Client, config CollectionOptions) {
+	t.Helper()
 	for _, name := range []string{"Authors.v1", "system_authors", "图书 集合", "Authors-2026"} {
 		config.Name = name
 		if _, err := NewCollection[author](client, config); err != nil {
 			t.Fatalf("valid collection rejected %q: %v", name, err)
 		}
 	}
+}
+
+func assertResolvedNamespaceOverflow(t *testing.T, client *mongo.Client, config CollectionOptions) {
+	t.Helper()
 	config.Name = strings.Repeat("a", 252) // 255-byte unsharded namespace
 	binding, err := NewCollection[author](client, config)
 	if err != nil {
@@ -177,10 +216,6 @@ func TestInvalidBindings(t *testing.T) {
 	}
 	if _, err := binding.forTenant(tenant); !errors.Is(err, ErrConfiguration) {
 		t.Fatal("resolved namespace overflow accepted")
-	}
-	var zero Collection[author]
-	if _, err := zero.forTenant(tenancy.Default()); !errors.Is(err, ErrConfiguration) {
-		t.Fatal(err)
 	}
 }
 
