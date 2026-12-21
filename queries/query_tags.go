@@ -17,11 +17,7 @@ func validateQueryStructTag(raw string) error {
 	for raw != "" {
 		name, quoted, rest := nextStructTag(raw)
 		if quoted == "" {
-			// Lookup stops at a malformed pair, so a query tag after it would be silently ignored.
-			if strings.Contains(strings.ToLower(raw), "query") {
-				return errors.New("malformed struct tag before or at the query struct tag")
-			}
-			return nil
+			return validateMalformedTagSuffix(raw)
 		}
 		raw = rest
 		if name != "query" {
@@ -38,6 +34,15 @@ func validateQueryStructTag(raw string) error {
 			return errors.New("malformed query struct tag")
 		}
 		seen = true
+	}
+	return nil
+}
+
+func validateMalformedTagSuffix(raw string) error {
+	// Lookup stops at a malformed pair. The query key may already have been read as part of another value.
+	suffix := strings.ToLower(raw)
+	if strings.Contains(suffix, "query") || strings.Contains(suffix, "calleridentity") {
+		return errors.New("malformed struct tag before or at the query struct tag")
 	}
 	return nil
 }

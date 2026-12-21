@@ -187,24 +187,20 @@ func selectQuery(request *http.Request, name string) (ID, error) {
 
 // queryValues decodes only the entries for name, so a malformed entry under another key (for
 // example a caller-identity key that the query endpoint discards) does not fail tenant resolution.
-// Entries for name follow url.ParseQuery: a semicolon or an invalid escape is an error.
 func queryValues(raw, name string) ([]string, error) {
-	var values []string
-	for entry := range strings.SplitSeq(raw, "&") {
-		key, value, _ := strings.Cut(entry, "=")
+	entries := strings.Split(raw, "&")
+	for i, entry := range entries {
+		key, _, _ := strings.Cut(entry, "=")
 		if decoded, err := url.QueryUnescape(key); err != nil || decoded != name {
-			continue
+			entries[i] = ""
 		}
-		if strings.Contains(entry, ";") {
-			return nil, ErrInvalidID
-		}
-		decoded, err := url.QueryUnescape(value)
-		if err != nil {
-			return nil, ErrInvalidID
-		}
-		values = append(values, decoded)
 	}
-	return values, nil
+	// Keep the original separators so ParseQuery enforces its parameter-count limit.
+	values, err := url.ParseQuery(strings.Join(entries, "&"))
+	if err != nil {
+		return nil, ErrInvalidID
+	}
+	return values[name], nil
 }
 
 func (s *selector) selectSubdomain(request *http.Request) (ID, error) {
