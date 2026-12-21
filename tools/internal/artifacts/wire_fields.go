@@ -435,7 +435,11 @@ func (w *wireAnalyzer) strayCallerIdentity(root types.Type, callers []wireMember
 		case *types.Struct:
 			for i := range u.NumFields() {
 				field := u.Field(i)
-				if hasCallerIdentityMarker(reflect.StructTag(u.Tag(i)).Get("query")) && !acceptedVars[field] {
+				tag := u.Tag(i)
+				if err := validateQueryStructTag(tag); err != nil {
+					return w.fail(root, "query parameter %s: %v", field.Name(), err)
+				}
+				if hasCallerIdentityMarker(reflect.StructTag(tag).Get("query")) && !acceptedVars[field] {
 					return w.fail(root, "caller identity parameter %s: only a string argument field may carry callerIdentity=id|userName", field.Name())
 				}
 				if err := walk(field.Type()); err != nil {

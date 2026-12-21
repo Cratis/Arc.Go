@@ -1,0 +1,62 @@
+// Copyright (c) Cratis. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+package queries
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// validateQueryStructTag follows reflect.StructTag.Lookup's key and quoted-value boundaries,
+// but continues after the first query key. The independently versioned generator uses the same check.
+func validateQueryStructTag(raw string) error {
+	seen := false
+	for raw != "" {
+		name, quoted, rest := nextStructTag(raw)
+		raw = rest
+		if name != "query" {
+			continue
+		}
+		if seen {
+			return errors.New("duplicate query struct tag")
+		}
+		if _, err := strconv.Unquote(quoted); err != nil {
+			return errors.New("malformed query struct tag")
+		}
+		seen = true
+	}
+	return nil
+}
+
+// nextStructTag stops at a malformed pair, preserving its key if the value is malformed.
+func nextStructTag(raw string) (name, quoted, rest string) {
+	raw = strings.TrimLeft(raw, " ")
+	end := strings.IndexFunc(raw, func(c rune) bool { return c <= ' ' || c == ':' || c == '"' || c == 0x7f })
+	if end <= 0 || raw[end] != ':' {
+		return "", "", ""
+	}
+	name, value := raw[:end], raw[end+1:]
+	end = structTagQuoteEnd(value)
+	if end == 0 {
+		return name, "", ""
+	}
+	return name, value[:end], value[end:]
+}
+
+// structTagQuoteEnd returns the length of a quoted value, or zero if it has no closing quote.
+func structTagQuoteEnd(value string) int {
+	if len(value) == 0 || value[0] != '"' {
+		return 0
+	}
+	for i := 1; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return 0
+}

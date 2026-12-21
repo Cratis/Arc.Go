@@ -189,6 +189,8 @@ func (a *Application) dispatchAuthenticated(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	// On the shared WebSocket hub, tenant and rehearsal checks apply to the handshake.
+	// Caller identity is checked for each subscription once the query is known.
 	tenant, err := a.resolveIngressTenant(ctx, r)
 	if err != nil {
 		a.ingressFailure(w, r, e, err, ingressTenantStatus(err))

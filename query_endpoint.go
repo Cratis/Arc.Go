@@ -86,7 +86,11 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		a.publish(w, r, 413, queries.FromError[any](id, &queries.ReadError{Malformed: true}))
 		return
 	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
+	rawQuery := r.URL.RawQuery
+	if known {
+		rawQuery = registration.StripCallerIdentityRawQuery(rawQuery)
+	}
+	values, err := url.ParseQuery(rawQuery)
 	if err != nil {
 		a.publish(w, r, 400, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 		return
@@ -99,11 +103,6 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 				delete(values, key)
 			}
 		}
-	}
-	// Spoofed caller-identity keys, in either spelling and any case, are dropped before any reader
-	// validates them, so they can neither reach the query nor fail the request.
-	if known {
-		registration.StripCallerIdentityQuery(values)
 	}
 	input.Query = values
 	if method != "GET" {

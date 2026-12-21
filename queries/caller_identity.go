@@ -136,6 +136,28 @@ func (r Registration) StripCallerIdentityQuery(values url.Values) {
 	}
 }
 
+// StripCallerIdentityRawQuery clears caller-identity entries before their values are parsed.
+// Callers must apply request size limits to the original query string first.
+func (r Registration) StripCallerIdentityRawQuery(raw string) string {
+	if len(r.callerIdentity) == 0 || raw == "" {
+		return raw
+	}
+	entries := strings.Split(raw, "&")
+	changed := false
+	for i, entry := range entries {
+		key, _, _ := strings.Cut(entry, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil && r.IsCallerIdentityKey(decoded) {
+			// Leave the separator in place so the URL parser counts the original entries.
+			entries[i] = ""
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return strings.Join(entries, "&")
+}
+
 // StripCallerIdentityJSON removes spoofed caller-identity members from the object found at path
 // (for example "arguments", or "request","arguments") of a JSON body before any reader validates it.
 // Other members, duplicates and raw values are preserved, so existing failures are unchanged. A body
@@ -300,6 +322,9 @@ func findStrayCallerIdentity(root reflect.Type, accepted map[string]bool) error 
 		}
 		for i := range t.NumField() {
 			field := t.Field(i)
+			if err := validateQueryStructTag(string(field.Tag)); err != nil {
+				return callerIdentityFailure(field.Name, "%v", err)
+			}
 			index := append(append([]int(nil), path...), i)
 			if isCallerIdentityTag(field.Tag.Get("query")) && (!direct || !accepted[fmt.Sprint(index)]) {
 				return callerIdentityFailure(field.Name, "only a string field selected for the query arguments may carry callerIdentity=id|userName")
