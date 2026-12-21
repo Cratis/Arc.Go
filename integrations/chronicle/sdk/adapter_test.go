@@ -85,18 +85,24 @@ func TestReturnedDescriptorUsesFrozenSDKCodec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw := reflect.New(descriptor.Type)
-			if err := json.Unmarshal(body, raw.Interface()); err != nil {
-				t.Fatal(err)
-			}
-			if reflect.DeepEqual(raw.Elem().Interface(), want) {
-				t.Fatal("fixture no longer demonstrates raw JSON codec loss")
-			}
-			got, err := descriptor.Decode(body)
-			if err != nil || !reflect.DeepEqual(got, want) || reflect.TypeOf(got) != descriptor.Type {
-				t.Fatalf("generation %d decoded %+v, %v; want %+v value", descriptor.Identity.Generation, got, err, want)
-			}
+			assertAdapterCodecRoundTrip(t, descriptor, body, want)
 		}
+	}
+}
+
+func assertAdapterCodecRoundTrip(t *testing.T, descriptor integration.EventDescriptor, body []byte, want any) {
+	t.Helper()
+	raw := reflect.New(descriptor.Type)
+	if err := json.Unmarshal(body, raw.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	if reflect.DeepEqual(raw.Elem().Interface(), want) {
+		t.Fatal("fixture no longer demonstrates raw JSON codec loss")
+	}
+	got, err := descriptor.Decode(body)
+	switch {
+	case err != nil, !reflect.DeepEqual(got, want), reflect.TypeOf(got) != descriptor.Type:
+		t.Fatalf("generation %d decoded %+v, %v; want %+v value", descriptor.Identity.Generation, got, err, want)
 	}
 }
 
