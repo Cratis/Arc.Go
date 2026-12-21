@@ -38,7 +38,12 @@ func TestConcurrencyPolicyResolvesActualTargetsAndCachesRepeatedSource(t *testin
 	}), commands.WithNoResponse[Change]()))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "A"})
 	must(t, err)
-	if !result.IsSuccess() || len(policy.requests) != 2 || len(f.scopes) != 2 || f.scopes[0].Expectation.Position != 1 || f.scopes[1].Expectation.Position != 9 {
+	switch {
+	case !result.IsSuccess(),
+		len(policy.requests) != 2,
+		len(f.scopes) != 2,
+		f.scopes[0].Expectation.Position != 1,
+		f.scopes[1].Expectation.Position != 9:
 		t.Fatal(result, policy, f)
 	}
 	for _, request := range policy.requests {
