@@ -28,17 +28,22 @@ func TestTypedNilReturnAdmissionIsOptInAndExplicitResponseIsPreserved(t *testing
 				must(t, r.AddReturnAdmission("events", commands.ReturnAdmission{Types: []reflect.Type{reflect.TypeFor[*Event]()}}))
 			}
 			result, err := build(t, &r, commands.PipelineOptions{}).Execute(t.Context(), Clear{})
-			if enabled && !explicit {
-				if !errors.Is(err, commands.ErrNilReturn) || result.IsSuccess() {
-					t.Fatal(result, err)
-				}
-			} else {
-				must(t, err)
-				if !result.IsSuccess() {
-					t.Fatal(result)
-				}
-			}
+			requireTypedNilReturnAdmission(t, result, err, enabled && !explicit)
 		}
+	}
+}
+
+func requireTypedNilReturnAdmission(t *testing.T, result commands.Result[any], err error, rejected bool) {
+	t.Helper()
+	if rejected {
+		if !errors.Is(err, commands.ErrNilReturn) || result.IsSuccess() {
+			t.Fatal(result, err)
+		}
+		return
+	}
+	must(t, err)
+	if !result.IsSuccess() {
+		t.Fatal(result)
 	}
 }
 
@@ -68,7 +73,8 @@ func TestStaticAdmissionCompilesMetadataAndKeepsAdditiveConsumers(t *testing.T) 
 	}
 	result, err := commands.Execute[commands.NoResponse](t.Context(), p, Clear{})
 	must(t, err)
-	if _, response := result.Response(); response || checks != 1 || consumers != 2 {
+	switch _, response := result.Response(); {
+	case response, checks != 1, consumers != 2:
 		t.Fatal(response, checks, consumers)
 	}
 }
