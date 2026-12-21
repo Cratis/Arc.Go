@@ -36,23 +36,37 @@ func TestShutdownRetainsExplicitJoinAfterPartialResourceStartup(t *testing.T) {
 		if err := app.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		observation, _, err := app.Queries().(queries.ObservablePipeline).Open(context.Background(), "builderModel.Observe", queries.Request{})
-		var pending *execution.PendingScopeError
-		if observation != nil || !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pending) {
-			t.Fatalf("admission = %v, %v", observation, err)
-		}
+		pending := openPartialStartupPendingScope(t, app, failure)
 		if resources.closes.Load() != 1 {
 			t.Fatal("startup disposal repeated")
 		}
-		close(resources.ready)
-		if err := app.Shutdown(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := pending.Scope().Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if resources.closes.Load() != 1 {
-			t.Fatal("disposal repeated during shutdown")
-		}
+		joinPartialStartupScope(t, app, pending, resources)
 	})
+}
+
+func openPartialStartupPendingScope(t *testing.T, app *arc.Application, failure error) *execution.PendingScopeError {
+	t.Helper()
+	observation, _, err := app.Queries().(queries.ObservablePipeline).Open(context.Background(), "builderModel.Observe", queries.Request{})
+	if observation != nil || !errors.Is(err, failure) {
+		t.Fatalf("admission = %v, %v", observation, err)
+	}
+	var pending *execution.PendingScopeError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pending) {
+		t.Fatalf("admission = %v, %v", observation, err)
+	}
+	return pending
+}
+
+func joinPartialStartupScope(t *testing.T, app *arc.Application, pending *execution.PendingScopeError, resources *appJoinResources) {
+	t.Helper()
+	close(resources.ready)
+	if err := app.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.Scope().Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if resources.closes.Load() != 1 {
+		t.Fatal("disposal repeated during shutdown")
+	}
 }
