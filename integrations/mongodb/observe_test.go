@@ -68,55 +68,14 @@ func TestObserveUsesExistingRendererForWaitAndEachStreamingEmission(t *testing.T
 			return renderer, nil
 		}, queries.PipelineOptions{}, "Observe")
 		request := queries.RequestFor(queries.NoArguments{}, queries.Parameters{Paging: queries.Paging{IsPaged: true, Size: 10}})
-		pending, err := queries.Perform[[]author](ctx, pipeline, "author.Observe", request)
-		if err != nil || pending.IsReady() || fake.counts != 0 {
-			t.Fatalf("non-wait source-only snapshot must remain pending: %+v %v", pending.Details(), err)
-		}
-		wait, err := queries.Perform[[]author](ctx, pipeline, "author.Observe", request.WithWait(queries.WaitOptions{ForFirstResult: true}))
-		data, present := wait.Data()
-		if err != nil || !wait.IsReady() || !present || len(data) != 1 || data[0].Name != "Ada" || wait.Details().Paging.TotalItems != 1 {
-			t.Fatalf("wait did not render actual initial baseline: %+v %v", wait.Details(), err)
-		}
+		assertObservationSnapshots(t, ctx, pipeline, watchSnapshotProbe{request: request, collection: fake})
 		observation, _, err := pipeline.Open(ctx, "author.Observe", request)
 		if err != nil {
 			t.Fatal(err)
 		}
-		delivered := make(chan struct{})
-		finish := errors.New("test delivery complete")
-		run := make(chan error, 1)
-		go func() {
-			count := 0
-			run <- observation.Run(ctx, queries.ObservationOptions{}, func(result queries.Result[any]) error {
-				value, ok := result.Data()
-				if !ok || !reflect.DeepEqual(value, []author{{ID: 1, Name: "Ada"}}) {
-					t.Errorf("synthetic or invalid baseline: %+v", result.Details())
-				}
-				count++
-				if count == 2 {
-					return finish
-				}
-				close(delivered)
-				return nil
-			})
-		}()
-		<-delivered
-		cursor.events <- changeEvent(t, "update", "Library", "Authors")
-		if !errors.Is(<-run, finish) {
-			t.Fatal("stream did not rerender invalidation")
-		}
-		if fake.counts != 3 || fake.finds != 3 || rowCalls != 3 || len(views) != 3 {
-			t.Fatalf("renderer bypass: counts=%d finds=%d rows=%d views=%d", fake.counts, fake.finds, rowCalls, len(views))
-		}
-		for i, view := range views {
-			if !errors.Is(view.CheckContext(ctx), execution.ErrScopeExpired) {
-				t.Fatal("callback scope remains usable after emission")
-			}
-			for j := 0; j < i; j++ {
-				if views[j] == view {
-					t.Fatal("captured renderer scope reused")
-				}
-			}
-		}
+		exerciseWatchInvalidation(t, ctx, observation, cursor)
+		assertWatchRendererEmissions(t, fake, rowCalls, views)
+		assertWatchRendererScopes(t, ctx, views)
 		selection := fake.countFilter.Lookup("$and").Array().Index(1).Document()
 		if selection.Lookup("large").Type != bson.TypeInt64 || selection.Lookup("small").Type != bson.TypeInt32 {
 			t.Fatal("Arc emission detachment changed BSON widths")
@@ -154,17 +113,7 @@ func TestObserveResolvesTenantsAndLogicalQueryLimitsAtOpen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"Blue", "Green"} {
-			tenant, err := tenancy.ParseID(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			o, _, err := pipeline.Open(tenancy.WithTenant(ctx, tenant), "author.One", queries.Request{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			testWatchClose(t, o)
-		}
+		exerciseTenantObservationOpen(t, ctx, pipeline)
 		if !reflect.DeepEqual(opened, []string{"Library", "Library+Blue", "Library+Green"}) {
 			t.Fatalf("resolved watch identity: %v", opened)
 		}
@@ -174,15 +123,107 @@ func TestObserveResolvesTenantsAndLogicalQueryLimitsAtOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		testWatchClose(t, w)
-		// A separate client/owner is never pooled with the first one.
-		other, err := NewWatcher(ctx, &mongo.Client{}, WatcherOptions{})
+		assertIndependentWatchClient(t, ctx)
+	})
+}
+
+func assertObservationSnapshots(t *testing.T, ctx context.Context, pipeline queries.ObservablePipeline, probe watchSnapshotProbe) {
+	t.Helper()
+	request, fake := probe.request, probe.collection
+	pending, err := queries.Perform[[]author](ctx, pipeline, "author.Observe", request)
+	switch {
+	case err != nil, pending.IsReady(), fake.counts != 0:
+		t.Fatalf("non-wait source-only snapshot must remain pending: %+v %v", pending.Details(), err)
+	}
+	wait, err := queries.Perform[[]author](ctx, pipeline, "author.Observe", request.WithWait(queries.WaitOptions{ForFirstResult: true}))
+	data, present := wait.Data()
+	switch {
+	case err != nil, !wait.IsReady(), !present, len(data) != 1, data[0].Name != "Ada", wait.Details().Paging.TotalItems != 1:
+		t.Fatalf("wait did not render actual initial baseline: %+v %v", wait.Details(), err)
+	}
+}
+
+type watchSnapshotProbe struct {
+	request    queries.Request
+	collection *recordingCollection
+}
+
+func exerciseWatchInvalidation(t *testing.T, ctx context.Context, observation *queries.Observation, cursor *watchTestCursor) {
+	delivered := make(chan struct{})
+	finish := errors.New("test delivery complete")
+	run := make(chan error, 1)
+	go func() {
+		count := 0
+		run <- observation.Run(ctx, queries.ObservationOptions{}, func(result queries.Result[any]) error {
+			value, ok := result.Data()
+			if !ok || !reflect.DeepEqual(value, []author{{ID: 1, Name: "Ada"}}) {
+				t.Errorf("synthetic or invalid baseline: %+v", result.Details())
+			}
+			count++
+			if count == 2 {
+				return finish
+			}
+			close(delivered)
+			return nil
+		})
+	}()
+	<-delivered
+	cursor.events <- changeEvent(t, "update", "Library", "Authors")
+	if !errors.Is(<-run, finish) {
+		t.Fatal("stream did not rerender invalidation")
+	}
+}
+
+func assertWatchRendererScopes(t *testing.T, ctx context.Context, views []*execution.Scope) {
+	t.Helper()
+	for i, view := range views {
+		assertExpiredWatchRendererScope(t, ctx, view)
+		for j := 0; j < i; j++ {
+			if views[j] == view {
+				t.Fatal("captured renderer scope reused")
+			}
+		}
+	}
+}
+
+func assertWatchRendererEmissions(t *testing.T, fake *recordingCollection, rowCalls int, views []*execution.Scope) {
+	t.Helper()
+	switch {
+	case fake.counts != 3, fake.finds != 3, rowCalls != 3, len(views) != 3:
+		t.Fatalf("renderer bypass: counts=%d finds=%d rows=%d views=%d", fake.counts, fake.finds, rowCalls, len(views))
+	}
+}
+
+func exerciseTenantObservationOpen(t *testing.T, ctx context.Context, pipeline queries.ObservablePipeline) {
+	for _, name := range []string{"Blue", "Green"} {
+		tenant, err := tenancy.ParseID(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		other.open = func(context.Context, string) (snapshotCursor, error) { return newWatchTestCursor(), nil }
-		stream := testWatchOpen(t, testObserve(t, other, testWatchBinding[author](t, other.client, "Library", "Authors")))
-		testWatchNext(t, stream)
-		testWatchClose(t, stream)
-		testWatchClose(t, other)
-	})
+		o, _, err := pipeline.Open(tenancy.WithTenant(ctx, tenant), "author.One", queries.Request{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testWatchClose(t, o)
+	}
+}
+
+func assertIndependentWatchClient(t *testing.T, ctx context.Context) {
+	// A separate client/owner is never pooled with the first one.
+	other, err := NewWatcher(ctx, &mongo.Client{}, WatcherOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.open = func(context.Context, string) (snapshotCursor, error) { return newWatchTestCursor(), nil }
+	stream := testWatchOpen(t, testObserve(t, other, testWatchBinding[author](t, other.client, "Library", "Authors")))
+	testWatchNext(t, stream)
+	testWatchClose(t, stream)
+	testWatchClose(t, other)
+}
+
+func assertExpiredWatchRendererScope(t *testing.T, ctx context.Context, view *execution.Scope) {
+	t.Helper()
+	if !errors.Is(view.CheckContext(ctx), execution.ErrScopeExpired) {
+		t.Fatal("callback scope remains usable after emission")
+	}
 }
