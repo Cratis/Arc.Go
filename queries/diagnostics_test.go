@@ -29,7 +29,8 @@ func TestDiagnosticsCountTypedScopedUnknownBindingAndCancelledQueriesOnce(t *tes
 	calls, clocks, opens := 0, 0, 0
 	mustRegister(t, queries.Register[Item](&registry, "Current", queries.Function(func(context.Context, queries.NoArguments) (Item, error) { calls++; return Item{}, nil }), public[queries.NoArguments]()))
 	p := build(t, &registry, queries.PipelineOptions{Diagnostics: recorder, Clock: func() time.Time { clocks++; return time.Unix(1, 0) }, OpenResources: func(context.Context) (execution.Resources, error) { opens++; return &plainResources{}, nil }})
-	if calls != 0 || clocks != 0 || opens != 0 {
+	switch {
+	case calls != 0, clocks != 0, opens != 0:
 		t.Fatal("activated at build")
 	}
 	_, err := queries.Perform[string](t.Context(), p, "Item.Current", queries.Request{})
@@ -54,16 +55,22 @@ func TestDiagnosticsCountTypedScopedUnknownBindingAndCancelledQueriesOnce(t *tes
 	mustRegister(t, err)
 	s := recorder.Snapshot()
 	want := []observability.Outcome{observability.Error, observability.Error, observability.Error, observability.Cancelled, observability.Success}
-	if calls != 1 || opens != 1 || clocks != 2 || len(s.Events) != len(want) {
+	switch {
+	case calls != 1, opens != 1, clocks != 2, len(s.Events) != len(want):
 		t.Fatal(calls, opens, clocks, s)
 	}
+	assertQuerySnapshotOutcomes(t, s, want)
+	if s.Events[2].Artifact != observability.Other {
+		t.Fatal(s.Events[2])
+	}
+}
+
+func assertQuerySnapshotOutcomes(t *testing.T, s observability.Snapshot, want []observability.Outcome) {
+	t.Helper()
 	for i, outcome := range want {
 		if s.Events[i].Outcome != outcome || s.Events[i].Transport != observability.SnapshotTransport {
 			t.Fatal(i, s.Events[i])
 		}
-	}
-	if s.Events[2].Artifact != observability.Other {
-		t.Fatal(s.Events[2])
 	}
 }
 
@@ -75,7 +82,8 @@ func TestDiagnosticsBindingFailureUsesValidationOutcomeBeforeResources(t *testin
 	arguments, err := queries.NewArguments(map[string]any{"flag": "SECRET invalid boolean"})
 	mustRegister(t, err)
 	result, err := p.Perform(t.Context(), "Item.Boolean", queries.NewRequest(arguments, queries.Parameters{}))
-	if err == nil || result.IsValid() || result.HasExceptions() {
+	switch {
+	case err == nil, result.IsValid(), result.HasExceptions():
 		t.Fatal(result, err)
 	}
 	s := recorder.Snapshot()
@@ -136,7 +144,8 @@ func TestDiagnosticsNestedQueryFromResourceFactoryIsIndependent(t *testing.T) {
 	_, err := queries.Perform[Item](t.Context(), outside, "Item.Outer", queries.Request{})
 	mustRegister(t, err)
 	s := recorder.Snapshot()
-	if len(s.Events) != 2 || s.Events[0].Artifact != "Item.Inner" || s.Events[1].Artifact != "Item.Outer" {
+	switch {
+	case len(s.Events) != 2, s.Events[0].Artifact != "Item.Inner", s.Events[1].Artifact != "Item.Outer":
 		t.Fatal(s)
 	}
 }
