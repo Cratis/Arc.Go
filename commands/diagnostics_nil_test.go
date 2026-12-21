@@ -14,7 +14,6 @@ import (
 	"github.com/cratis/arc.go/validation"
 )
 
-//nolint:staticcheck // Intentionally exercise nil-context rejection and preserve error precedence.
 func TestDiagnosticsNilContextHasOneRejectingCommandBoundary(t *testing.T) {
 	for _, scenario := range []string{"typed", "typed mismatch", "typed invalid severity", "scoped", "validate scoped", "nil scope"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -30,43 +29,57 @@ func TestDiagnosticsNilContextHasOneRejectingCommandBoundary(t *testing.T) {
 				p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
 				scope, err := execution.OpenScope(t.Context(), nil)
 				must(t, err)
-				var details commands.Details
-				switch scenario {
-				case "typed":
-					r, e := commands.Execute[string](nil, p, Clear{})
-					details, err = r.Details(), e
-				case "typed mismatch":
-					r, e := commands.Execute[int](nil, p, Clear{})
-					details, err = r.Details(), e
-				case "typed invalid severity":
-					severity := validation.Severity(255)
-					r, e := commands.Execute[string](nil, p, Clear{}, commands.ExecuteOptions{AllowedSeverity: &severity})
-					details, err = r.Details(), e
-				case "scoped":
-					r, e := p.ExecuteScoped(nil, scope, Clear{})
-					details, err = r.Details(), e
-				case "validate scoped":
-					r, e := p.ValidateScoped(nil, scope, Clear{})
-					details, err = r.Details(), e
-				case "nil scope":
-					r, e := p.ExecuteScoped(nil, nil, Clear{})
-					details, err = r.Details(), e
-				}
-				if err == nil {
-					t.Fatal("nil context succeeded")
-				}
+				details, err := executeDiagnosticsNilScenario(t, p, scope, scenario)
 				results, failures = append(results, details), append(failures, err.Error())
 				must(t, scope.Close(t.Context()))
 				if enabled {
-					s := recorder.Snapshot()
-					if len(s.Events) != 1 || len(s.Metrics) != 1 || s.Metrics[0].Count != 1 {
-						t.Fatal(s)
-					}
+					assertDiagnosticsNilBoundaryRecord(t, recorder)
 				}
 			}
 			if !reflect.DeepEqual(results[0], results[1]) || failures[0] != failures[1] {
 				t.Fatal(results, failures)
 			}
 		})
+	}
+}
+
+//nolint:staticcheck // Intentionally exercise nil-context rejection and preserve error precedence.
+func executeDiagnosticsNilScenario(t *testing.T, p commands.Pipeline, scope *execution.Scope, scenario string) (commands.Details, error) {
+	t.Helper()
+	var err error
+	var details commands.Details
+	switch scenario {
+	case "typed":
+		r, e := commands.Execute[string](nil, p, Clear{})
+		details, err = r.Details(), e
+	case "typed mismatch":
+		r, e := commands.Execute[int](nil, p, Clear{})
+		details, err = r.Details(), e
+	case "typed invalid severity":
+		severity := validation.Severity(255)
+		r, e := commands.Execute[string](nil, p, Clear{}, commands.ExecuteOptions{AllowedSeverity: &severity})
+		details, err = r.Details(), e
+	case "scoped":
+		r, e := p.ExecuteScoped(nil, scope, Clear{})
+		details, err = r.Details(), e
+	case "validate scoped":
+		r, e := p.ValidateScoped(nil, scope, Clear{})
+		details, err = r.Details(), e
+	case "nil scope":
+		r, e := p.ExecuteScoped(nil, nil, Clear{})
+		details, err = r.Details(), e
+	}
+	if err == nil {
+		t.Fatal("nil context succeeded")
+	}
+	return details, err
+}
+
+func assertDiagnosticsNilBoundaryRecord(t *testing.T, recorder *observability.Recorder) {
+	t.Helper()
+	s := recorder.Snapshot()
+	switch {
+	case len(s.Events) != 1, len(s.Metrics) != 1, s.Metrics[0].Count != 1:
+		t.Fatal(s)
 	}
 }
