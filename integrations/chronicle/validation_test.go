@@ -19,12 +19,14 @@ func TestCommitMappingPreservesMixedFailuresAndWireMembers(t *testing.T) {
 		Name string `json:"displayName"`
 	}{}, nil)
 	var commit *chronicle.CommitError
-	if !errors.Is(err, cause) || !errors.As(err, &commit) || commit.Result.Constraints[0].Type != "future" {
+	switch {
+	case !errors.Is(err, cause), !errors.As(err, &commit), commit.Result.Constraints[0].Type != "future":
 		t.Fatal(err)
 	}
 	envelope := commands.FromError[commands.NoResponse]([16]byte{}, err)
 	findings := envelope.Details().ValidationResults
-	if len(findings) != 2 || !envelope.HasExceptions() || findings[0].Members[0] != "displayName" || *findings[0].ReasonDetail != "unique-name" || !strings.Contains(findings[1].Message, "expected no events") {
+	switch {
+	case len(findings) != 2, !envelope.HasExceptions(), findings[0].Members[0] != "displayName", *findings[0].ReasonDetail != "unique-name", !strings.Contains(findings[1].Message, "expected no events"):
 		t.Fatal(envelope.Details())
 	}
 }
@@ -40,7 +42,8 @@ func TestUnknownNeverBecomesConcurrencyViolation(t *testing.T) {
 	result := chronicle.CommitResult{Report: commands.CompletionReport{Disposition: commands.OutcomeUnknown}}
 	err := result.Failure(nil, nil)
 	envelope := commands.FromError[commands.NoResponse]([16]byte{}, err)
-	if !errors.Is(err, chronicle.ErrUnknownOutcome) || len(envelope.Details().ValidationResults) != 0 || !envelope.HasExceptions() {
+	switch {
+	case !errors.Is(err, chronicle.ErrUnknownOutcome), len(envelope.Details().ValidationResults) != 0, !envelope.HasExceptions():
 		t.Fatal(envelope, err)
 	}
 }
