@@ -38,6 +38,12 @@ func openWebSocket(t *testing.T, endpoint string) *webSocket {
 	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	reader := completeObservableWebSocketHandshake(t, conn, endpoint)
+	return &webSocket{conn: conn, reader: reader}
+}
+
+func completeObservableWebSocketHandshake(t *testing.T, conn net.Conn, endpoint string) *bufio.Reader {
+	t.Helper()
 	r, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -54,11 +60,12 @@ func openWebSocket(t *testing.T, endpoint string) *webSocket {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != 101 || response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" || response.Header.Get("Sec-WebSocket-Extensions") != "" {
+	switch {
+	case response.StatusCode != 101, response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", response.Header.Get("Sec-WebSocket-Extensions") != "":
 		_ = response.Body.Close()
 		t.Fatalf("WebSocket handshake: %d %v", response.StatusCode, response.Header)
 	}
-	return &webSocket{conn: conn, reader: reader}
+	return reader
 }
 
 func (c *webSocket) frame(opcode byte, body []byte) error {
@@ -97,55 +104,85 @@ func (c *webSocket) send(t *testing.T, message any) {
 func (c *webSocket) read() (map[string]any, error) {
 	var message []byte
 	for {
-		var header [2]byte
-		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+		flags, body, err := c.readObservableWebSocketDataFrame(len(message))
+		if err != nil {
 			return nil, err
 		}
-		if header[0]&0x70 != 0 || header[1]&0x80 != 0 {
-			return nil, fmt.Errorf("server frame is compressed or masked")
-		}
-		length := uint64(header[1] & 0x7f)
-		switch length {
-		case 126:
-			var size [2]byte
-			if _, err := io.ReadFull(c.reader, size[:]); err != nil {
-				return nil, err
-			}
-			length = uint64(binary.BigEndian.Uint16(size[:]))
-		case 127:
-			var size [8]byte
-			if _, err := io.ReadFull(c.reader, size[:]); err != nil {
-				return nil, err
-			}
-			length = binary.BigEndian.Uint64(size[:])
-		}
-		if length > 1<<20 || uint64(len(message))+length > 1<<20 {
-			return nil, fmt.Errorf("server message exceeds test bound")
-		}
-		body := make([]byte, int(length))
-		if _, err := io.ReadFull(c.reader, body); err != nil {
-			return nil, err
-		}
-		switch header[0] & 15 {
-		case 8:
-			if err := c.frame(8, body); err != nil {
-				return nil, err
-			}
-			return nil, io.EOF
-		case 9:
-			if err := c.frame(10, body); err != nil {
-				return nil, err
-			}
-			continue
-		case 10:
-			continue
-		case 0, 1:
-			message = append(message, body...)
-		default:
-			return nil, fmt.Errorf("unexpected opcode %d", header[0]&15)
-		}
-		if header[0]&0x80 != 0 {
+		message = append(message, body...)
+		if flags&0x80 != 0 {
 			return decodeMessage(message)
 		}
 	}
+}
+
+func (c *webSocket) readObservableWebSocketDataFrame(messageSize int) (byte, []byte, error) {
+	for {
+		flags, body, err := readObservableWebSocketFrame(c.reader, messageSize)
+		if err != nil {
+			return 0, nil, err
+		}
+		opcode := flags & 15
+		switch opcode {
+		case 0, 1:
+			return flags, body, nil
+		}
+		if err := c.handleObservableWebSocketControlFrame(opcode, body); err != nil {
+			return 0, nil, err
+		}
+	}
+}
+
+func (c *webSocket) handleObservableWebSocketControlFrame(opcode byte, body []byte) error {
+	switch opcode {
+	case 8:
+		if err := c.frame(8, body); err != nil {
+			return err
+		}
+		return io.EOF
+	case 9:
+		return c.frame(10, body)
+	case 10:
+		return nil
+	default:
+		return fmt.Errorf("unexpected opcode %d", opcode)
+	}
+}
+
+func readObservableWebSocketFrame(reader *bufio.Reader, messageSize int) (byte, []byte, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return 0, nil, err
+	}
+	if header[0]&0x70 != 0 || header[1]&0x80 != 0 {
+		return 0, nil, fmt.Errorf("server frame is compressed or masked")
+	}
+	length, err := readObservableWebSocketFrameLength(reader, header[1])
+	if err != nil {
+		return 0, nil, err
+	}
+	if length > 1<<20 || uint64(messageSize)+length > 1<<20 {
+		return 0, nil, fmt.Errorf("server message exceeds test bound")
+	}
+	body := make([]byte, int(length))
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return 0, nil, err
+	}
+	return header[0], body, nil
+}
+
+func readObservableWebSocketFrameLength(reader *bufio.Reader, flags byte) (uint64, error) {
+	var size [8]byte
+	var encoded []byte
+	switch length := uint64(flags & 0x7f); length {
+	case 126:
+		encoded = size[6:] // Right-align the 16-bit length in the zeroed buffer.
+	case 127:
+		encoded = size[:]
+	default:
+		return length, nil
+	}
+	if _, err := io.ReadFull(reader, encoded); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(size[:]), nil
 }
