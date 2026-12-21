@@ -42,7 +42,8 @@ func TestTerminalCredentialsAndCorrelation(t *testing.T) {
 	r.Header["x-correlation-id"] = []string{"12345678-1234-1234-1234-123456789abc"}
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, r)
-	if w.Code != 401 || !strings.Contains(w.Body.String(), w.Header().Get("X-Correlation-ID")) || strings.Contains(w.Body.String(), "SECRET") {
+	switch {
+	case w.Code != 401, !strings.Contains(w.Body.String(), w.Header().Get("X-Correlation-ID")), strings.Contains(w.Body.String(), "SECRET"):
 		t.Fatal(w.Code, w.Body.String(), w.Header())
 	}
 	// Trusted ambient principals are ignored without an explicitly registered adapter.
@@ -74,34 +75,41 @@ func TestIngressSetupFailureDoesNotDispatch(t *testing.T) {
 		}, "Staging", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, err := arc.NewBuilder(tc.options)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := b.WithRehearsal(rehearsals.Definition{Name: "Staging"}); err != nil {
-				t.Fatal(err)
-			}
-			if err := queries.Register[builderModel](b, "All", queries.Function(func(context.Context, queries.NoArguments) ([]builderModel, error) {
-				t.Fatal("ingress failure dispatched the query")
-				return nil, nil
-			}), queries.WithPath[queries.NoArguments]("/query")); err != nil {
-				t.Fatal(err)
-			}
-			a, err := buildStarted(t, b)
-			if err != nil {
-				t.Fatal(err)
-			}
+			a := startIngressSetupFailureApp(t, tc.options)
 			r := httptest.NewRequest("GET", "/query", nil)
 			if tc.selection != "" {
 				r.Header.Set(rehearsals.Header, tc.selection)
 			}
 			w := httptest.NewRecorder()
 			a.ServeHTTP(w, r)
-			if w.Code != http.StatusInternalServerError || (w.Body.Len() != 0) != tc.wantEnvelope || strings.Contains(w.Body.String(), "SECRET") {
+			switch {
+			case w.Code != http.StatusInternalServerError, (w.Body.Len() != 0) != tc.wantEnvelope, strings.Contains(w.Body.String(), "SECRET"):
 				t.Fatal(w.Code, w.Body.String())
 			}
 		})
 	}
+}
+
+func startIngressSetupFailureApp(t *testing.T, options arc.Options) *arc.Application {
+	t.Helper()
+	b, err := arc.NewBuilder(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WithRehearsal(rehearsals.Definition{Name: "Staging"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.Register[builderModel](b, "All", queries.Function(func(context.Context, queries.NoArguments) ([]builderModel, error) {
+		t.Fatal("ingress failure dispatched the query")
+		return nil, nil
+	}), queries.WithPath[queries.NoArguments]("/query")); err != nil {
+		t.Fatal(err)
+	}
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
 }
 
 type interruptedIngressWriter struct {
@@ -138,7 +146,8 @@ func TestIngressPublicationDoesNotRetryInterruptedWrite(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			w := &interruptedIngressWriter{ResponseRecorder: httptest.NewRecorder()}
 			a.ServeHTTP(w, httptest.NewRequest(tc.method, "/query", nil))
-			if w.Code != http.StatusOK || w.writes != tc.writes || w.Header().Get("Content-Length") == "" {
+			switch {
+			case w.Code != http.StatusOK, w.writes != tc.writes, w.Header().Get("Content-Length") == "":
 				t.Fatal(w.Code, w.writes, w.Header())
 			}
 		})
