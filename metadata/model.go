@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/cratis/arc.go/internal/modelshape"
 	"github.com/cratis/arc.go/validation"
