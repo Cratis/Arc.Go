@@ -18,7 +18,8 @@ func TestModelRendererRejectsSymbolAndReferencedSymbol(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			outputs, err := renderTypeScriptModels(modelGraph(nodes...))
-			if outputs != nil || err == nil || !strings.Contains(err.Error(), `invalid TypeScript export name "Symbol"`) {
+			switch {
+			case outputs != nil, err == nil, !strings.Contains(err.Error(), `invalid TypeScript export name "Symbol"`):
 				t.Fatalf("outputs %v, error %v", outputs, err)
 			}
 		})
@@ -29,7 +30,8 @@ func TestTypeScriptImportsReserveGlobalSymbol(t *testing.T) {
 	imports := &tsImports{requests: map[tsImport]bool{}, aliases: map[tsImport]string{}, own: "Container"}
 	key := imports.add("./Symbols", "Symbol", true)
 	lines := imports.resolve()
-	if imports.aliases[key] != "Symbol_2" || len(lines) != 1 || lines[0] != `import { Symbol as Symbol_2 } from "./Symbols";` {
+	switch {
+	case imports.aliases[key] != "Symbol_2", len(lines) != 1, lines[0] != `import { Symbol as Symbol_2 } from "./Symbols";`:
 		t.Fatal(lines, imports.aliases)
 	}
 }
