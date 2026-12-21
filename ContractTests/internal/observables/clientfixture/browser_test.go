@@ -40,105 +40,148 @@ func TestBrowserModeServesSameHostAssetsAndGeneratedQueries(t *testing.T) {
 		{"/fixture/browser/", "<main>fixture</main>"},
 		{"/fixture/browser/app.js", "export const fixture = true;"},
 	} {
-		response := browserFixtureRequest(t, client, http.MethodGet, origin+tc.path, "", "")
+		response := sendBrowserFixtureRequest(t, client, browserRequest{method: http.MethodGet, target: origin + tc.path})
 		body, err := io.ReadAll(response.Body)
 		closeBrowserBody(t, response)
-		if err != nil || response.StatusCode != http.StatusOK || string(body) != tc.want {
+		switch {
+		case err != nil, response.StatusCode != http.StatusOK, string(body) != tc.want:
 			t.Fatalf("asset %s: status=%d body=%q error=%v", tc.path, response.StatusCode, body, err)
 		}
 	}
 	if got := fixture.Signals(); got != (clientfixture.Signals{}) {
 		t.Fatalf("asset reads activated a source: %+v", got)
 	}
-	response := browserFixtureRequest(t, client, http.MethodGet, origin+"/items?group=alpha", "", "")
+	assertBrowserGeneratedSnapshot(t, client, origin)
+}
+
+func assertBrowserGeneratedSnapshot(t *testing.T, client *http.Client, origin string) {
+	t.Helper()
+	response := sendBrowserFixtureRequest(t, client, browserRequest{method: http.MethodGet, target: origin + "/items?group=alpha"})
 	var result struct {
 		IsSuccess bool                 `json:"isSuccess"`
 		Data      []clientfixture.Item `json:"data"`
 	}
 	err := json.NewDecoder(response.Body).Decode(&result)
 	closeBrowserBody(t, response)
-	if err != nil || response.StatusCode != http.StatusOK || !result.IsSuccess || len(result.Data) != 2 || result.Data[0].CreatedAt.IsZero() {
+	switch {
+	case err != nil, response.StatusCode != http.StatusOK, !result.IsSuccess, len(result.Data) != 2, result.Data[0].CreatedAt.IsZero():
 		t.Fatalf("generated snapshot missing: status=%d result=%+v error=%v", response.StatusCode, result, err)
 	}
+}
+
+type browserFixtureOwners struct {
+	owner, foreign, missing *http.Client
 }
 
 // This is a native HTTP fixture regression, not a browser/CORS/React DOM witness.
 func TestBrowserModeUsesIsolatedCookieOwnersAndJoinsSources(t *testing.T) {
 	fixture := newBrowserFixture(t)
 	origin, stop := serveBrowserFixture(t, fixture)
-	owner := browserFixtureClient(t, true)
-	foreign := browserFixtureClient(t, true)
-	missing := browserFixtureClient(t, false)
+	clients := browserFixtureOwners{
+		owner:   browserFixtureClient(t, true),
+		foreign: browserFixtureClient(t, true),
+		missing: browserFixtureClient(t, false),
+	}
+	owner, foreign, missing := clients.owner, clients.foreign, clients.missing
 	first := openBrowserFixtureHub(t, owner, origin)
 	second := openBrowserFixtureHub(t, foreign, origin)
+	assertBrowserOwnershipCookies(t, owner, origin, [2]*browserFixtureHub{first, second})
+	request := map[string]any{"queryName": fixture.Names["All"], "arguments": map[string]string{"group": "alpha"}, "transferMode": "full"}
+	control := map[string]any{"connectionId": first.id, "queryId": "owned", "revision": 1, "request": request}
+	for _, c := range []*http.Client{missing, foreign} {
+		assertBrowserFixtureControl(t, c, browserControlRequest{origin: origin, path: "/subscribe", control: control, requestOrigin: origin, want: http.StatusNotFound})
+	}
+	assertBrowserForeignOriginsRejected(t, clients, origin, control)
+	if got := fixture.Signals(); got != (clientfixture.Signals{}) {
+		t.Fatalf("rejected controls activated dependencies: %+v", got)
+	}
+	assertBrowserFixtureControl(t, owner, browserControlRequest{origin: origin, path: "/subscribe", control: control, requestOrigin: origin, want: http.StatusOK})
+	frame := first.read(t)
+	if frame.Type != "QueryResult" || frame.QueryID != "owned" {
+		t.Fatalf("missing owned result: type=%q query=%q", frame.Type, frame.QueryID)
+	}
+	waitBrowserFixture(t, owner, origin, "event=open&count=1")
+	unsubscribeOwnedBrowserFixture(t, fixture, clients, browserFixtureSubscription{origin: origin, control: control})
+
+	// Leave an accepted source active so host shutdown, not test-client cleanup,
+	// must close and dispose it. Both physical SSE connections also remain open.
+	control["revision"] = 2
+	assertBrowserFixtureControl(t, owner, browserControlRequest{origin: origin, path: "/subscribe", control: control, requestOrigin: origin, want: http.StatusOK})
+	if frame := first.read(t); frame.Type != "QueryResult" {
+		t.Fatalf("replacement source did not deliver: %q", frame.Type)
+	}
+	waitBrowserFixture(t, owner, origin, "event=open&count=2")
+	stop()
+	assertBrowserFixtureJoined(t, fixture, first, second)
+}
+
+func assertBrowserFixtureJoined(t *testing.T, fixture *clientfixture.Fixture, hubs ...*browserFixtureHub) {
+	t.Helper()
+	for _, hub := range hubs {
+		if hub.scanner.Scan() || hub.scanner.Err() != nil {
+			t.Fatalf("hub did not terminate cleanly on joined shutdown: %v", hub.scanner.Err())
+		}
+	}
+	if got := fixture.Signals(); got != (clientfixture.Signals{Resolve: 2, Factory: 2, Open: 2, Close: 2, Dispose: 2}) {
+		t.Fatalf("joined shutdown lifecycle: %+v", got)
+	}
+}
+
+type browserFixtureSubscription struct {
+	origin  string
+	control map[string]any
+}
+
+func unsubscribeOwnedBrowserFixture(t *testing.T, fixture *clientfixture.Fixture, clients browserFixtureOwners, subscription browserFixtureSubscription) {
+	t.Helper()
+	before := fixture.Signals()
+	for _, c := range []*http.Client{clients.missing, clients.foreign} {
+		assertBrowserFixtureControl(t, c, browserControlRequest{origin: subscription.origin, path: "/unsubscribe", control: subscription.control, requestOrigin: subscription.origin, want: http.StatusNotFound})
+	}
+	if got := fixture.Signals(); got != before {
+		t.Fatalf("foreign unsubscribe changed lifecycle: before=%+v after=%+v", before, got)
+	}
+	assertBrowserFixtureControl(t, clients.owner, browserControlRequest{origin: subscription.origin, path: "/unsubscribe", control: subscription.control, requestOrigin: subscription.origin, want: http.StatusOK})
+	waitBrowserFixture(t, clients.owner, subscription.origin, "event=close&count=1")
+	waitBrowserFixture(t, clients.owner, subscription.origin, "event=dispose&count=1")
+}
+
+func assertBrowserForeignOriginsRejected(t *testing.T, clients browserFixtureOwners, origin string, control map[string]any) {
+	t.Helper()
+	for _, badOrigin := range []string{"http://foreign.invalid", "null"} {
+		assertBrowserFixtureControl(t, clients.owner, browserControlRequest{origin: origin, path: "/subscribe", control: control, requestOrigin: badOrigin, want: http.StatusForbidden})
+		response := sendBrowserFixtureRequest(t, clients.missing, browserRequest{method: http.MethodGet, target: origin + browserHubPath, origin: badOrigin})
+		closeBrowserBody(t, response)
+		switch {
+		case response.StatusCode != http.StatusForbidden, len(response.Cookies()) != 0, response.Header.Get("Access-Control-Allow-Origin") != "":
+			t.Fatal("foreign Origin opened a hub or received CORS permission")
+		}
+	}
+}
+
+func assertBrowserOwnershipCookies(t *testing.T, owner *http.Client, assetOrigin string, hubs [2]*browserFixtureHub) {
+	t.Helper()
+	first, second := hubs[0], hubs[1]
 	cookies := first.response.Cookies()
 	otherCookies := second.response.Cookies()
 	if len(cookies) != 1 || len(otherCookies) != 1 {
 		t.Fatal("browser mode did not issue one ownership cookie per connection")
 	}
 	cookie := cookies[0]
-	if cookie.Name != "cratis-observable-"+first.id || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != browserHubPath || cookie.Secure || cookie.MaxAge <= 0 {
+	switch {
+	case cookie.Name != "cratis-observable-"+first.id, !cookie.HttpOnly, cookie.SameSite != http.SameSiteStrictMode, cookie.Path != browserHubPath, cookie.Secure, cookie.MaxAge <= 0:
 		t.Fatal("unexpected HTTP-loopback ownership cookie attributes")
 	}
-	if cookie.Value == "" || cookie.Value == first.id || cookie.Value == otherCookies[0].Value || first.id == second.id {
+	switch {
+	case cookie.Value == "", cookie.Value == first.id, cookie.Value == otherCookies[0].Value, first.id == second.id:
 		t.Fatal("ownership evidence is not distinct from connection IDs and other owners")
 	}
-	assetURL, err := url.Parse(origin + "/fixture/browser/")
+	assetURL, err := url.Parse(assetOrigin + "/fixture/browser/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(owner.Jar.Cookies(assetURL)) != 0 {
 		t.Fatal("hub ownership cookie escaped its path onto browser assets")
-	}
-	request := map[string]any{"queryName": fixture.Names["All"], "arguments": map[string]string{"group": "alpha"}, "transferMode": "full"}
-	control := map[string]any{"connectionId": first.id, "queryId": "owned", "revision": 1, "request": request}
-	for _, c := range []*http.Client{missing, foreign} {
-		postBrowserFixtureControl(t, c, origin, "/subscribe", control, origin, http.StatusNotFound)
-	}
-	for _, badOrigin := range []string{"http://foreign.invalid", "null"} {
-		postBrowserFixtureControl(t, owner, origin, "/subscribe", control, badOrigin, http.StatusForbidden)
-		response := browserFixtureRequest(t, missing, http.MethodGet, origin+browserHubPath, "", badOrigin)
-		closeBrowserBody(t, response)
-		if response.StatusCode != http.StatusForbidden || len(response.Cookies()) != 0 || response.Header.Get("Access-Control-Allow-Origin") != "" {
-			t.Fatal("foreign Origin opened a hub or received CORS permission")
-		}
-	}
-	if got := fixture.Signals(); got != (clientfixture.Signals{}) {
-		t.Fatalf("rejected controls activated dependencies: %+v", got)
-	}
-	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
-	frame := first.read(t)
-	if frame.Type != "QueryResult" || frame.QueryID != "owned" {
-		t.Fatalf("missing owned result: type=%q query=%q", frame.Type, frame.QueryID)
-	}
-	waitBrowserFixture(t, owner, origin, "event=open&count=1")
-	before := fixture.Signals()
-	for _, c := range []*http.Client{missing, foreign} {
-		postBrowserFixtureControl(t, c, origin, "/unsubscribe", control, origin, http.StatusNotFound)
-	}
-	if got := fixture.Signals(); got != before {
-		t.Fatalf("foreign unsubscribe changed lifecycle: before=%+v after=%+v", before, got)
-	}
-	postBrowserFixtureControl(t, owner, origin, "/unsubscribe", control, origin, http.StatusOK)
-	waitBrowserFixture(t, owner, origin, "event=close&count=1")
-	waitBrowserFixture(t, owner, origin, "event=dispose&count=1")
-
-	// Leave an accepted source active so host shutdown, not test-client cleanup,
-	// must close and dispose it. Both physical SSE connections also remain open.
-	control["revision"] = 2
-	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
-	if frame := first.read(t); frame.Type != "QueryResult" {
-		t.Fatalf("replacement source did not deliver: %q", frame.Type)
-	}
-	waitBrowserFixture(t, owner, origin, "event=open&count=2")
-	stop()
-	for _, hub := range []*browserFixtureHub{first, second} {
-		if hub.scanner.Scan() || hub.scanner.Err() != nil {
-			t.Fatalf("hub did not terminate cleanly on joined shutdown: %v", hub.scanner.Err())
-		}
-	}
-	if got := fixture.Signals(); got.Resolve != 2 || got.Factory != 2 || got.Open != 2 || got.Close != 2 || got.Dispose != 2 {
-		t.Fatalf("joined shutdown lifecycle: %+v", got)
 	}
 }
 
@@ -154,7 +197,7 @@ func TestNodeModeRetainsExplicitAnonymousOwner(t *testing.T) {
 		t.Fatal("Node mode unexpectedly requires cookie ownership")
 	}
 	control := map[string]any{"connectionId": hub.id, "queryId": "node", "revision": 1, "request": map[string]any{"queryName": fixture.Names["All"], "arguments": map[string]string{"group": "alpha"}}}
-	postBrowserFixtureControl(t, client, origin, "/subscribe", control, origin, http.StatusOK)
+	assertBrowserFixtureControl(t, client, browserControlRequest{origin: origin, path: "/subscribe", control: control, requestOrigin: origin, want: http.StatusOK})
 	if frame := hub.read(t); frame.Type != "QueryResult" {
 		t.Fatalf("Node mode no longer accepts cookieless controls: %q", frame.Type)
 	}
@@ -212,14 +255,23 @@ func browserFixtureClient(t *testing.T, cookies bool) *http.Client {
 
 func browserFixtureRequest(t *testing.T, client *http.Client, method, target, body, origin string) *http.Response {
 	t.Helper()
-	r, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
+	return sendBrowserFixtureRequest(t, client, browserRequest{method: method, target: target, body: body, origin: origin})
+}
+
+type browserRequest struct {
+	method, target, body, origin string
+}
+
+func sendBrowserFixtureRequest(t *testing.T, client *http.Client, spec browserRequest) *http.Response {
+	t.Helper()
+	r, err := http.NewRequestWithContext(t.Context(), spec.method, spec.target, strings.NewReader(spec.body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if origin != "" {
-		r.Header.Set("Origin", origin)
+	if spec.origin != "" {
+		r.Header.Set("Origin", spec.origin)
 	}
-	if method == http.MethodPost {
+	if spec.method == http.MethodPost {
 		r.Header.Set("Content-Type", "application/json")
 	}
 	response, err := client.Do(r)
@@ -250,14 +302,15 @@ type browserFixtureHub struct {
 
 func openBrowserFixtureHub(t *testing.T, client *http.Client, origin string) *browserFixtureHub {
 	t.Helper()
-	response := browserFixtureRequest(t, client, http.MethodGet, origin+browserHubPath, "", origin)
+	response := sendBrowserFixtureRequest(t, client, browserRequest{method: http.MethodGet, target: origin + browserHubPath, origin: origin})
 	t.Cleanup(func() { closeBrowserBody(t, response) })
 	if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("hub opening status=%d", response.StatusCode)
 	}
 	hub := &browserFixtureHub{response: response, scanner: bufio.NewScanner(response.Body)}
 	frame := hub.read(t)
-	if err := json.Unmarshal(frame.Payload, &hub.id); err != nil || frame.Type != "Connected" || hub.id == "" {
+	switch err := json.Unmarshal(frame.Payload, &hub.id); {
+	case err != nil, frame.Type != "Connected", hub.id == "":
 		t.Fatalf("missing Connected frame: type=%q error=%v", frame.Type, err)
 	}
 	return hub
@@ -285,21 +338,33 @@ func (hub *browserFixtureHub) read(t *testing.T) browserFixtureFrame {
 
 func postBrowserFixtureControl(t *testing.T, client *http.Client, origin, path string, control map[string]any, requestOrigin string, want int) {
 	t.Helper()
-	body, err := json.Marshal(control)
+	assertBrowserFixtureControl(t, client, browserControlRequest{origin: origin, path: path, control: control, requestOrigin: requestOrigin, want: want})
+}
+
+type browserControlRequest struct {
+	origin, path, requestOrigin string
+	control                     map[string]any
+	want                        int
+}
+
+func assertBrowserFixtureControl(t *testing.T, client *http.Client, spec browserControlRequest) {
+	t.Helper()
+	body, err := json.Marshal(spec.control)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := browserFixtureRequest(t, client, http.MethodPost, origin+browserHubPath+path, string(body), requestOrigin)
+	response := sendBrowserFixtureRequest(t, client, browserRequest{method: http.MethodPost, target: spec.origin + browserHubPath + spec.path, body: string(body), origin: spec.requestOrigin})
 	defer closeBrowserBody(t, response)
 	data, err := io.ReadAll(response.Body)
-	if err != nil || response.StatusCode != want || len(data) != 0 || response.Header.Get("Access-Control-Allow-Origin") != "" {
-		t.Fatalf("control %s: status=%d want=%d bodyLength=%d error=%v", path, response.StatusCode, want, len(data), err)
+	switch {
+	case err != nil, response.StatusCode != spec.want, len(data) != 0, response.Header.Get("Access-Control-Allow-Origin") != "":
+		t.Fatalf("control %s: status=%d want=%d bodyLength=%d error=%v", spec.path, response.StatusCode, spec.want, len(data), err)
 	}
 }
 
 func waitBrowserFixture(t *testing.T, client *http.Client, origin, condition string) {
 	t.Helper()
-	response := browserFixtureRequest(t, client, http.MethodGet, origin+"/fixture/wait?"+condition, "", "")
+	response := sendBrowserFixtureRequest(t, client, browserRequest{method: http.MethodGet, target: origin + "/fixture/wait?" + condition})
 	defer closeBrowserBody(t, response)
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("fixture condition %s not reached: status=%d", condition, response.StatusCode)
