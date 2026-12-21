@@ -10,13 +10,25 @@ import (
 )
 
 // validateQueryStructTag follows reflect.StructTag.Lookup's key and quoted-value boundaries,
-// but continues after the first query key. The independently versioned generator uses the same check.
+// but continues after the first query key. It also refuses tags where Lookup would never reach a
+// query part: a malformed pair before it, or a near-miss key. The independently versioned generator uses the same check.
 func validateQueryStructTag(raw string) error {
 	seen := false
 	for raw != "" {
 		name, quoted, rest := nextStructTag(raw)
+		if quoted == "" {
+			// Lookup stops at a malformed pair, so a query tag after it would be silently ignored.
+			if strings.Contains(strings.ToLower(raw), "query") {
+				return errors.New("malformed struct tag before or at the query struct tag")
+			}
+			return nil
+		}
 		raw = rest
 		if name != "query" {
+			// A near-miss key such as ,query or Query is never read, so its marker would be ignored.
+			if strings.Contains(strings.ToLower(name), "query") {
+				return errors.New("misspelled query struct tag key " + strconv.Quote(name))
+			}
 			continue
 		}
 		if seen {
