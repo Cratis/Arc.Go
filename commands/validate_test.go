@@ -83,7 +83,9 @@ func TestConceptGraphAndExplicitValidatorsAreAdditive(t *testing.T) {
 	result, err := p.Validate(t.Context(), GraphCommand{[]Email{"invalid"}})
 	must(t, err)
 	// Explicit validators remain additive to the concept graph.
-	if got := result.Details().ValidationResults; len(got) != 2 || got[0].Members[0] != "emails" || got[1].Members[0] != "explicit" {
+	got := result.Details().ValidationResults
+	switch {
+	case len(got) != 2, got[0].Members[0] != "emails", got[1].Members[0] != "explicit":
 		t.Fatal(got)
 	}
 }
@@ -117,39 +119,58 @@ func (emptyValidationFailure) ValidationResults() []validation.Result { return n
 func TestFilteredWarningErrorsNeverAccompanySuccessfulResults(t *testing.T) {
 	for _, stage := range []string{"validator", "filter"} {
 		for _, mixed := range []bool{false, true} {
-			var r commands.Registry
-			handled := 0
-			warning := validation.Reject(validation.Result{Severity: validation.Warning, Message: "advisory"})
-			cause := errors.New("infrastructure failure")
-			failure := warning
-			if mixed {
-				failure = errors.Join(warning, cause)
-			}
-			options := []commands.Option[Clear]{commands.Void(func(Clear, context.Context) error { handled++; return nil })}
-			if stage == "validator" {
-				options = append(options, commands.WithValidator(validation.ValidatorFunc[Clear](func(context.Context, Clear) ([]validation.Result, error) { return nil, failure })))
-			} else {
-				must(t, r.AddFilter("warning", func(context.Context, *execution.Scope) (commands.Filter, error) {
-					return commands.FilterFunc(func(_ context.Context, inv *commands.Invocation) (commands.Result[commands.NoResponse], error) {
-						return commands.Success(inv.CommandContext().CorrelationID()), failure
-					}), nil
-				}))
-			}
-			must(t, commands.Register[Clear](&r, options...))
-			p := build(t, &r, commands.PipelineOptions{})
-			result, err := p.Execute(t.Context(), Clear{})
-			if mixed {
-				if err == nil || result.IsSuccess() || handled != 0 {
-					t.Fatal(stage, "mixed failure became success", result.Details(), err)
-				}
-			} else if err != nil || !result.IsSuccess() || handled != 1 {
-				t.Fatal(stage, "filtered warning returned an error or skipped handling", result.Details(), err, handled)
-			}
-			validated, err := p.Validate(t.Context(), Clear{})
-			if validated.IsSuccess() && err != nil {
-				t.Fatal(stage, "Validate returned success with error", err)
-			}
+			checkFilteredWarningResult(t, stage, mixed)
 		}
+	}
+}
+
+func checkFilteredWarningResult(t *testing.T, stage string, mixed bool) {
+	var r commands.Registry
+	handled := 0
+	warning := validation.Reject(validation.Result{Severity: validation.Warning, Message: "advisory"})
+	cause := errors.New("infrastructure failure")
+	failure := warning
+	if mixed {
+		failure = errors.Join(warning, cause)
+	}
+	options := []commands.Option[Clear]{commands.Void(func(Clear, context.Context) error { handled++; return nil })}
+	if stage == "validator" {
+		options = append(options, commands.WithValidator(validation.ValidatorFunc[Clear](func(context.Context, Clear) ([]validation.Result, error) { return nil, failure })))
+	} else {
+		must(t, r.AddFilter("warning", func(context.Context, *execution.Scope) (commands.Filter, error) {
+			return commands.FilterFunc(func(_ context.Context, inv *commands.Invocation) (commands.Result[commands.NoResponse], error) {
+				return commands.Success(inv.CommandContext().CorrelationID()), failure
+			}), nil
+		}))
+	}
+	must(t, commands.Register[Clear](&r, options...))
+	p := build(t, &r, commands.PipelineOptions{})
+	result, err := p.Execute(t.Context(), Clear{})
+	assertFilteredWarningExecution(t, filteredWarningExecution{stage, mixed, handled}, result, err)
+	validated, err := p.Validate(t.Context(), Clear{})
+	if validated.IsSuccess() && err != nil {
+		t.Fatal(stage, "Validate returned success with error", err)
+	}
+}
+
+type filteredWarningExecution struct {
+	stage   string
+	mixed   bool
+	handled int
+}
+
+func assertFilteredWarningExecution(t *testing.T, executionResult filteredWarningExecution, result commands.Result[any], err error) {
+	t.Helper()
+	if executionResult.mixed {
+		switch {
+		case err == nil, result.IsSuccess(), executionResult.handled != 0:
+			t.Fatal(executionResult.stage, "mixed failure became success", result.Details(), err)
+		}
+		return
+	}
+	switch {
+	case err != nil, !result.IsSuccess(), executionResult.handled != 1:
+		t.Fatal(executionResult.stage, "filtered warning returned an error or skipped handling", result.Details(), err, executionResult.handled)
 	}
 }
 
@@ -163,7 +184,8 @@ func TestEmptyFilterFailureCannotReturnSuccessWithError(t *testing.T) {
 	}))
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := p.Execute(t.Context(), Clear{})
-	if err == nil || result.IsSuccess() || !result.HasExceptions() {
+	switch {
+	case err == nil, result.IsSuccess(), !result.HasExceptions():
 		t.Fatal(result.Details(), err)
 	}
 }
@@ -175,10 +197,13 @@ func TestValidatorFailureClassificationAndOptOut(t *testing.T) {
 	must(t, commands.Register[Validated](&r, commands.WithoutModelValidation[Validated]()))
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := p.Validate(t.Context(), Clear{})
-	if !errors.Is(err, cause) || result.HasExceptions() || result.IsValid() {
+	switch {
+	case !errors.Is(err, cause), result.HasExceptions(), result.IsValid():
 		t.Fatal(result.Details(), err)
 	}
-	if got := result.Details().ValidationResults; len(got) != 1 || got[0].Reason != validation.ValidatorFailed || got[0].Message != "The value could not be validated." {
+	got := result.Details().ValidationResults
+	switch {
+	case len(got) != 1, got[0].Reason != validation.ValidatorFailed, got[0].Message != "The value could not be validated.":
 		t.Fatal(got)
 	}
 	result, err = p.Validate(t.Context(), Validated{})
