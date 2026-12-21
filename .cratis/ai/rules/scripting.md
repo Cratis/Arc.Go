@@ -10,6 +10,8 @@ paths:
   - "**/tools/**"
   - "**/.github/workflows/**"
   - "**/.cratis/ai/hooks/**"
+profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: rules/scripting.md -->
 

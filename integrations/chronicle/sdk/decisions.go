@@ -110,20 +110,10 @@ func ReadDecision[M any](ctx context.Context, inv *commands.Invocation, d *Decis
 		return nil, integration.ErrInvalid
 	}
 	profile, profileErr := commands.CurrentDecisionProfile(ctx, inv)
-	defer func() {
-		if profile == commands.DecisionsProtected && err != nil && !errors.Is(err, commands.ErrDecisionRead) {
-			err = errors.Join(commands.ErrDecisionRead, err)
-		}
-	}()
-	if d == nil || d.provider == nil || d.adapter == nil || d.integration == nil || key == "" {
-		return nil, integration.ErrInvalid
-	}
-	typ := reflect.TypeFor[M]()
-	if model.Descriptor().GoType() != typ {
-		return nil, integration.ErrInvalid
-	}
-	if descriptor, found := d.adapter.models.LookupType(typ); !found || descriptor.Identifier() != model.Identifier() {
-		return nil, integration.ErrNotRegistered
+	defer func() { err = decisionReadError(profile, err) }()
+	typ, stop, err := checkDecisionTarget(d, model, key)
+	if stop {
+		return nil, err
 	}
 	if profileErr != nil {
 		return nil, profileErr
@@ -137,19 +127,46 @@ func ReadDecision[M any](ctx context.Context, inv *commands.Invocation, d *Decis
 		if err != nil {
 			return nil, err
 		}
-		instance, err := readmodels.For(store.ReadModels(), model).Get(auditContext(ctx), key)
-		if err != nil {
-			return nil, err
-		}
-		return &Decision[M]{advisory: instance}, nil
+		return readAdvisoryDecision(ctx, store, model, key)
 	}
 	source := &decisionSource[M]{decisions: d, inv: inv, model: model, key: key, coordinates: coordinates}
-	target := commands.DecisionTarget{Provider: d.provider, Model: typ, Store: string(coordinates.Store), Namespace: string(coordinates.Namespace), Key: string(key)}
-	read, err := commands.ReadDecision(ctx, inv, target, source)
+	return source.read(ctx, typ)
+}
+
+func decisionReadError(profile commands.DecisionProfile, err error) error {
+	if profile != commands.DecisionsProtected || err == nil {
+		return err
+	}
+	if errors.Is(err, commands.ErrDecisionRead) {
+		return err
+	}
+	return errors.Join(commands.ErrDecisionRead, err)
+}
+
+func checkDecisionTarget[M any](d *Decisions, model readmodels.Model[M], key readmodels.Key) (reflect.Type, bool, error) {
+	if !d.isReady() || key == "" {
+		return nil, true, integration.ErrInvalid
+	}
+	typ := reflect.TypeFor[M]()
+	if model.Descriptor().GoType() != typ {
+		return nil, true, integration.ErrInvalid
+	}
+	if descriptor, found := d.adapter.models.LookupType(typ); !found || descriptor.Identifier() != model.Identifier() {
+		return nil, true, integration.ErrNotRegistered
+	}
+	return typ, false, nil
+}
+
+func (d *Decisions) isReady() bool {
+	return d != nil && d.provider != nil && d.adapter != nil && d.integration != nil
+}
+
+func readAdvisoryDecision[M any](ctx context.Context, store *chronicle.EventStore, model readmodels.Model[M], key readmodels.Key) (*Decision[M], error) {
+	instance, err := readmodels.For(store.ReadModels(), model).Get(auditContext(ctx), key)
 	if err != nil {
 		return nil, err
 	}
-	return &Decision[M]{read: read}, nil
+	return &Decision[M]{advisory: instance}, nil
 }
 
 func (d *Decisions) store(ctx context.Context, coordinates integration.Coordinates) (*chronicle.EventStore, error) {
@@ -171,6 +188,15 @@ type decisionSource[M any] struct {
 
 	mu       sync.Mutex
 	provider *decisionProvider[M]
+}
+
+func (s *decisionSource[M]) read(ctx context.Context, typ reflect.Type) (*Decision[M], error) {
+	target := commands.DecisionTarget{Provider: s.decisions.provider, Model: typ, Store: string(s.coordinates.Store), Namespace: string(s.coordinates.Namespace), Key: string(s.key)}
+	read, err := commands.ReadDecision(ctx, s.inv, target, s)
+	if err != nil {
+		return nil, err
+	}
+	return &Decision[M]{read: read}, nil
 }
 
 // Admit refuses unsupported models from the frozen catalog before any lease,
@@ -210,10 +236,14 @@ func (s *decisionSource[M]) Check(ctx context.Context, value any) error {
 		return err
 	}
 	read, ok := value.(*decisionRead[M])
-	if !ok || read == nil || read.token.IsZero() {
+	if !ok || !read.hasToken() {
 		return transactions.ErrInvalidDecision
 	}
 	return nil
+}
+
+func (r *decisionRead[M]) hasToken() bool {
+	return r != nil && !r.token.IsZero()
 }
 
 // Enroll registers the read with the command's Chronicle transaction.

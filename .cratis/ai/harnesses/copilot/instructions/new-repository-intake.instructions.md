@@ -3,6 +3,7 @@ applyTo: "**/.cratis/ai/rules/new-repository-intake.*"
 paths:
   - "**/.cratis/ai/rules/new-repository-intake.*"
 profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/new-repository-intake.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

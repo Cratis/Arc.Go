@@ -5,6 +5,7 @@ paths:
   - "**/*.csproj"
   - "**/Directory.Build.props"
 profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: rules/framework-dotnet.md -->
 

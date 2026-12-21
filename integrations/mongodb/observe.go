@@ -35,7 +35,8 @@ type findSource[T any] struct {
 // Next's supplied context still propagates its actual Err. Close releases the
 // subscription cancellation state after joining active Next work.
 func Observe[T any](watcher *Watcher, collection *Collection[T], selection Find[T]) (observable.Source[Find[T]], error) {
-	if watcher == nil || watcher.client == nil || watcher.lifetime == nil || collection == nil || collection.registry == nil || collection.client != watcher.client {
+	unusableWatcher := watcher == nil || watcher.client == nil || watcher.lifetime == nil
+	if unusableWatcher || !sharesClient(collection, watcher) {
 		return nil, ErrConfiguration
 	}
 	filter, err := freezeFilterBounded(collection.registry, selection.Filter, watcher.options.MaxFilterBytes)
@@ -43,6 +44,11 @@ func Observe[T any](watcher *Watcher, collection *Collection[T], selection Find[
 		return nil, err
 	}
 	return &findSource[T]{watcher, collection, filter}, nil
+}
+
+// sharesClient reports whether the collection has a registry and uses the watcher's client.
+func sharesClient[T any](collection *Collection[T], watcher *Watcher) bool {
+	return collection != nil && collection.registry != nil && collection.client == watcher.client
 }
 
 // observed returns the collections, per database, whose changes change what a query in ctx
@@ -104,72 +110,17 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tenant, name := (tenancy.ID{}), ""
-	if query, ok := queries.ContextFrom(ctx); ok {
-		tenant, name = query.Tenant(), string(query.Name())
-	}
-	database, err := DatabaseName(source.collection.options.Database, tenant)
-	if err != nil || !validCollection(database, source.collection.options.Name) {
-		return nil, ErrConfiguration
-	}
-	key := queryKey{database, source.collection.options.Name, name}
-	observed, err := source.observed(ctx, tenant, database)
+	key, observed, err := source.resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
 	w := source.watcher
 	w.mu.Lock()
-	if w.closing || w.lifetime.Err() != nil {
-		w.mu.Unlock()
-		return nil, observable.ErrClosed
-	}
-	if len(w.subscribers) >= w.options.MaxSubscribers {
-		w.mu.Unlock()
-		return nil, ErrLimit
-	}
-	count := 0
-	for s := range w.subscribers {
-		if s.key == key {
-			count++
-		}
-	}
-	if count >= w.options.MaxSubscribersPerQuery {
-		w.mu.Unlock()
-		return nil, ErrLimit
-	}
-	// The read-model database first, then those of the overlay's tombstones.
-	names := []string{database}
-	for _, name := range slices.Sorted(maps.Keys(observed)) {
-		if name != database {
-			names = append(names, name)
-		}
-	}
-	var watches, started []*databaseWatch
-	for _, name := range names {
-		d, start, err := w.databaseFor(name)
-		if err != nil {
-			// Nothing has started or subscribed to the readers this call created.
-			for _, d := range started {
-				delete(w.databases, d.name)
-				d.cancel()
-			}
-			w.mu.Unlock()
-			return nil, err
-		}
-		watches = append(watches, d)
-		if start {
-			started = append(started, d)
-		}
-	}
-	sub := &watchSubscriber{watches: watches, key: key, observed: observed, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{}), opening: true}
-	w.subscribers[sub] = struct{}{}
-	for _, d := range watches {
-		d.subs[sub] = struct{}{}
-	}
-	if sub.live() {
-		w.enqueue(sub)
-	}
+	sub, started, err := w.registerLocked(key, observed)
 	w.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	// Registration precedes both startup and initial handoff. A concurrent Close
 	// can cancel this work before it starts, but still retains its done handle.
 	for _, d := range started {
@@ -180,24 +131,126 @@ func (source *findSource[T]) Open(ctx context.Context) (observable.Stream[Find[T
 		stream.subscriptionDeadline = deadline.UTC()
 		stream.subscriptionHasDeadline = true
 	}
+	return stream, stream.awaitOpen(ctx)
+}
+
+// resolve returns the query key of ctx's tenant and query, and the collections it observes.
+func (source *findSource[T]) resolve(ctx context.Context) (queryKey, map[string]map[string]bool, error) {
+	tenant, name := (tenancy.ID{}), ""
+	if query, ok := queries.ContextFrom(ctx); ok {
+		tenant, name = query.Tenant(), string(query.Name())
+	}
+	database, err := DatabaseName(source.collection.options.Database, tenant)
+	if err != nil || !validCollection(database, source.collection.options.Name) {
+		return queryKey{}, nil, ErrConfiguration
+	}
+	key := queryKey{database, source.collection.options.Name, name}
+	observed, err := source.observed(ctx, tenant, database)
+	if err != nil {
+		return queryKey{}, nil, err
+	}
+	return key, observed, nil
+}
+
+// registerLocked requires w.mu. It admits a subscriber for key, subscribes it to the readers of
+// every observed database and returns the readers this call created, which the caller starts.
+func (w *Watcher) registerLocked(key queryKey, observed map[string]map[string]bool) (*watchSubscriber, []*databaseWatch, error) {
+	if err := w.admitLocked(key); err != nil {
+		return nil, nil, err
+	}
+	watches, started, err := w.watchesLocked(observedDatabases(key.database, observed))
+	if err != nil {
+		return nil, nil, err
+	}
+	sub := &watchSubscriber{watches: watches, key: key, observed: observed, markers: make(chan struct{}, w.options.Buffer), terminal: make(chan struct{}), opening: true}
+	w.subscribers[sub] = struct{}{}
 	for _, d := range watches {
+		d.subs[sub] = struct{}{}
+	}
+	if sub.live() {
+		w.enqueue(sub)
+	}
+	return sub, started, nil
+}
+
+// admitLocked requires w.mu.
+func (w *Watcher) admitLocked(key queryKey) error {
+	if w.closing || w.lifetime.Err() != nil {
+		return observable.ErrClosed
+	}
+	if len(w.subscribers) >= w.options.MaxSubscribers {
+		return ErrLimit
+	}
+	if w.subscribersOfLocked(key) >= w.options.MaxSubscribersPerQuery {
+		return ErrLimit
+	}
+	return nil
+}
+
+// subscribersOfLocked requires w.mu.
+func (w *Watcher) subscribersOfLocked(key queryKey) int {
+	count := 0
+	for s := range w.subscribers {
+		if s.key == key {
+			count++
+		}
+	}
+	return count
+}
+
+// observedDatabases lists the read-model database first, then those of the overlay's tombstones.
+func observedDatabases(database string, observed map[string]map[string]bool) []string {
+	names := []string{database}
+	for _, name := range slices.Sorted(maps.Keys(observed)) {
+		if name != database {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// watchesLocked requires w.mu. It returns the reader of each database and those it created.
+func (w *Watcher) watchesLocked(names []string) (watches, started []*databaseWatch, err error) {
+	for _, name := range names {
+		d, start, err := w.databaseFor(name)
+		if err != nil {
+			// Nothing has started or subscribed to the readers this call created.
+			for _, d := range started {
+				delete(w.databases, d.name)
+				d.cancel()
+			}
+			return nil, nil, err
+		}
+		watches = append(watches, d)
+		if start {
+			started = append(started, d)
+		}
+	}
+	return watches, started, nil
+}
+
+// awaitOpen waits for every reader the subscriber watches to establish its cursor, and stops the
+// subscriber when Open's context ends first or a reader failed.
+func (s *findStream[T]) awaitOpen(ctx context.Context) error {
+	w, sub := s.source.watcher, s.sub
+	for _, d := range sub.watches {
 		select {
 		case <-d.ready:
 		case <-ctx.Done():
 			w.mu.Lock()
-			w.stopSubscriber(sub, stream.subscriptionError())
+			w.stopSubscriber(sub, s.subscriptionError())
 			w.mu.Unlock()
-			return stream, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	w.mu.Lock()
 	sub.opening = false
-	err = errors.Join(sub.failure, ctx.Err())
+	err := errors.Join(sub.failure, ctx.Err())
 	if err != nil {
-		w.stopSubscriber(sub, errors.Join(sub.failure, stream.subscriptionError()))
+		w.stopSubscriber(sub, errors.Join(sub.failure, s.subscriptionError()))
 	}
 	w.mu.Unlock()
-	return stream, err
+	return err
 }
 
 func (s *findStream[T]) Next(ctx context.Context) (Find[T], error) {
@@ -219,31 +272,12 @@ func (s *findStream[T]) Next(ctx context.Context) (Find[T], error) {
 	subscriptionDone := s.subscriptionDone
 	subscriptionErr := s.subscriptionError()
 	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		close(sub.active)
-		sub.active = nil
-		w.mu.Unlock()
-	}()
+	defer s.endNext()
 	err := errors.Join(ctx.Err(), subscriptionErr)
 	if err != nil {
 		return zero, err
 	}
-	select {
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case <-subscriptionDone:
-		w.mu.Lock()
-		err = s.subscriptionError()
-		w.mu.Unlock()
-		return zero, err
-	case <-sub.terminal:
-	case <-sub.markers:
-	}
-	w.mu.Lock()
-	err = sub.failure
-	w.mu.Unlock()
-	if err != nil {
+	if proceed, err := s.awaitMarker(ctx, subscriptionDone); !proceed {
 		return zero, err
 	}
 	filter, err := decodeFilter(s.source.filter)
@@ -251,6 +285,36 @@ func (s *findStream[T]) Next(ctx context.Context) (Find[T], error) {
 		return zero, err
 	}
 	return Find[T]{Filter: filter}, nil
+}
+
+// endNext releases the active Next and wakes a Close joining it.
+func (s *findStream[T]) endNext() {
+	w, sub := s.source.watcher, s.sub
+	w.mu.Lock()
+	close(sub.active)
+	sub.active = nil
+	w.mu.Unlock()
+}
+
+// awaitMarker waits for an invalidation marker or the terminal signal and reports whether Next
+// produces a value. It does not when Next's or Open's context ends first or the subscriber failed.
+func (s *findStream[T]) awaitMarker(ctx context.Context, subscriptionDone <-chan struct{}) (bool, error) {
+	w, sub := s.source.watcher, s.sub
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-subscriptionDone:
+		w.mu.Lock()
+		err := s.subscriptionError()
+		w.mu.Unlock()
+		return false, err
+	case <-sub.terminal:
+	case <-sub.markers:
+	}
+	w.mu.Lock()
+	err := sub.failure
+	w.mu.Unlock()
+	return err == nil, err
 }
 
 func (s *findStream[T]) Close(ctx context.Context) error {
@@ -269,13 +333,7 @@ func (s *findStream[T]) Close(ctx context.Context) error {
 		}
 	}
 	w.mu.Lock()
-	if !sub.removed {
-		delete(w.subscribers, sub)
-		for _, d := range sub.watches {
-			delete(d.subs, sub)
-		}
-		sub.removed = true
-	}
+	w.removeSubscriberLocked(sub)
 	s.subscriptionDone = nil
 	s.subscriptionDeadline = time.Time{}
 	s.subscriptionHasDeadline = false
@@ -283,4 +341,16 @@ func (s *findStream[T]) Close(ctx context.Context) error {
 	w.mu.Unlock()
 	// A subscriber owns no cursor/reader and must not stop the shared owner.
 	return nil
+}
+
+// removeSubscriberLocked requires w.mu and removes the subscriber once.
+func (w *Watcher) removeSubscriberLocked(sub *watchSubscriber) {
+	if sub.removed {
+		return
+	}
+	delete(w.subscribers, sub)
+	for _, d := range sub.watches {
+		delete(d.subs, sub)
+	}
+	sub.removed = true
 }

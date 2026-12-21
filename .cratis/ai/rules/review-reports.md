@@ -6,6 +6,8 @@ paths:
   - ".cratis/ai/skills/cratis-performance-review/**"
   - ".cratis/ai/agents/**"
   - ".cratis/ai/prompts/**"
+profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: rules/review-reports.md -->
 

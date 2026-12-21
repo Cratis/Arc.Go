@@ -117,13 +117,37 @@ func newRedeliveryState() *redeliveryState {
 func (s *redeliveryState) handle(command redeliveryCommand, ctx context.Context) (integration.EventBatch, error) {
 	s.active.Add(1)
 	defer s.active.Add(-1)
-	principal, principalPresent := identity.PrincipalFrom(ctx)
-	tenant, tenantPresent := tenancy.TenantFrom(ctx)
-	if !principalPresent || !principal.Equal(identity.System("automation")) || !tenantPresent ||
-		tenant.String() != string(command.Delivery.Namespace) || correlation.FromContext(ctx) != command.Correlation {
+	if !keptTrustedContext(command, ctx) {
 		return integration.EventBatch{}, errors.New("reactor command lost tenant, trusted actor or correlation")
 	}
+	attempt := s.record(command)
+	switch command.Step {
+	case "prefix", "suffix":
+		return integration.Events(RedeliveryRecorded{Step: command.Step}), nil
+	case "idempotent":
+		return integration.EventBatch{}, nil
+	case "gate":
+		return integration.EventBatch{}, s.gate(ctx, attempt)
+	default:
+		return integration.EventBatch{}, errors.New("unknown fixture command step")
+	}
+}
+
+// keptTrustedContext reports whether the command runs as the trusted actor, in
+// the delivery's tenant and with the reactor event's correlation.
+func keptTrustedContext(command redeliveryCommand, ctx context.Context) bool {
+	principal, principalPresent := identity.PrincipalFrom(ctx)
+	tenant, tenantPresent := tenancy.TenantFrom(ctx)
+	trustedActor := principalPresent && principal.Equal(identity.System("automation"))
+	sameTenant := tenantPresent && tenant.String() == string(command.Delivery.Namespace)
+	return trustedActor && sameTenant && correlation.FromContext(ctx) == command.Correlation
+}
+
+// record appends the call, applies the idempotent effect once per delivery and
+// returns the gate attempt number (zero for other steps).
+func (s *redeliveryState) record(command redeliveryCommand) int {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls = append(s.calls, command)
 	attempt := 0
 	if command.Step == "gate" {
@@ -137,34 +161,35 @@ func (s *redeliveryState) handle(command redeliveryCommand, ctx context.Context)
 		s.applied[command.Delivery] = true
 		s.effects++
 	}
-	s.mu.Unlock()
-	switch command.Step {
-	case "prefix", "suffix":
-		return integration.Events(RedeliveryRecorded{Step: command.Step}), nil
-	case "idempotent":
-		return integration.EventBatch{}, nil
-	case "gate":
-		select {
-		case s.entered <- attempt:
-		case <-ctx.Done():
-			return integration.EventBatch{}, ctx.Err()
-		}
-		release := s.recover
-		if attempt == 1 {
-			release = s.fail
-		}
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return integration.EventBatch{}, ctx.Err()
-		}
-		if attempt == 1 {
-			return integration.EventBatch{}, validation.Reject(validation.Result{Severity: validation.Error, Message: "deliberate first-delivery rejection"})
-		}
-		return integration.EventBatch{}, nil
-	default:
-		return integration.EventBatch{}, errors.New("unknown fixture command step")
+	return attempt
+}
+
+// gate announces the attempt, then holds it until the test releases it: the
+// first attempt is rejected, a redelivered attempt succeeds.
+func (s *redeliveryState) gate(ctx context.Context, attempt int) error {
+	select {
+	case s.entered <- attempt:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+	release := s.recover
+	if attempt == 1 {
+		release = s.fail
+	}
+	select {
+	case <-release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if attempt == 1 {
+		return validation.Reject(validation.Result{Severity: validation.Error, Message: "deliberate first-delivery rejection"})
+	}
+	return nil
+}
+
+// released reports whether every command finished and every opened reactor closed.
+func (s *redeliveryState) released() bool {
+	return s.active.Load() == 0 && s.opened.Load() == s.closed.Load()
 }
 
 func (s *redeliveryState) snapshot() ([]redeliveryCommand, int) {

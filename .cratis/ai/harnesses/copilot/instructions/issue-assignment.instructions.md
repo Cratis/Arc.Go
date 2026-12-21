@@ -3,6 +3,7 @@ applyTo: "**/.cratis/ai/rules/issue-assignment.*"
 paths:
   - "**/.cratis/ai/rules/issue-assignment.*"
 profile: cratis/engineering
+audience: engineering
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/issue-assignment.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

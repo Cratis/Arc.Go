@@ -18,13 +18,8 @@ import (
 )
 
 func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
-	if !a.hubOriginAllowed(r) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	a.expireHubCookies(w, r)
-	if r.Method == "HEAD" {
-		w.WriteHeader(http.StatusOK)
+	initial, _ := r.Context().Value(initialSSESubscriptionKey{}).(*streaming.SSEControl)
+	if !a.admitSSEHubRequest(w, r, initial) {
 		return
 	}
 	id, err := opaqueHubID()
@@ -44,34 +39,7 @@ func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.options.Observable.ConnectionLifetime)
 	defer cancel()
-	subscriptions, err := streaming.NewSubscriptions(ctx, streaming.SubscriptionOptions{MaxIDs: a.options.Observable.MaxQueryIDs, MaxOperations: a.options.Observable.MaxSubscriptions})
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	principal, _ := identity.PrincipalFrom(r.Context())
-	c := &hubConnection{frameOverhead: 8, id: id, peer: actualPeer(r), anonymous: !principal.IsAuthenticated(), owner: owner, ctx: ctx, cancel: cancel, subscriptions: subscriptions, workers: map[*streaming.Operation]*hubWorker{}, joinGate: make(chan struct{}, 1), connected: make(chan struct{})}
-	c.writer, err = streaming.NewWriter(ctx, streaming.WriterOptions{
-		MaxJobs: a.options.Observable.MaxOutboundJobs, MaxFrameBytes: a.options.HTTP.MaxResponseBytes,
-		MaxQueuedBytes: a.options.Observable.MaxQueuedBytes, Application: a.hubs.budget, Owners: subscriptions,
-		KeepAliveInterval: a.options.Observable.KeepAliveInterval,
-		KeepAlive: func(ctx context.Context) error {
-			select {
-			case <-c.connected:
-			default:
-				return nil
-			}
-			timestamp := a.options.Clock().UnixMilli()
-			body, err := encode(ctx, streaming.Message{Type: "Ping", Timestamp: &timestamp})
-			if err != nil {
-				return err
-			}
-			if int64(len(body))+8 > a.options.HTTP.MaxResponseBytes {
-				return streaming.ErrFrameCapacity
-			}
-			return sse.Write(ctx, body)
-		},
-	}, sse.Write)
+	c, err := a.newSSEHubConnection(r, ctx, cancel, id, owner, sse)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -82,20 +50,74 @@ func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(hubControlStatus(err))
 		return
 	}
-	defer func() {
-		cleanup, stop, err := boundary.CleanupContext(ctx, a.options.Observable.CloseGrace)
-		if err == nil {
-			defer stop()
-			err = a.closeHub(cleanup, c)
-		}
-		if err != nil && !errors.Is(err, context.Canceled) {
-			a.hostFailure(ctx, "observable hub cleanup failed", err)
-		}
-		// ResponseWriter must not outlive ServeHTTP, even if cleanup times out.
-		// Actual writes have deadlines; Shutdown can still return its own timeout.
-		<-c.writer.Done()
-	}()
+	defer func() { a.cleanupSSEHub(ctx, c) }()
 	a.setHubCookie(w, r, id, evidence)
+	a.runSSEHub(ctx, c, sse, initial)
+}
+
+func (a *Application) admitSSEHubRequest(w http.ResponseWriter, r *http.Request, initial *streaming.SSEControl) bool {
+	if initial == nil && !a.hubOriginAllowed(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return false
+	}
+	a.expireHubCookies(w, r)
+	if r.Method == "HEAD" {
+		w.WriteHeader(http.StatusOK)
+		return false
+	}
+	return true
+}
+
+func (a *Application) newSSEHubConnection(r *http.Request, ctx context.Context, cancel context.CancelFunc, id string, owner streaming.ConnectionOwner, sse *streaming.SSEWriter) (*hubConnection, error) {
+	subscriptions, err := streaming.NewSubscriptions(ctx, streaming.SubscriptionOptions{MaxIDs: a.options.Observable.MaxQueryIDs, MaxOperations: a.options.Observable.MaxSubscriptions})
+	if err != nil {
+		return nil, err
+	}
+	principal, _ := identity.PrincipalFrom(r.Context())
+	c := &hubConnection{frameOverhead: 8, id: id, peer: actualPeer(r), anonymous: !principal.IsAuthenticated(), owner: owner, ctx: ctx, cancel: cancel, subscriptions: subscriptions, workers: map[*streaming.Operation]*hubWorker{}, joinGate: make(chan struct{}, 1), connected: make(chan struct{})}
+	c.writer, err = streaming.NewWriter(ctx, streaming.WriterOptions{
+		MaxJobs: a.options.Observable.MaxOutboundJobs, MaxFrameBytes: a.options.HTTP.MaxResponseBytes,
+		MaxQueuedBytes: a.options.Observable.MaxQueuedBytes, Application: a.hubs.budget, Owners: subscriptions,
+		KeepAliveInterval: a.options.Observable.KeepAliveInterval,
+		KeepAlive: func(ctx context.Context) error {
+			return a.writeSSEHubKeepAlive(ctx, c, sse)
+		},
+	}, sse.Write)
+	return c, err
+}
+
+func (a *Application) writeSSEHubKeepAlive(ctx context.Context, c *hubConnection, sse *streaming.SSEWriter) error {
+	select {
+	case <-c.connected:
+	default:
+		return nil
+	}
+	timestamp := a.options.Clock().UnixMilli()
+	body, err := encode(ctx, streaming.Message{Type: "Ping", Timestamp: &timestamp})
+	if err != nil {
+		return err
+	}
+	if int64(len(body))+8 > a.options.HTTP.MaxResponseBytes {
+		return streaming.ErrFrameCapacity
+	}
+	return sse.Write(ctx, body)
+}
+
+func (a *Application) cleanupSSEHub(ctx context.Context, c *hubConnection) {
+	cleanup, stop, err := boundary.CleanupContext(ctx, a.options.Observable.CloseGrace)
+	if err == nil {
+		defer stop()
+		err = a.closeHub(cleanup, c)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		a.hostFailure(ctx, "observable hub cleanup failed", err)
+	}
+	// ResponseWriter must not outlive ServeHTTP, even if cleanup times out.
+	// Actual writes have deadlines; Shutdown can still return its own timeout.
+	<-c.writer.Done()
+}
+
+func (a *Application) runSSEHub(ctx context.Context, c *hubConnection, sse *streaming.SSEWriter, initial *streaming.SSEControl) {
 	if err := sse.Start(); err != nil {
 		_ = c.writer.Close(ctx)
 		return
@@ -105,10 +127,9 @@ func (a *Application) hubSSEEndpoint(w http.ResponseWriter, r *http.Request) {
 			a.hostFailure(ctx, "observable hub writer failed", err)
 		}
 	}()
-	if err := a.sendHub(c, nil, streaming.Message{Type: "Connected", Payload: id, KeepAliveIntervalMs: a.options.Observable.KeepAliveInterval.Milliseconds(), SupportsSubscriptionRevisions: true}, false); err != nil {
+	if err := a.connectSSEHub(c, initial); err != nil {
 		return
 	}
-	close(c.connected)
 	select {
 	case <-ctx.Done():
 	case <-c.writer.Done():
@@ -135,28 +156,17 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		return
 	}
 	a.expireHubCookies(w, r)
-	// The ingress may already have read the body once (after the origin check); never read it twice.
-	read, cached := r.Context().Value(hubBodyKey{}).(hubBody)
-	if !cached {
-		read.data, read.status, read.err = httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
-	}
-	body, status, err := read.data, read.status, read.err
-	if err != nil {
-		w.WriteHeader(status)
+	read := a.readHubControlBody(w, r)
+	if read.err != nil {
+		w.WriteHeader(read.status)
 		return
 	}
+	body := read.data
 	if subscribe {
-		routing, err := streaming.PeekSubscribeRouting(body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		var admitted bool
+		body, admitted = a.admitSSESubscribeControl(w, r, body)
+		if !admitted {
 			return
-		}
-		registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(routing.QueryName))
-		if known && registration.RequiresCallerIdentity() {
-			if a.refuseHubCallerIdentity(w, r, registration, routing, body) {
-				return
-			}
-			body = registration.StripCallerIdentityJSON(body, "request", "arguments")
 		}
 	}
 	control, err := streaming.ParseSSEControl(body, subscribe)
@@ -164,13 +174,8 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	owner, _, err := a.hubOwner(r, control.ConnectionID, false)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	c := a.resolveHub(control.ConnectionID, owner)
-	if c == nil || c.websocket {
+	c := a.resolveSSEHub(r, control.ConnectionID)
+	if c == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -178,16 +183,52 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		w.WriteHeader(hubControlStatus(c.subscriptions.Unsubscribe(control.QueryID, control.Revision)))
 		return
 	}
-	operation, replaced, worker, err := a.reserveHub(c, control)
-	if err != nil || operation == nil {
+	a.writeSSESubscribeStatus(w, r, c, control)
+}
+
+func (a *Application) readHubControlBody(w http.ResponseWriter, r *http.Request) hubBody {
+	// The ingress may already have read the body once (after the origin check); never read it twice.
+	read, cached := r.Context().Value(hubBodyKey{}).(hubBody)
+	if !cached {
+		read.data, read.status, read.err = httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
+	}
+	return read
+}
+
+func (a *Application) admitSSESubscribeControl(w http.ResponseWriter, r *http.Request, body []byte) ([]byte, bool) {
+	routing, err := streaming.PeekSubscribeRouting(body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return nil, false
+	}
+	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(routing.QueryName))
+	if !known || !registration.RequiresCallerIdentity() {
+		return body, true
+	}
+	if a.refuseHubCallerIdentity(w, r, registration, routing, body) {
+		return nil, false
+	}
+	return registration.StripCallerIdentityJSON(body, "request", "arguments"), true
+}
+
+func (a *Application) resolveSSEHub(r *http.Request, connectionID string) *hubConnection {
+	owner, _, err := a.hubOwner(r, connectionID, false)
+	if err != nil {
+		return nil
+	}
+	c := a.resolveHub(connectionID, owner)
+	if c == nil || c.websocket {
+		return nil
+	}
+	return c
+}
+
+func (a *Application) writeSSESubscribeStatus(w http.ResponseWriter, r *http.Request, c *hubConnection, control streaming.SSEControl) {
+	admitted, err := a.startSSESubscription(c, control, r.Context())
+	if err != nil || admitted == nil {
 		w.WriteHeader(hubControlStatus(err))
 		return
 	}
-	ctx := hubSubscriptionContext(operation.Context(), r.Context(), UILanguage(c.ctx))
-	admitted := make(chan int, 1)
-	// The GET connection retains and joins the worker. POST cancellation affects
-	// only waiting for admission; it never lends its resources to the worker.
-	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, admitted)
 	select {
 	case status := <-admitted:
 		w.WriteHeader(status)
@@ -195,23 +236,21 @@ func (a *Application) hubSSEControl(w http.ResponseWriter, r *http.Request, subs
 		return
 	}
 }
+
+func (a *Application) startSSESubscription(c *hubConnection, control streaming.SSEControl, request context.Context) (<-chan int, error) {
+	operation, replaced, worker, err := a.reserveHub(c, control)
+	if err != nil || operation == nil {
+		return nil, err
+	}
+	ctx := hubSubscriptionContext(operation.Context(), request, UILanguage(c.ctx))
+	// The GET connection retains and joins the worker. Only POST waits for
+	// admission, so the worker must be able to send even without a reader.
+	admitted := make(chan int, 1)
+	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, admitted)
+	return admitted, nil
+}
 func hubRequest(input streaming.SubscriptionRequest) (queries.Request, queries.TransferMode, error) {
-	var parameters queries.Parameters
-	if input.PageSize != nil {
-		parameters.Paging = queries.Paging{Size: queries.PageSize(*input.PageSize), IsPaged: true}
-		if input.Page != nil {
-			parameters.Paging.Page = queries.PageNumber(*input.Page)
-		}
-	}
-	// The hub differs from QUERY: both sorting fields must be supplied, and
-	// every non-desc textual direction selects ascending in the reference.
-	if input.SortBy != nil && *input.SortBy != "" && input.SortDirection != nil && *input.SortDirection != "" {
-		direction := queries.Ascending
-		if strings.EqualFold(*input.SortDirection, "desc") {
-			direction = queries.Descending
-		}
-		parameters.Sorting = queries.Sorting{Field: queries.SortField(*input.SortBy), Direction: direction}
-	}
+	parameters := queries.Parameters{Paging: hubPaging(input), Sorting: hubSorting(input)}
 	mode := queries.Legacy
 	if input.TransferMode != nil {
 		switch strings.ToLower(*input.TransferMode) {
@@ -224,56 +263,43 @@ func hubRequest(input streaming.SubscriptionRequest) (queries.Request, queries.T
 	request, err := queries.ReadHub(input.Arguments, parameters)
 	return request, mode, err
 }
+
+func hubPaging(input streaming.SubscriptionRequest) queries.Paging {
+	if input.PageSize == nil {
+		return queries.Paging{}
+	}
+	paging := queries.Paging{Size: queries.PageSize(*input.PageSize), IsPaged: true}
+	if input.Page != nil {
+		paging.Page = queries.PageNumber(*input.Page)
+	}
+	return paging
+}
+
+func hubSorting(input streaming.SubscriptionRequest) queries.Sorting {
+	// The hub differs from QUERY: both sorting fields must be supplied, and
+	// every non-desc textual direction selects ascending in the reference.
+	if input.SortBy == nil || *input.SortBy == "" {
+		return queries.Sorting{}
+	}
+	if input.SortDirection == nil || *input.SortDirection == "" {
+		return queries.Sorting{}
+	}
+	direction := queries.Ascending
+	if strings.EqualFold(*input.SortDirection, "desc") {
+		direction = queries.Descending
+	}
+	return queries.Sorting{Field: queries.SortField(*input.SortBy), Direction: direction}
+}
+
 func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *streaming.Operation, worker *hubWorker, ctx context.Context, input streaming.SubscriptionRequest, admitted chan<- int) {
 	opening := true
 	defer func() {
 		if opening {
 			a.hubOpeningFinished(c)
 		}
-		var cleanupErr error
-		if worker.observation != nil {
-			cleanup, cancel, err := boundary.CleanupContext(ctx, a.options.Observable.CloseGrace)
-			if err == nil {
-				cleanupErr = worker.observation.Close(cleanup)
-				cancel()
-			} else {
-				cleanupErr = err
-			}
-		}
-		if cleanupErr != nil {
-			a.hostFailure(ctx, "observable hub subscription cleanup failed", cleanupErr)
-		}
-		joined := joinedHubCleanup(cleanupErr)
-		if worker.cleanupJoined != nil {
-			select {
-			case <-worker.cleanupJoined:
-			default:
-				joined = false
-			}
-		}
-		close(worker.done)
-		if joined {
-			a.hubJoined(c, operation)
-		}
+		a.finishHubSubscription(ctx, c, operation, worker)
 	}()
-	// Cookie names can reveal an ID before Connected is flushed. Early controls
-	// may reserve bounded state, but source activation waits for its acknowledgement.
-	select {
-	case <-c.connected:
-	case <-ctx.Done():
-		admitted <- http.StatusOK
-		return
-	}
-	// Legacy frames already in flight cannot be retracted. Fence before invoking
-	// the successor source so no old legacy frame trails its initial snapshot.
-	if replaced != nil && replaced.Revision() == nil {
-		if err := c.writer.Fence(operation.Context()); err != nil {
-			admitted <- http.StatusOK
-			return
-		}
-	}
-	if !c.subscriptions.Owns(operation) {
-		admitted <- http.StatusOK
+	if !awaitHubSubscription(ctx, c, operation, replaced, admitted) {
 		return
 	}
 	// Defence in depth: the control request already refused an unidentified caller with 403.
@@ -301,21 +327,85 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 	a.hubOpeningFinished(c)
 	opening = false
 	if worker.observation == nil {
-		if !admission.Details().Authorized {
-			admitted <- http.StatusUnauthorized
-			_ = a.sendHub(c, operation, streaming.Message{Type: "Unauthorized"}, true)
-		} else {
-			status := hubControlStatus(err)
-			if status == http.StatusInternalServerError {
-				status = http.StatusOK
-			}
-			admitted <- status
-			_ = a.sendHub(c, operation, streaming.Message{Type: "Error", Payload: "Unable to open observable query."}, true)
-		}
+		a.rejectHubSubscription(c, operation, admitted, admission, err)
 		return
 	}
 	admitted <- http.StatusOK
-	err = worker.observation.Run(ctx, queries.ObservationOptions{TransferMode: mode, MaxBaselineBytes: a.options.HTTP.MaxResponseBytes, ReserveBaseline: c.writer.ReserveBaseline}, func(result queries.Result[any]) error {
+	a.runHubObservation(ctx, c, operation, worker.observation, mode)
+}
+
+func awaitHubSubscription(ctx context.Context, c *hubConnection, operation, replaced *streaming.Operation, admitted chan<- int) bool {
+	// Cookie names can reveal an ID before Connected is flushed. Early controls
+	// may reserve bounded state, but source activation waits for its acknowledgement.
+	select {
+	case <-c.connected:
+	case <-ctx.Done():
+		admitted <- http.StatusOK
+		return false
+	}
+	// Legacy frames already in flight cannot be retracted. Fence before invoking
+	// the successor source so no old legacy frame trails its initial snapshot.
+	if replaced != nil && replaced.Revision() == nil {
+		if err := c.writer.Fence(operation.Context()); err != nil {
+			admitted <- http.StatusOK
+			return false
+		}
+	}
+	if !c.subscriptions.Owns(operation) {
+		admitted <- http.StatusOK
+		return false
+	}
+	return true
+}
+
+func (a *Application) rejectHubSubscription(c *hubConnection, operation *streaming.Operation, admitted chan<- int, admission queries.Result[any], err error) {
+	if !admission.Details().Authorized {
+		admitted <- http.StatusUnauthorized
+		_ = a.sendHub(c, operation, streaming.Message{Type: "Unauthorized"}, true)
+		return
+	}
+	status := hubControlStatus(err)
+	if status == http.StatusInternalServerError {
+		status = http.StatusOK
+	}
+	admitted <- status
+	_ = a.sendHub(c, operation, streaming.Message{Type: "Error", Payload: "Unable to open observable query."}, true)
+}
+
+func (a *Application) closeHubObservation(ctx context.Context, worker *hubWorker) error {
+	if worker.observation == nil {
+		return nil
+	}
+	cleanup, cancel, err := boundary.CleanupContext(ctx, a.options.Observable.CloseGrace)
+	if err != nil {
+		return err
+	}
+	err = worker.observation.Close(cleanup)
+	cancel()
+	return err
+}
+
+func (a *Application) finishHubSubscription(ctx context.Context, c *hubConnection, operation *streaming.Operation, worker *hubWorker) {
+	cleanupErr := a.closeHubObservation(ctx, worker)
+	if cleanupErr != nil {
+		a.hostFailure(ctx, "observable hub subscription cleanup failed", cleanupErr)
+	}
+	joined := joinedHubCleanup(cleanupErr)
+	if worker.cleanupJoined != nil {
+		select {
+		case <-worker.cleanupJoined:
+		default:
+			joined = false
+		}
+	}
+	close(worker.done)
+	if joined {
+		a.hubJoined(c, operation)
+	}
+}
+
+func (a *Application) runHubObservation(ctx context.Context, c *hubConnection, operation *streaming.Operation, observation *queries.Observation, mode queries.TransferMode) {
+	err := observation.Run(ctx, queries.ObservationOptions{TransferMode: mode, MaxBaselineBytes: a.options.HTTP.MaxResponseBytes, ReserveBaseline: c.writer.ReserveBaseline}, func(result queries.Result[any]) error {
 		if !result.Details().Authorized {
 			return a.sendHub(c, operation, streaming.Message{Type: "Unauthorized"}, true)
 		}
@@ -324,10 +414,15 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 		}
 		return a.sendHub(c, operation, streaming.Message{Type: "QueryResult", Payload: result}, false)
 	})
-	if err != nil && ctx.Err() == nil && !errors.Is(err, streaming.ErrObsolete) && !errors.Is(err, streaming.ErrWriterClosed) {
+	if shouldReportHubObservationFailure(ctx, err) {
 		a.hostFailure(ctx, "observable hub subscription failed", err)
 	}
 }
+
+func shouldReportHubObservationFailure(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && !errors.Is(err, streaming.ErrObsolete) && !errors.Is(err, streaming.ErrWriterClosed)
+}
+
 func (a *Application) sendHub(c *hubConnection, operation *streaming.Operation, message streaming.Message, terminal bool) error {
 	ctx := c.ctx
 	if operation != nil {
@@ -336,22 +431,26 @@ func (a *Application) sendHub(c *hubConnection, operation *streaming.Operation, 
 	}
 	body, err := encode(ctx, message)
 	if err != nil || int64(len(body))+c.frameOverhead > a.options.HTTP.MaxResponseBytes {
-		if err == nil {
-			err = streaming.ErrFrameCapacity
-		}
-		if operation != nil {
-			fallback, fallbackErr := encode(ctx, streaming.Message{Type: "Error", QueryID: operation.QueryID(), Revision: operation.Revision(), Payload: "Unable to deliver observable query result."})
-			if fallbackErr == nil && int64(len(fallback))+c.frameOverhead <= a.options.HTTP.MaxResponseBytes {
-				fallbackErr = c.writer.DeliverTerminal(ctx, fallback, operation)
-			}
-			return errors.Join(err, fallbackErr)
-		}
-		return err
+		return a.sendHubFallback(ctx, c, operation, err)
 	}
 	if terminal {
 		return c.writer.DeliverTerminal(ctx, body, operation)
 	}
 	return c.writer.Deliver(ctx, body, operation)
+}
+
+func (a *Application) sendHubFallback(ctx context.Context, c *hubConnection, operation *streaming.Operation, err error) error {
+	if err == nil {
+		err = streaming.ErrFrameCapacity
+	}
+	if operation == nil {
+		return err
+	}
+	fallback, fallbackErr := encode(ctx, streaming.Message{Type: "Error", QueryID: operation.QueryID(), Revision: operation.Revision(), Payload: "Unable to deliver observable query result."})
+	if fallbackErr == nil && int64(len(fallback))+c.frameOverhead <= a.options.HTTP.MaxResponseBytes {
+		fallbackErr = c.writer.DeliverTerminal(ctx, fallback, operation)
+	}
+	return errors.Join(err, fallbackErr)
 }
 
 // hubBody is a hub control body the ingress already read, with the status ReadBody gave it.
@@ -392,12 +491,8 @@ func (a *Application) refuseHubCallerIdentity(w http.ResponseWriter, r *http.Req
 	if peek.ConnectionID == "" || peek.QueryID == "" {
 		return false
 	}
-	owner, _, err := a.hubOwner(r, peek.ConnectionID, false)
-	if err != nil {
-		return false
-	}
-	c := a.resolveHub(peek.ConnectionID, owner)
-	if c == nil || c.websocket || registration.CallerIdentityAvailable(hubSubscriptionContext(c.ctx, r.Context(), "")) {
+	c := a.resolveSSEHub(r, peek.ConnectionID)
+	if c == nil || registration.CallerIdentityAvailable(hubSubscriptionContext(c.ctx, r.Context(), "")) {
 		return false
 	}
 	_ = a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID, Revision: hubPeekRevision(body)}, false)

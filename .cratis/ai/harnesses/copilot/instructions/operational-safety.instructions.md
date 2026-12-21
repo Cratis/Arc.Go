@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/ai/rules/operational-safety.*"
 paths:
   - "**/.cratis/ai/rules/operational-safety.*"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/operational-safety.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

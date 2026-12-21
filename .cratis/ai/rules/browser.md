@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/ai/rules/browser.*"
 paths:
   - "**/.cratis/ai/rules/browser.*"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/browser.md -->
 

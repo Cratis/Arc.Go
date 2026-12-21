@@ -11,9 +11,9 @@ ordinary read-model struct, with unnamed value-receiver methods standing in for
 C# static methods. You can also use explicitly owned top-level functions.
 
 Start with a snapshot, or register an [observable source](observable-queries.md)
-when you need live results. HTTP hosting supports both; handwritten registration
-remains the observable authoring path while generated observable adapters await
-their separate tools lane. Source directives do not register queries at runtime.
+when you need live results. HTTP hosting supports both. You can write the observable registration by hand or
+let the [generation tools](../generation/index.md) emit adapters for declared
+observable sources. Source directives do not register queries at runtime.
 No database or dependency-injection container is required.
 
 ## Return a first snapshot

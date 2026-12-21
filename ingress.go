@@ -53,44 +53,54 @@ func (a *Application) serveIngress(w http.ResponseWriter, r *http.Request, obser
 	w.Header().Set(a.options.HTTP.CorrelationHeader, id.String())
 	a.prepareHeaders(w, r)
 	ctx := correlation.WithID(r.Context(), id)
-	var received time.Time
-	if err := boundary.Call(ctx, func(context.Context) error { received = a.options.Clock(); return nil }); err != nil {
+	ctx, err = a.requestReceipt(ctx)
+	if err != nil {
 		w.WriteHeader(500)
 		return
 	}
-	ctx = execution.WithReceivedAt(context.WithValue(ctx, httpReceiptKey{}, received), received)
 	work, release, err := a.admit(ctx)
 	if err != nil {
 		w.WriteHeader(503)
 		return
 	}
 	defer release()
-	ctx = work
-	r = r.WithContext(ctx)
-	defer func() {
-		if value := recover(); value != nil {
-			if err, ok := value.(error); ok && errors.Is(err, http.ErrAbortHandler) {
-				panic(http.ErrAbortHandler)
-			}
-			err := &execution.PanicError{Value: value, Stack: debug.Stack()}
-			if observed.status != 0 || observed.hijacked {
-				a.hostFailure(ctx, "HTTP ingress panicked after publication", err)
-				return
-			}
-			e, matched := a.routeTable[r.URL.Path][r.Method]
-			if !matched {
-				e = metadata.Endpoint{Identity: "/.cratis/raw"}
-			}
-			w.Header().Del("Content-Length")
-			w.Header().Del("Content-Type")
-			a.ingressFailure(w, r, e, err, 500)
-		}
-	}()
+	r = r.WithContext(work)
+	defer a.recoverIngressPanic(w, r, observed)
 	if !canonicalPath(r) {
 		w.WriteHeader(400)
 		return
 	}
 	a.requestHandler.ServeHTTP(w, r)
+}
+
+func (a *Application) requestReceipt(ctx context.Context) (context.Context, error) {
+	var received time.Time
+	if err := boundary.Call(ctx, func(context.Context) error { received = a.options.Clock(); return nil }); err != nil {
+		return nil, err
+	}
+	return execution.WithReceivedAt(context.WithValue(ctx, httpReceiptKey{}, received), received), nil
+}
+
+func (a *Application) recoverIngressPanic(w http.ResponseWriter, r *http.Request, observed *responseWriter) {
+	value := recover()
+	if value == nil {
+		return
+	}
+	if err, ok := value.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		panic(http.ErrAbortHandler)
+	}
+	err := &execution.PanicError{Value: value, Stack: debug.Stack()}
+	if observed.status != 0 || observed.hijacked {
+		a.hostFailure(r.Context(), "HTTP ingress panicked after publication", err)
+		return
+	}
+	e, matched := a.routeTable[r.URL.Path][r.Method]
+	if !matched {
+		e = metadata.Endpoint{Identity: "/.cratis/raw"}
+	}
+	w.Header().Del("Content-Length")
+	w.Header().Del("Content-Type")
+	a.ingressFailure(w, r, e, err, 500)
 }
 
 type httpReceiptKey struct{}
@@ -112,44 +122,44 @@ func httpPipelineContext(ctx context.Context) context.Context {
 }
 
 func (a *Application) prepareHeaders(w http.ResponseWriter, r *http.Request) {
-	methods := a.routeTable[r.URL.Path]
-	e, matched := methods[r.Method]
-	if matched && r.Method == "QUERY" {
+	e, matched := a.routeTable[r.URL.Path][r.Method]
+	if !matched {
+		return
+	}
+	if r.Method == "QUERY" {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	if matched && (strings.HasPrefix(e.Identity, "/.cratis/") || e.Path == queryHealthPath || (a.availability != nil && e.Path == availability.Path)) {
-		privateCache(w)
-		if e.Path == "/.cratis/me" {
-			expireLegacyCookie(w, r)
-		}
+	if !a.privateIngressEndpoint(e) {
+		return
+	}
+	privateCache(w)
+	if e.Path == "/.cratis/me" {
+		expireLegacyCookie(w, r)
 	}
 }
+
+func (a *Application) privateIngressEndpoint(e metadata.Endpoint) bool {
+	switch {
+	case strings.HasPrefix(e.Identity, "/.cratis/"), e.Path == queryHealthPath:
+		return true
+	default:
+		return a.availability != nil && e.Path == availability.Path
+	}
+}
+
 func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	methods, known := a.routeTable[r.URL.Path]
-	e, matched := methods[r.Method]
-	if known && !matched {
+	e, authenticate := a.ingressEndpoint(r)
+	if !authenticate {
 		a.handler.ServeHTTP(w, r)
 		return
 	}
-	// Unknown-route outcomes are not authentication challenges.
-	if !known {
-		if reservedPath(r.URL.Path) {
-			a.handler.ServeHTTP(w, r)
-			return
-		}
-		if _, pattern := a.rawMux.Handler(r); pattern == "" {
-			a.handler.ServeHTTP(w, r)
-			return
-		}
-		e = metadata.Endpoint{Identity: "/.cratis/raw"}
+	r, initial, status := a.admitInitialSSESubscription(r)
+	if status != 0 {
+		w.WriteHeader(status)
+		return
 	}
-	var result authentication.Result
-	err := boundary.Call(ctx, func(ctx context.Context) error {
-		var err error
-		result, err = a.authentication.Authenticate(ctx, r)
-		return err
-	})
+	ctx := r.Context()
+	result, err := a.authenticateIngress(ctx, r)
 	if err != nil {
 		a.ingressFailure(w, r, e, err, 500)
 		return
@@ -159,52 +169,29 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		return
 	}
 	principal, _ := result.Principal()
-	ctx = identity.WithPrincipal(ctx, principal)
-	// A caller-identity query refuses an unidentified caller first: before tenant selection,
-	// rehearsal admission, availability and authorization. Other queries are unaffected.
-	if known && matched && e.Method != "POST" && !strings.HasPrefix(e.Identity, "/.cratis/") {
-		if registration, ok := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity)); ok && !registration.CallerIdentityAvailable(ctx) {
-			a.publish(w, r.WithContext(ctx), http.StatusForbidden, queries.Unauthorized[any](correlation.FromContext(ctx), "caller identity required"))
+	r, status = initial.admit(r.WithContext(identity.WithPrincipal(ctx, principal)))
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	if a.refuseDirectCallerIdentity(w, r, e) {
+		return
+	}
+	a.dispatchAuthenticated(w, r, e)
+}
+
+func (a *Application) dispatchAuthenticated(w http.ResponseWriter, r *http.Request, e metadata.Endpoint) {
+	ctx := r.Context()
+	if e.Path == hubSSEPath+"/subscribe" {
+		var handled bool
+		ctx, handled = a.admitHubSubscribeIngress(w, r)
+		if handled {
 			return
 		}
 	}
-	// A hub subscription naming a caller-identity query is gated the same way: the control handler
-	// answers an unidentified caller before tenant selection and rehearsal admission.
-	hubMalformed, hubRefused := false, false
-	if known && matched && e.Path == hubSSEPath+"/subscribe" {
-		ctx, hubMalformed, hubRefused = a.hubSubscribeGate(w, r, ctx)
-	}
-	if hubMalformed {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if hubRefused {
-		// The connection owner includes the tenant, so resolve it for ownership only; a tenant that
-		// cannot be resolved cannot own a connection and is refused as unidentified, not as a 400.
-		var tenant tenancy.ID
-		if tenantErr := boundary.Call(ctx, func(ctx context.Context) error {
-			var err error
-			tenant, err = a.options.TenantResolver.Resolve(ctx, r.WithContext(ctx))
-			return err
-		}); tenantErr != nil {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		a.handler.ServeHTTP(w, r.WithContext(tenancy.WithTenant(ctx, tenant)))
-		return
-	}
-	var tenant tenancy.ID
-	err = boundary.Call(ctx, func(ctx context.Context) error {
-		var err error
-		tenant, err = a.options.TenantResolver.Resolve(ctx, r.WithContext(ctx))
-		return err
-	})
+	tenant, err := a.resolveIngressTenant(ctx, r)
 	if err != nil {
-		status := 500
-		if errors.Is(err, tenancy.ErrInvalidID) || errors.Is(err, tenancy.ErrAmbiguousSelection) || errors.Is(err, tenancy.ErrUnsupportedHost) {
-			status = 400
-		}
-		a.ingressFailure(w, r, e, err, status)
+		a.ingressFailure(w, r, e, err, ingressTenantStatus(err))
 		return
 	}
 	ctx = tenancy.WithTenant(ctx, tenant)
@@ -218,6 +205,66 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 	}
 	a.handler.ServeHTTP(w, r.WithContext(ctx))
 }
+
+// Direct caller-identity queries refuse unidentified callers before tenant selection,
+// rehearsal admission, availability and authorization. Other endpoints are unaffected.
+func (a *Application) refuseDirectCallerIdentity(w http.ResponseWriter, r *http.Request, e metadata.Endpoint) bool {
+	if e.Method == http.MethodPost || strings.HasPrefix(e.Identity, "/.cratis/") {
+		return false
+	}
+	registration, ok := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
+	if !ok || registration.CallerIdentityAvailable(r.Context()) {
+		return false
+	}
+	a.publish(w, r, http.StatusForbidden, queries.Unauthorized[any](correlation.FromContext(r.Context()), "caller identity required"))
+	return true
+}
+
+func (a *Application) ingressEndpoint(r *http.Request) (metadata.Endpoint, bool) {
+	methods, known := a.routeTable[r.URL.Path]
+	if known {
+		e, matched := methods[r.Method]
+		return e, matched
+	}
+	// Unknown-route outcomes are not authentication challenges.
+	if reservedPath(r.URL.Path) {
+		return metadata.Endpoint{}, false
+	}
+	if _, pattern := a.rawMux.Handler(r); pattern == "" {
+		return metadata.Endpoint{}, false
+	}
+	return metadata.Endpoint{Identity: "/.cratis/raw"}, true
+}
+
+func (a *Application) authenticateIngress(ctx context.Context, r *http.Request) (authentication.Result, error) {
+	var result authentication.Result
+	err := boundary.Call(ctx, func(ctx context.Context) error {
+		var err error
+		result, err = a.authentication.Authenticate(ctx, r)
+		return err
+	})
+	return result, err
+}
+
+func (a *Application) resolveIngressTenant(ctx context.Context, r *http.Request) (tenancy.ID, error) {
+	var tenant tenancy.ID
+	err := boundary.Call(ctx, func(ctx context.Context) error {
+		var err error
+		tenant, err = a.options.TenantResolver.Resolve(ctx, r.WithContext(ctx))
+		return err
+	})
+	return tenant, err
+}
+
+func ingressTenantStatus(err error) int {
+	switch {
+	case errors.Is(err, tenancy.ErrInvalidID), errors.Is(err, tenancy.ErrAmbiguousSelection), errors.Is(err, tenancy.ErrUnsupportedHost):
+		return 400
+	default:
+		return 500
+	}
+}
+
 func (a *Application) ingressFailure(w http.ResponseWriter, r *http.Request, e metadata.Endpoint, err error, status int) {
 	if err != nil {
 		level := slog.LevelError
@@ -232,25 +279,31 @@ func (a *Application) ingressFailure(w http.ResponseWriter, r *http.Request, e m
 	}
 	id := correlation.FromContext(r.Context())
 	if e.Method == "POST" {
-		if status == 401 {
-			a.publish(w, r, status, commands.Unauthorized(id, ""))
-			return
-		}
-		if status == 400 {
-			a.publish(w, r, status, commands.InvalidBody(id))
-			return
-		}
-		a.publish(w, r, status, commands.FromError[any](id, err))
+		a.publish(w, r, status, commandIngressFailure(id, err, status))
 		return
 	}
+	a.publish(w, r, status, queryIngressFailure(id, err, status))
+}
+
+func commandIngressFailure(id correlation.ID, err error, status int) any {
+	switch status {
+	case 401:
+		return commands.Unauthorized(id, "")
+	case 400:
+		return commands.InvalidBody(id)
+	default:
+		return commands.FromError[any](id, err)
+	}
+}
+
+func queryIngressFailure(id correlation.ID, err error, status int) queries.Result[any] {
 	if status == 401 {
-		a.publish(w, r, status, queries.Unauthorized[any](id, ""))
-		return
+		return queries.Unauthorized[any](id, "")
 	}
 	if status == 400 {
 		err = &ingressReadError{ReadError: &queries.ReadError{Malformed: true, Cause: err}}
 	}
-	a.publish(w, r, status, queries.FromError[any](id, err))
+	return queries.FromError[any](id, err)
 }
 
 // ingressReadError classifies invalid tenant selection as caller validation.
@@ -263,24 +316,33 @@ func (e *ingressReadError) ValidationResults() []validation.Result {
 
 func (a *Application) publish(w http.ResponseWriter, r *http.Request, status int, value any) {
 	httpDiagnosticResult(r.Context(), value)
-	body, err := encode(r.Context(), value)
-	if err != nil || int64(len(body)) > a.options.HTTP.MaxResponseBytes {
-		value, status = publicationFailure(value)
-		body, err = encode(r.Context(), value)
-		if err != nil || value == nil || int64(len(body)) > a.options.HTTP.MaxResponseBytes {
-			w.WriteHeader(500)
-			return
-		}
+	body, status, ok := a.encodePublication(r.Context(), value, status)
+	if !ok {
+		w.WriteHeader(500)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	if r.Method != "HEAD" {
-		if _, err := w.Write(body); err != nil && a.options.Logger != nil {
-			a.options.Logger.DebugContext(r.Context(), "HTTP publication interrupted", "method", r.Method, "correlationId", correlation.FromContext(r.Context()))
-		}
+	if r.Method == "HEAD" {
+		return
+	}
+	if _, err := w.Write(body); err != nil && a.options.Logger != nil {
+		a.options.Logger.DebugContext(r.Context(), "HTTP publication interrupted", "method", r.Method, "correlationId", correlation.FromContext(r.Context()))
 	}
 }
+
+func (a *Application) encodePublication(ctx context.Context, value any, status int) ([]byte, int, bool) {
+	body, err := encode(ctx, value)
+	if err == nil && int64(len(body)) <= a.options.HTTP.MaxResponseBytes {
+		return body, status, true
+	}
+	value, status = publicationFailure(value)
+	body, err = encode(ctx, value)
+	ok := err == nil && value != nil && int64(len(body)) <= a.options.HTTP.MaxResponseBytes
+	return body, status, ok
+}
+
 func privateCache(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store, private")
 	mergeVary(w.Header(), "Cookie")
@@ -304,7 +366,8 @@ func mergeVary(headers http.Header, name string) {
 // cookies, based on the request Host. Forwarded HTTPS only tightens this policy;
 // forwarded HTTP is never trusted to relax transport security.
 func plainHTTPLocalhost(r *http.Request) bool {
-	if r.TLS != nil || (r.URL.Scheme != "" && r.URL.Scheme != "http") || forwardedHTTPS(r) {
+	switch {
+	case r.TLS != nil, r.URL.Scheme != "" && r.URL.Scheme != "http", forwardedHTTPS(r):
 		return false
 	}
 	host := r.Host
@@ -318,20 +381,37 @@ func plainHTTPLocalhost(r *http.Request) bool {
 // forwardedHTTPS is a tightening-only signal, not a proxy trust boundary.
 func forwardedHTTPS(r *http.Request) bool {
 	for _, header := range r.Header.Values("X-Forwarded-Proto") {
-		for _, proto := range strings.Split(header, ",") {
-			if strings.EqualFold(strings.TrimSpace(proto), "https") {
-				return true
-			}
+		if forwardedProtoHTTPS(header) {
+			return true
 		}
 	}
 	for _, header := range r.Header.Values("Forwarded") {
 		for _, element := range strings.Split(header, ",") {
-			for _, parameter := range strings.Split(element, ";") {
-				key, value, ok := strings.Cut(parameter, "=")
-				if ok && strings.EqualFold(strings.TrimSpace(key), "proto") && strings.EqualFold(strings.Trim(strings.TrimSpace(value), "\""), "https") {
-					return true
-				}
+			if forwardedElementHTTPS(element) {
+				return true
 			}
+		}
+	}
+	return false
+}
+
+func forwardedProtoHTTPS(header string) bool {
+	for _, proto := range strings.Split(header, ",") {
+		if strings.EqualFold(strings.TrimSpace(proto), "https") {
+			return true
+		}
+	}
+	return false
+}
+
+func forwardedElementHTTPS(element string) bool {
+	for _, parameter := range strings.Split(element, ";") {
+		key, value, ok := strings.Cut(parameter, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "proto") {
+			continue
+		}
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(value), "\""), "https") {
+			return true
 		}
 	}
 	return false
@@ -347,6 +427,26 @@ func expireLegacyCookie(w http.ResponseWriter, r *http.Request) {
 // After the origin check it reads the body once through the shared reader, keeping its status, and
 // hands the bytes to the control handler in the returned context. It reports whether the control is
 // ambiguous (rejected 400) or names a caller-identity query the caller cannot be identified for.
+func (a *Application) admitHubSubscribeIngress(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	ctx, malformed, refused := a.hubSubscribeGate(w, r, r.Context())
+	if malformed {
+		w.WriteHeader(http.StatusBadRequest)
+		return ctx, true
+	}
+	if !refused {
+		return ctx, false
+	}
+	// Resolve the tenant for ownership only, not as an admission gate. If it cannot
+	// be resolved, no connection is owned and the unidentified caller still gets 403.
+	tenant, err := a.resolveIngressTenant(ctx, r)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return ctx, true
+	}
+	a.handler.ServeHTTP(w, r.WithContext(tenancy.WithTenant(ctx, tenant)))
+	return ctx, true
+}
+
 func (a *Application) hubSubscribeGate(w http.ResponseWriter, r *http.Request, ctx context.Context) (context.Context, bool, bool) {
 	if !a.hubOriginAllowed(r) {
 		return ctx, false, false // the control handler refuses it, before it reads anything

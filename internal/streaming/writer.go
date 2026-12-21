@@ -6,7 +6,6 @@ package streaming
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -77,9 +76,32 @@ type Writer struct {
 // NewWriter validates copied limits. Zero limits select 64 jobs, a 16 MiB frame,
 // and 32 MiB retained connection bytes (including its in-flight write).
 func NewWriter(ctx context.Context, options WriterOptions, write WriteFrame) (*Writer, error) {
-	if ctx == nil || write == nil || options.MaxJobs < 0 || options.MaxFrameBytes < 0 || options.MaxQueuedBytes < 0 || options.KeepAliveInterval < 0 || (options.KeepAlive == nil) != (options.KeepAliveInterval == 0) {
+	if ctx == nil || write == nil {
 		return nil, ErrControl
 	}
+	if !options.valid() {
+		return nil, ErrControl
+	}
+	options = options.withDefaults()
+	budget, err := NewBudget(options.MaxQueuedBytes)
+	if err != nil {
+		return nil, err
+	}
+	work, cancel := context.WithCancel(ctx)
+	return &Writer{ctx: work, cancel: cancel, options: options, budget: budget, write: write, wake: make(chan struct{}, 1), done: make(chan struct{})}, nil
+}
+
+func (options WriterOptions) valid() bool {
+	if options.MaxJobs < 0 || options.MaxFrameBytes < 0 {
+		return false
+	}
+	if options.MaxQueuedBytes < 0 || options.KeepAliveInterval < 0 {
+		return false
+	}
+	return (options.KeepAlive == nil) == (options.KeepAliveInterval == 0)
+}
+
+func (options WriterOptions) withDefaults() WriterOptions {
 	if options.MaxJobs == 0 {
 		options.MaxJobs = 64
 	}
@@ -89,12 +111,7 @@ func NewWriter(ctx context.Context, options WriterOptions, write WriteFrame) (*W
 	if options.MaxQueuedBytes == 0 {
 		options.MaxQueuedBytes = 32 << 20
 	}
-	budget, err := NewBudget(options.MaxQueuedBytes)
-	if err != nil {
-		return nil, err
-	}
-	work, cancel := context.WithCancel(ctx)
-	return &Writer{ctx: work, cancel: cancel, options: options, budget: budget, write: write, wake: make(chan struct{}, 1), done: make(chan struct{})}, nil
+	return options
 }
 
 // Done closes only when Run has joined its active callback and discarded queued
@@ -134,7 +151,7 @@ func (w *Writer) ReserveBaseline(bytes int64) (func(), error) {
 // delivery. Capacity rejection closes the writer; oversized frames affect only
 // the caller's subscription. Owners are rechecked at the actual write boundary.
 func (w *Writer) Deliver(ctx context.Context, frame []byte, owner *Operation) error {
-	return w.deliver(ctx, frame, owner, false, false)
+	return w.deliver(ctx, frame, owner, frameDelivery)
 }
 
 // DeliverTerminal writes a final frame and retires that owner before acknowledging
@@ -143,83 +160,15 @@ func (w *Writer) DeliverTerminal(ctx context.Context, frame []byte, owner *Opera
 	if owner == nil {
 		return ErrControl
 	}
-	return w.deliver(ctx, frame, owner, true, false)
+	return w.deliver(ctx, frame, owner, terminalDelivery)
 }
 
 // Fence waits until earlier writes are completed or discarded. It performs no
 // network write and is essential before activating a legacy replacement source.
-func (w *Writer) Fence(ctx context.Context) error { return w.deliver(ctx, nil, nil, false, true) }
+func (w *Writer) Fence(ctx context.Context) error { return w.deliver(ctx, nil, nil, fenceDelivery) }
 
 func (w *Writer) owns(owner *Operation) bool {
 	return owner == nil || w.options.Owners != nil && w.options.Owners.Owns(owner)
-}
-
-func (w *Writer) deliver(ctx context.Context, frame []byte, owner *Operation, terminal, fence bool) error {
-	if ctx == nil {
-		return ErrControl
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !w.owns(owner) {
-		return ErrObsolete
-	}
-	if int64(len(frame)) > w.options.MaxFrameBytes {
-		return ErrFrameCapacity
-	}
-	job := &outboundJob{ctx: ctx, owner: owner, terminal: terminal, fence: fence, ack: make(chan error, 1)}
-	w.mu.Lock()
-	if w.closing || w.ctx.Err() != nil {
-		w.mu.Unlock()
-		return ErrWriterClosed
-	}
-	if w.outstanding >= w.options.MaxJobs {
-		w.mu.Unlock()
-		w.stop(ErrWriterCapacity)
-		return ErrWriterCapacity
-	}
-	var err error
-	job.local, err = w.budget.Acquire(int64(len(frame)))
-	if err == nil && w.options.Application != nil {
-		job.global, err = w.options.Application.Acquire(int64(len(frame)))
-	}
-	if err != nil {
-		job.local.Release()
-		w.mu.Unlock()
-		w.stop(err)
-		return err
-	}
-	// Copy only after both byte budgets and job admission have succeeded.
-	job.frame = slices.Clone(frame)
-	w.jobs = append(w.jobs, job)
-	w.outstanding++
-	w.mu.Unlock()
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-	// Successful terminal retirement itself cancels the owner. Its waiter must
-	// observe the actual acknowledgement, not mistake that cancellation for a
-	// failed terminal write. Pre-write cancellation is still rejected in Run.
-	var canceled <-chan struct{}
-	if !terminal {
-		canceled = ctx.Done()
-	}
-	select {
-	case err := <-job.ack:
-		return err
-	case <-canceled:
-		return ctx.Err()
-	case <-w.ctx.Done():
-		// Cancellation cannot assert write success. Run still owns reservations
-		// until the actual callback has joined, even when callers stop waiting.
-		select {
-		case err := <-job.ack:
-			return err
-		default:
-			return ErrWriterClosed
-		}
-	}
 }
 
 func (w *Writer) stop(err error) {
@@ -277,41 +226,16 @@ func (w *Writer) Run() error {
 		tick = timer.C
 		defer timer.Stop()
 	}
+	return w.runLoop(tick)
+}
+
+func (w *Writer) runLoop(tick <-chan time.Time) error {
 	for {
 		if w.ctx.Err() != nil {
 			return w.outcome()
 		}
-		w.mu.Lock()
-		var job *outboundJob
-		if len(w.jobs) > 0 {
-			job = w.jobs[0]
-			w.jobs[0] = nil
-			w.jobs = w.jobs[1:]
-		}
-		w.mu.Unlock()
-		if job != nil {
-			var err error
-			attempted := false
-			if job.ctx.Err() != nil {
-				err = job.ctx.Err()
-			} else if !w.owns(job.owner) {
-				err = ErrObsolete
-			} else if !job.fence {
-				// Once started, a write belongs to the physical connection. A replaced
-				// subscription cannot retract its bytes or cancel it halfway through.
-				// The callback must use bounded transport writes; legacy successors
-				// wait behind a fence while revision-aware clients discard old frames.
-				attempted = true
-				err = boundary.Call(w.ctx, func(ctx context.Context) error { return w.write(ctx, job.frame) })
-				if err == nil && job.terminal {
-					w.options.Owners.Terminate(job.owner)
-				}
-			}
-			w.mu.Lock()
-			w.acknowledgeLocked(job, err)
-			w.mu.Unlock()
-			if err != nil && attempted {
-				w.stop(err)
+		if job := w.takeJob(); job != nil {
+			if err := w.runJob(job); err != nil {
 				return err
 			}
 			continue
@@ -327,6 +251,52 @@ func (w *Writer) Run() error {
 			}
 		}
 	}
+}
+
+func (w *Writer) takeJob() *outboundJob {
+	w.mu.Lock()
+	var job *outboundJob
+	if len(w.jobs) > 0 {
+		job = w.jobs[0]
+		w.jobs[0] = nil
+		w.jobs = w.jobs[1:]
+	}
+	w.mu.Unlock()
+	return job
+}
+
+func (w *Writer) runJob(job *outboundJob) error {
+	err, attempted := w.writeJob(job)
+	w.mu.Lock()
+	w.acknowledgeLocked(job, err)
+	w.mu.Unlock()
+	if err != nil && attempted {
+		w.stop(err)
+		return err
+	}
+	return nil
+}
+
+func (w *Writer) writeJob(job *outboundJob) (err error, attempted bool) {
+	if job.ctx.Err() != nil {
+		return job.ctx.Err(), false
+	}
+	if !w.owns(job.owner) {
+		return ErrObsolete, false
+	}
+	if job.fence {
+		return nil, false
+	}
+	// Once started, a write belongs to the physical connection. A replaced
+	// subscription cannot retract its bytes or cancel it halfway through.
+	// The callback must use bounded transport writes; legacy successors
+	// wait behind a fence while revision-aware clients discard old frames.
+	attempted = true
+	err = boundary.Call(w.ctx, func(ctx context.Context) error { return w.write(ctx, job.frame) })
+	if err == nil && job.terminal {
+		w.options.Owners.Terminate(job.owner)
+	}
+	return err, attempted
 }
 
 func (w *Writer) outcome() error {

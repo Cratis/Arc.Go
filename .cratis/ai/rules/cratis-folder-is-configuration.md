@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/**"
 paths:
   - "**/.cratis/**"
+audience: public
 ---
 <!-- cratis-ai-managed: rules/cratis-folder-is-configuration.md -->
 

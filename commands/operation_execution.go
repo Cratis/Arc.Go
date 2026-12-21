@@ -7,11 +7,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"time"
 
 	"github.com/cratis/arc.go/execution"
-	boundary "github.com/cratis/arc.go/internal/pipeline"
-	"github.com/cratis/arc.go/serialization"
 	di "github.com/cratis/fundamentals.go/dependencyinjection"
 )
 
@@ -147,12 +144,11 @@ func (e *Execution) CheckExplicitCommit(ctx context.Context) error {
 }
 
 func operationScopesCompatible(participants []extension[ExecutionScope], terminal []extension[DeferredCommitParticipant]) bool {
-	for _, scope := range participants {
-		if !scope.operations {
-			return false
-		}
-	}
-	for _, scope := range terminal {
+	return operationExtensionsCompatible(participants) && operationExtensionsCompatible(terminal)
+}
+
+func operationExtensionsCompatible[T any](scopes []extension[T]) bool {
+	for _, scope := range scopes {
 		if !scope.operations {
 			return false
 		}
@@ -160,32 +156,21 @@ func operationScopesCompatible(participants []extension[ExecutionScope], termina
 	return true
 }
 
-type operationJournal struct {
-	planned           []operationCall
-	outcomes          []OperationOutcome
-	original          Result[NoResponse]
-	cause             error
-	source            OperationFailureSource
-	failedIndex       int
-	failed, recovered bool
-	summary           RecoverySummary
-}
-
-func (f *frame) captureOperationFailure() {
-	journal := f.operations
-	if journal == nil || journal.failed || f.result.IsSuccess() {
-		return
-	}
-	journal.failed = true
-	journal.original = NewResult(f.result.Details(), serialization.Optional[NoResponse]{})
-	journal.cause, journal.source = f.err, f.operationPhase
-	if (f.operationPhase != FailureScopeCompletion || f.ctx.Err() != nil) && (errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded)) {
-		journal.source = FailureCancellation
-	}
-}
-
 // planOperations validates every declaration before resolving any bundle.
 func (f *frame) planOperations(leaves []outcomeLeaf) ([]outcomeLeaf, error) {
+	values, ordinary := splitOperationLeaves(leaves)
+	if err := f.validateOperationDeclarations(values); err != nil {
+		return nil, err
+	}
+	for _, value := range values {
+		if err := f.prepareOperation(value); err != nil {
+			return nil, err
+		}
+	}
+	return ordinary, nil
+}
+
+func splitOperationLeaves(leaves []outcomeLeaf) ([]Operation, []outcomeLeaf) {
 	var values []Operation
 	ordinary := make([]outcomeLeaf, 0, len(leaves))
 	for _, leaf := range leaves {
@@ -198,59 +183,84 @@ func (f *frame) planOperations(leaves []outcomeLeaf) ([]outcomeLeaf, error) {
 			ordinary = append(ordinary, leaf)
 		}
 	}
+	return values, ordinary
+}
+
+func (f *frame) validateOperationDeclarations(values []Operation) error {
 	for _, value := range values {
-		if nilValue(value) {
-			return nil, ErrInvalidOperation
-		}
-		if _, ok := f.pipeline.operations[reflect.TypeOf(value)]; !ok {
-			return nil, ErrInvalidOperation
+		if !f.hasOperationAdapter(value) {
+			return ErrInvalidOperation
 		}
 	}
-	for _, value := range values {
-		adapter := f.pipeline.operations[reflect.TypeOf(value)]
-		var call operationCall
-		err := f.call(func(ctx context.Context, inv *Invocation) error {
-			var err error
-			call, err = adapter.prepare(ctx, inv.Scope(), value)
-			return err
-		})
-		if err != nil {
-			return nil, err
-		}
-		f.operations.planned = append(f.operations.planned, call)
+	return nil
+}
+
+func (f *frame) hasOperationAdapter(value Operation) bool {
+	if nilValue(value) {
+		return false
 	}
-	return ordinary, nil
+	_, ok := f.pipeline.operations[reflect.TypeOf(value)]
+	return ok
+}
+
+func (f *frame) prepareOperation(value Operation) error {
+	adapter := f.pipeline.operations[reflect.TypeOf(value)]
+	var call operationCall
+	err := f.call(func(ctx context.Context, inv *Invocation) error {
+		var err error
+		call, err = adapter.prepare(ctx, inv.Scope(), value)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	f.operations.planned = append(f.operations.planned, call)
+	return nil
 }
 
 func (f *frame) checkOperationCommit() error {
 	report := f.completionReport()
 	if f.operationCommit != nil {
-		var observed CompletionReport
-		err := f.call(func(ctx context.Context, inv *Invocation) error {
-			var err error
-			observed, err = f.operationCommit.ObserveCommit(ctx, inv)
-			return err
-		})
-		if observed.Disposition > MixedCommit || err != nil {
-			observed.Disposition = OutcomeUnknown
-		}
-		// Pending/no-work pre-entry observations do not describe a completed
-		// attempt. Only hazardous facts become sticky persistence evidence.
-		if observed.Disposition == Committed || observed.Disposition == OutcomeUnknown || observed.Disposition == MixedCommit {
-			f.owner.mu.Lock()
-			f.owner.report = mergeCompletion(f.owner.report, observed)
-			f.owner.reports++
-			f.owner.mu.Unlock()
-		}
+		err := f.observeOperationCommit()
 		report = f.completionReport()
 		if err != nil {
 			return errors.Join(ErrInvalidOperation, err)
 		}
 	}
-	if report.Disposition == Committed || report.Disposition == OutcomeUnknown || report.Disposition == MixedCommit {
+	if blocksOperationExecution(report.Disposition) {
 		return ErrInvalidOperation
 	}
 	return nil
+}
+
+func (f *frame) observeOperationCommit() error {
+	var observed CompletionReport
+	err := f.call(func(ctx context.Context, inv *Invocation) error {
+		var err error
+		observed, err = f.operationCommit.ObserveCommit(ctx, inv)
+		return err
+	})
+	if observed.Disposition > MixedCommit || err != nil {
+		observed.Disposition = OutcomeUnknown
+	}
+	// Pending/no-work pre-entry observations do not describe a completed
+	// attempt. Only hazardous facts become sticky persistence evidence.
+	if blocksOperationExecution(observed.Disposition) {
+		f.owner.mu.Lock()
+		f.owner.report = mergeCompletion(f.owner.report, observed)
+		f.owner.reports++
+		f.owner.mu.Unlock()
+	}
+	return err
+}
+
+func blocksOperationExecution(disposition CommitDisposition) bool {
+	switch disposition {
+	case Committed, OutcomeUnknown, MixedCommit:
+		return true
+	default:
+		return false
+	}
 }
 
 func (f *frame) executeOperations() {
@@ -282,91 +292,16 @@ func (f *frame) executeOperations() {
 	}
 }
 
-func (f *frame) recoverOperations() {
-	journal := f.operations
-	if journal == nil || journal.recovered {
-		return
-	}
-	journal.recovered = true // Disposal/join resumption never reenters recovery.
-	f.captureOperationFailure()
-	requires := journal.failed && len(journal.outcomes) != 0
-	status := RecoveryNotNeeded
-	report := f.completionReport()
-	if requires && report.Disposition != NoPersistedWork && report.Disposition != NotCommitted {
-		status = RecoveryIndeterminate
-		if report.Disposition == Committed {
-			status = RecoverySuppressed
-		}
-		for index := range journal.outcomes {
-			journal.outcomes[index].Compensation = CompensationSuppressed
-		}
-	} else if requires {
-		timeout := f.pipeline.options.Operations.CompensationTimeout
-		if timeout == 0 {
-			timeout = 30 * time.Second
-		}
-		// Preserve principal/tenant PRESENCE and receipt/correlation metadata,
-		// but acquire a fresh budget after ordinary and terminal completion.
-		cleanup, cancel, err := boundary.CleanupContext(f.ctx, timeout)
-		if cancel != nil {
-			defer cancel()
-		}
-		for index := len(journal.outcomes) - 1; index >= 0; index-- {
-			outcome := &journal.outcomes[index]
-			call := journal.planned[outcome.InvocationIndex]
-			if call.compensate == nil {
-				outcome.Compensation = CompensationNotAvailable
-				continue
-			}
-			if err != nil || cleanup.Err() != nil {
-				outcome.Compensation = CompensationBudgetExpired
-				continue
-			}
-			failure := OperationFailure{InvocationIndex: outcome.InvocationIndex, InvocationCompleted: outcome.ExecutionCompleted, IsFailingInvocation: journal.failedIndex == outcome.InvocationIndex, Source: journal.source, Completion: report, Original: journal.original, Cause: journal.cause}
-			recoveryErr := f.callWith(cleanup, func(ctx context.Context, _ *Invocation) error { return call.compensate(ctx, failure) })
-			outcome.Compensation = CompensationCompleted
-			if recoveryErr != nil {
-				outcome.Compensation, outcome.CompensationFailure = CompensationFailed, recoveryErr
-			}
-		}
-		status = RecoveryCompleted
-		for _, outcome := range journal.outcomes {
-			if outcome.Compensation != CompensationCompleted {
-				status = RecoveryIncomplete
-				break
-			}
-		}
-	}
-	journal.summary = RecoverySummary{Status: status, StartedCount: len(journal.outcomes)}
-	for _, outcome := range journal.outcomes {
-		if outcome.ExecutionCompleted {
-			journal.summary.CompletedCount++
-		}
-		if outcome.Compensation == CompensationCompleted {
-			journal.summary.CompensatedCount++
-		}
-		if outcome.Compensation == CompensationFailed {
-			journal.summary.FailedCompensationCount++
-		}
-	}
-	if requires {
-		journal.summary.UncompensatedCount = len(journal.outcomes) - journal.summary.CompensatedCount
-	}
-	// Release borrowed declarations/dependencies after joined recovery. Backend
-	// snapshots contain only types, counts and error observations.
-	journal.planned = nil
-}
-
 func operationBoundaryFor(ctx context.Context, p Pipeline) *boundPipeline {
 	if bound, ok := p.(*boundPipeline); ok {
 		return bound
 	}
-	if ctx != nil {
-		if core, ok := p.(*pipeline); ok {
-			if bound, ok := ctx.Value(callbackBoundaryKey{}).(*boundPipeline); ok && bound.pipeline == core {
-				return bound
-			}
-		}
+	core, ok := p.(*pipeline)
+	if ctx == nil || !ok {
+		return nil
+	}
+	if bound, ok := ctx.Value(callbackBoundaryKey{}).(*boundPipeline); ok && bound.pipeline == core {
+		return bound
 	}
 	return nil
 }

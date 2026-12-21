@@ -2,6 +2,7 @@
 applyTo: "**/.cratis/**"
 paths:
   - "**/.cratis/**"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/cratis-folder-is-configuration.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

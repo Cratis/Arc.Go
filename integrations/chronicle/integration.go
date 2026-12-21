@@ -56,12 +56,12 @@ type Integration struct {
 
 // New validates immutable catalog membership without network I/O.
 func New(options Options) (*Integration, error) {
-	if options.StoreResolver == nil || isNil(options.Transactions) || isNil(options.Events) {
+	if !options.hasCorePorts() {
 		return nil, ErrInvalid
 	}
 	i := &Integration{options: options, events: map[reflect.Type]EventDescriptor{}, configurations: map[reflect.Type]CommandOptions{}, root: commands.NewStateKey[*transaction](), frame: commands.NewStateKey[*commandFrame]()}
 	for _, d := range options.Events.Descriptors() {
-		if d.Type == nil || d.Type.Kind() != reflect.Struct || d.Identity.ID == "" || d.Identity.Generation == 0 || d.Validate == nil {
+		if !validEventDescriptor(d) {
 			return nil, ErrInvalid
 		}
 		if _, found := i.events[d.Type]; found {
@@ -70,6 +70,14 @@ func New(options Options) (*Integration, error) {
 		i.events[d.Type] = d
 	}
 	return i, nil
+}
+
+func (options Options) hasCorePorts() bool {
+	return options.StoreResolver != nil && !isNil(options.Transactions) && !isNil(options.Events)
+}
+
+func validEventDescriptor(d EventDescriptor) bool {
+	return d.Type != nil && d.Type.Kind() == reflect.Struct && d.Identity.ID != "" && d.Identity.Generation != 0 && d.Validate != nil
 }
 
 // Install adds state, source resolution, returned-event consumers and one terminal
@@ -83,16 +91,31 @@ func (i *Integration) Install(builder *arc.Builder) error {
 	}
 	i.installed = true
 	registry := builder.Commands()
-	if err := registry.AddBuildCheck(func(view commands.BuildView) error {
-		for _, typ := range i.configuredTypes {
-			if !view.ContainsCommandType(typ) {
-				return fmt.Errorf("%w: ConfigureCommand[%s] requires an exact registered command type (pointer and value types are distinct)", ErrInvalid, typ)
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := registry.AddBuildCheck(i.checkConfiguredCommands); err != nil {
 		return err
 	}
+	if err := i.installScope(registry); err != nil {
+		return err
+	}
+	if err := i.installReturnedEvents(registry); err != nil {
+		return err
+	}
+	if err := i.installAppendObservation(registry); err != nil {
+		return err
+	}
+	return i.installBindings(registry)
+}
+
+func (i *Integration) checkConfiguredCommands(view commands.BuildView) error {
+	for _, typ := range i.configuredTypes {
+		if !view.ContainsCommandType(typ) {
+			return fmt.Errorf("%w: ConfigureCommand[%s] requires an exact registered command type (pointer and value types are distinct)", ErrInvalid, typ)
+		}
+	}
+	return nil
+}
+
+func (i *Integration) installScope(registry *commands.Registry) error {
 	// The sole terminal slot is operation-classified: ordinary commands keep the
 	// same Begin/Complete behavior, and operation commands additionally get
 	// read-only pre-entry commit observation.
@@ -101,9 +124,10 @@ func (i *Integration) Install(builder *arc.Builder) error {
 	}); err != nil {
 		return err
 	}
-	if err := registry.AddContextValuesProvider("chronicle", func(context.Context, *execution.Scope) (commands.ContextValuesProvider, error) { return i, nil }); err != nil {
-		return err
-	}
+	return registry.AddContextValuesProvider("chronicle", func(context.Context, *execution.Scope) (commands.ContextValuesProvider, error) { return i, nil })
+}
+
+func (i *Integration) installReturnedEvents(registry *commands.Registry) error {
 	types := []reflect.Type{reflect.TypeFor[EventBatch](), reflect.TypeFor[EventValue](), reflect.TypeFor[AggregateCommitResult]()}
 	for typ := range i.events {
 		types = append(types, typ, reflect.PointerTo(typ))
@@ -111,14 +135,17 @@ func (i *Integration) Install(builder *arc.Builder) error {
 	if err := registry.AddReturnAdmission("chronicle", commands.ReturnAdmission{Types: types, Check: i.admit}); err != nil {
 		return err
 	}
-	if err := registry.AddResponseValueHandler("chronicle", func(context.Context, *execution.Scope) (commands.ResponseValueHandler, error) { return i, nil }); err != nil {
-		return err
+	return registry.AddResponseValueHandler("chronicle", func(context.Context, *execution.Scope) (commands.ResponseValueHandler, error) { return i, nil })
+}
+
+func (i *Integration) installAppendObservation(registry *commands.Registry) error {
+	if isNil(i.options.Appends) {
+		return nil
 	}
-	if !isNil(i.options.Appends) {
-		if err := registry.AddFilter("chronicle.appends", func(context.Context, *execution.Scope) (commands.Filter, error) { return i, nil }); err != nil {
-			return err
-		}
-	}
+	return registry.AddFilter("chronicle.appends", func(context.Context, *execution.Scope) (commands.Filter, error) { return i, nil })
+}
+
+func (i *Integration) installBindings(registry *commands.Registry) error {
 	for _, bind := range i.bindings {
 		if err := bind(registry); err != nil {
 			return err

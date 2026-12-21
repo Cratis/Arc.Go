@@ -14,6 +14,7 @@ paths:
   - "**/package.json"
   - "**/go.mod"
 profile: framework
+audience: engineering
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/framework.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

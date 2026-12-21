@@ -29,14 +29,18 @@ coordinates are common.
   rows.
 
 You do not need to coordinate instances for correctness of delivered data. You do
-need routing affinity for controls.
+need routing affinity for separate SSE hub controls.
 
 ## Route hub controls with owner affinity
 
 A Server-Sent Events hub connection lives on the instance that accepted its
-`GET /.cratis/queries/sse`. The subscribe and unsubscribe controls are separate
-`POST /.cratis/queries/sse/subscribe` and `/unsubscribe` requests that name the
-connection ID. They only work on that same instance.
+`GET /.cratis/queries/sse`. With `Observable.SingleRequestSubscribe` enabled,
+[include the initial subscription in the GET](../queries/observable-query-hub.md#subscribe-in-the-opening-sse-request)
+to open the stream and subscribe on whichever instance accepts the request.
+There is no separate POST or routing affinity needed for that subscription to start.
+
+Separate `POST /.cratis/queries/sse/subscribe` and `/unsubscribe` controls name the
+connection ID and still work only on the instance that owns it.
 
 | Control request | Result |
 | --- | --- |
@@ -78,7 +82,8 @@ its connections return 404 on the surviving instances. Survivors keep delivering
 to their own subscribers.
 
 Recovery is explicit and has no continuation token. The client opens a new hub
-connection, receives a new connection ID and subscribes again. The first result is
+connection and subscribes again, either in the new GET or by POST with the new
+connection ID. The first result is
 a full baseline even when the query ID and revision are reused. An unsubscribe and
 resubscribe on the same connection also resets that subscription's delta baseline.
 There is no transparent resume, connection migration, replay or gap-free delivery
@@ -110,6 +115,10 @@ MongoDB lane:
 - `TestLiveTwoInstanceHubAffinityLossAndExplicitBaselineReset` covers wrong-instance
   and wrong-owner control rejection without opening resources, transport loss,
   explicit reconnect, full baselines and the unsubscribe/resubscribe reset.
+
+`TestSSEInitialSubscriptionWorksAcrossReplicasAndJoinsOnCancellation` alternates
+two Arc instances behind a loopback HTTP router without MongoDB. Both serve the
+initial GET subscription and stop it on disconnect, without a control POST.
 
 Not covered: separate OS processes, process crashes, a real load balancer or
 browser, MongoDB failover or sharding, and the WebSocket hub across instances.

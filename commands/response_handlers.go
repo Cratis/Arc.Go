@@ -131,6 +131,30 @@ func (f *frame) consumers(handlers []ResponseValueHandler, leaf outcomeLeaf) ([]
 	return result, nil
 }
 func (f *frame) process(output any) {
+	leaves, ok := f.prepareResponseLeaves(output)
+	if !ok {
+		return
+	}
+	if len(leaves) == 0 {
+		f.executePlannedOperations()
+		return
+	}
+	handlers, ok := f.activateResponseHandlers()
+	if !ok || !f.updateResponseContexts(leaves, handlers) {
+		return
+	}
+	selected, ok := f.selectResponse(leaves, handlers)
+	if !ok {
+		return
+	}
+	matches, ok := f.preflightResponseEffects(leaves, handlers, selected)
+	if !ok || !f.runResponseConsumers(leaves, matches) {
+		return
+	}
+	f.executePlannedOperations()
+}
+
+func (f *frame) prepareResponseLeaves(output any) ([]outcomeLeaf, bool) {
 	if f.registration.operations {
 		f.operations = &operationJournal{failedIndex: -1}
 		f.operationPhase = FailurePlanning
@@ -138,83 +162,116 @@ func (f *frame) process(output any) {
 	var leaves []outcomeLeaf
 	if err := flatten(output, valueLeaf, 0, &leaves, f.admitReturn); err != nil {
 		f.fail(err, false)
-		return
+		return nil, false
 	}
-	if f.operations != nil {
-		var err error
-		leaves, err = f.planOperations(leaves)
+	if f.operations == nil {
+		return leaves, true
+	}
+	return f.planResponseOperations(leaves)
+}
+
+func (f *frame) planResponseOperations(leaves []outcomeLeaf) ([]outcomeLeaf, bool) {
+	leaves, err := f.planOperations(leaves)
+	f.fail(err, false)
+	if err != nil {
+		return nil, false
+	}
+	f.operationPhase = FailureResponseHandling
+	// Controls precede even context updaters and consumer factories in the
+	// operation profile. Non-operation ordering remains unchanged.
+	ordinary := make([]outcomeLeaf, 0, len(leaves))
+	for _, leaf := range leaves {
+		if control, ok := builtinControl(leaf); ok {
+			f.merge(control, true)
+		} else {
+			ordinary = append(ordinary, leaf)
+		}
+	}
+	if !f.result.IsSuccess() {
+		return nil, false
+	}
+	if err := f.checkOperationCommit(); err != nil {
 		f.fail(err, false)
-		if err != nil {
-			return
-		}
-		f.operationPhase = FailureResponseHandling
-		// Controls precede even context updaters and consumer factories in the
-		// operation profile. Non-operation ordering remains unchanged.
-		ordinary := make([]outcomeLeaf, 0, len(leaves))
-		for _, leaf := range leaves {
-			if control, ok := builtinControl(leaf); ok {
-				f.merge(control, true)
-			} else {
-				ordinary = append(ordinary, leaf)
-			}
-		}
-		leaves = ordinary
-		if !f.result.IsSuccess() {
-			return
-		}
-		if err := f.checkOperationCommit(); err != nil {
-			f.fail(err, false)
-			return
-		}
+		return nil, false
 	}
-	if len(leaves) == 0 {
-		if f.operations != nil {
-			f.executeOperations()
-		}
-		return
+	return ordinary, true
+}
+
+func (f *frame) executePlannedOperations() {
+	if f.operations != nil {
+		f.executeOperations()
 	}
+}
+
+func (f *frame) activateResponseHandlers() ([]ResponseValueHandler, bool) {
 	var handlers []ResponseValueHandler
 	for _, entry := range f.pipeline.responses {
 		h, err := activate(f, entry)
 		f.fail(err, false)
 		if err != nil {
-			return
+			return nil, false
 		}
 		handlers = append(handlers, h)
 	}
-	// Updaters see all leaves before a response is selected.
+	return handlers, true
+}
+
+// Updaters see all leaves before a response is selected.
+func (f *frame) updateResponseContexts(leaves []outcomeLeaf, handlers []ResponseValueHandler) bool {
 	for _, leaf := range leaves {
-		for _, h := range handlers {
-			updater, ok := h.(ResponseValueContextUpdater)
-			if !ok {
-				continue
-			}
-			match, err := f.matches(h, leaf.value)
-			f.fail(err, false)
-			if err != nil {
-				return
-			}
-			if match {
-				err = f.call(func(ctx context.Context, inv *Invocation) error { return updater.UpdateContext(ctx, inv, leaf.value) })
-				f.fail(err, false)
-				if err != nil {
-					return
-				}
+		for _, handler := range handlers {
+			if !f.updateResponseContext(leaf, handler) {
+				return false
 			}
 		}
 	}
-	// Reserve explicit responses before evaluating context-sensitive predicates.
+	return true
+}
+
+func (f *frame) updateResponseContext(leaf outcomeLeaf, handler ResponseValueHandler) bool {
+	updater, ok := handler.(ResponseValueContextUpdater)
+	if !ok {
+		return true
+	}
+	match, err := f.matches(handler, leaf.value)
+	f.fail(err, false)
+	if err != nil {
+		return false
+	}
+	if !match {
+		return true
+	}
+	err = f.call(func(ctx context.Context, inv *Invocation) error { return updater.UpdateContext(ctx, inv, leaf.value) })
+	f.fail(err, false)
+	return err == nil
+}
+
+func (f *frame) selectResponse(leaves []outcomeLeaf, handlers []ResponseValueHandler) (int, bool) {
 	selected := -1
+	// Reserve explicit responses before evaluating context-sensitive predicates.
+	if !f.reserveExplicitResponse(leaves, &selected) || !f.selectImplicitResponse(leaves, handlers, &selected) {
+		return selected, false
+	}
+	if !f.hasValidResponse() {
+		f.fail(ErrResponseType, false)
+		return selected, false
+	}
+	return selected, true
+}
+
+func (f *frame) reserveExplicitResponse(leaves []outcomeLeaf, selected *int) bool {
 	for i, leaf := range leaves {
-		if leaf.kind == responseLeaf {
-			if selected >= 0 {
-				f.fail(ErrMultipleResponses, false)
-				return
-			}
-			selected = i
-			f.snapshot.response, f.snapshot.hasResponse = leaf.value, true
+		if leaf.kind != responseLeaf {
+			continue
+		}
+		if !f.reserveResponse(selected, i, leaf) {
+			return false
 		}
 	}
+	return true
+}
+
+func (f *frame) selectImplicitResponse(leaves []outcomeLeaf, handlers []ResponseValueHandler, selected *int) bool {
 	for i, leaf := range leaves {
 		if leaf.kind != valueLeaf {
 			continue
@@ -225,25 +282,38 @@ func (f *frame) process(output any) {
 		matching, err := f.consumers(handlers, leaf)
 		f.fail(err, false)
 		if err != nil {
-			return
+			return false
 		}
-		if len(matching) == 0 {
-			if selected >= 0 {
-				f.fail(ErrMultipleResponses, false)
-				return
-			}
-			selected = i
-			f.snapshot.response, f.snapshot.hasResponse = leaf.value, true
+		if len(matching) == 0 && !f.reserveResponse(selected, i, leaf) {
+			return false
 		}
 	}
-	if f.snapshot.hasResponse {
-		if f.registration.responseKind == ResponseNone || (f.registration.responseKind == ResponseValue && !reflect.TypeOf(f.snapshot.response).AssignableTo(f.registration.responseType)) {
-			f.fail(ErrResponseType, false)
-			return
-		}
+	return true
+}
+
+func (f *frame) reserveResponse(selected *int, index int, leaf outcomeLeaf) bool {
+	if *selected >= 0 {
+		f.fail(ErrMultipleResponses, false)
+		return false
 	}
-	// Reevaluate with the selected response and preflight every unconsumed effect
-	// before running a consumer. Controls always precede external effects.
+	*selected = index
+	f.snapshot.response, f.snapshot.hasResponse = leaf.value, true
+	return true
+}
+
+func (f *frame) hasValidResponse() bool {
+	if !f.snapshot.hasResponse {
+		return true
+	}
+	if f.registration.responseKind == ResponseNone {
+		return false
+	}
+	return f.registration.responseKind != ResponseValue || reflect.TypeOf(f.snapshot.response).AssignableTo(f.registration.responseType)
+}
+
+// Reevaluate with the selected response and preflight every unconsumed effect
+// before running a consumer. Controls always precede external effects.
+func (f *frame) preflightResponseEffects(leaves []outcomeLeaf, handlers []ResponseValueHandler, selected int) ([][]ResponseValueHandler, bool) {
 	matches := make([][]ResponseValueHandler, len(leaves))
 	for i, leaf := range leaves {
 		if i == selected {
@@ -257,34 +327,37 @@ func (f *frame) process(output any) {
 		matches[i], err = f.consumers(handlers, leaf)
 		f.fail(err, false)
 		if err != nil {
-			return
+			return nil, false
 		}
 		if len(matches[i]) == 0 {
 			f.fail(ErrUnhandledEffect, false)
-			return
+			return nil, false
 		}
 	}
-	if !f.result.IsSuccess() {
-		return
-	}
+	return matches, f.result.IsSuccess()
+}
+
+func (f *frame) runResponseConsumers(leaves []outcomeLeaf, matches [][]ResponseValueHandler) bool {
 	for i, leaf := range leaves {
 		for _, handler := range matches[i] {
-			var fragment Result[NoResponse]
-			err := f.call(func(ctx context.Context, inv *Invocation) error {
-				var err error
-				fragment, err = handler.Handle(ctx, inv, leaf.value)
-				return err
-			})
-			if err == nil {
-				f.merge(fragment, false)
-			}
-			f.fail(err, false)
-			if err != nil || (f.operations != nil && !f.result.IsSuccess()) {
-				return
+			if !f.runResponseConsumer(handler, leaf) {
+				return false
 			}
 		}
 	}
-	if f.operations != nil {
-		f.executeOperations()
+	return true
+}
+
+func (f *frame) runResponseConsumer(handler ResponseValueHandler, leaf outcomeLeaf) bool {
+	var fragment Result[NoResponse]
+	err := f.call(func(ctx context.Context, inv *Invocation) error {
+		var err error
+		fragment, err = handler.Handle(ctx, inv, leaf.value)
+		return err
+	})
+	if err == nil {
+		f.merge(fragment, false)
 	}
+	f.fail(err, false)
+	return err == nil && (f.operations == nil || f.result.IsSuccess())
 }

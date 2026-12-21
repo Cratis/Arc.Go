@@ -43,7 +43,10 @@ func ConfigurationFromEnvironment(environment []string, prefix string) *Configur
 	values := map[string]string{}
 	for _, entry := range environment {
 		key, value, ok := strings.Cut(entry, "=")
-		if !ok || len(key) < len(prefix) || !strings.EqualFold(key[:len(prefix)], prefix) || key == prefix {
+		if !ok || len(key) < len(prefix) {
+			continue
+		}
+		if !strings.EqualFold(key[:len(prefix)], prefix) || key == prefix {
 			continue
 		}
 		values[key[len(prefix):]] = value
@@ -130,33 +133,38 @@ func (v View) Section(section string) Section {
 	if v.configuration == nil {
 		return Section{values: values}
 	}
-	collect := func(prefix string) {
-		for key, value := range v.configuration.values {
-			if relative, ok := strings.CutPrefix(key, prefix); ok && relative != "" {
-				values[relative] = value
-			}
-		}
-	}
 	production := normalizeKey(section)
 	if production != "" {
 		production += ":"
 	}
-	collect(production)
+	v.configuration.collectSection(values, production)
 	if production == "" {
-		for key := range values {
-			if key == sectionPrefix || strings.HasPrefix(key, sectionPrefix+":") {
-				delete(values, key)
-			}
-		}
+		removeRehearsalSections(values)
 	}
 	if v.rehearsal != "" {
 		overlay := sectionPrefix + ":" + strings.ToLower(string(v.rehearsal)) + ":"
 		if production != "" {
 			overlay += production
 		}
-		collect(overlay)
+		v.configuration.collectSection(values, overlay)
 	}
 	return Section{values: values}
+}
+
+func (c *Configuration) collectSection(values map[string]string, prefix string) {
+	for key, value := range c.values {
+		if relative, ok := strings.CutPrefix(key, prefix); ok && relative != "" {
+			values[relative] = value
+		}
+	}
+}
+
+func removeRehearsalSections(values map[string]string) {
+	for key := range values {
+		if key == sectionPrefix || strings.HasPrefix(key, sectionPrefix+":") {
+			delete(values, key)
+		}
+	}
 }
 
 // Section is a section of configuration as one rehearsal sees it.

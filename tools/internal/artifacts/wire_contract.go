@@ -89,23 +89,30 @@ func validateContractDerivatives(nodes []TypeDescriptor) error {
 		if node.Discriminator == nil {
 			continue
 		}
-		for _, field := range node.Fields {
-			if field.Name == "_derivedTypeId" {
-				return fmt.Errorf("%s: derived discriminator is a reserved wire field", node.Key)
-			}
+		if err := validateDerivative(node, ids); err != nil {
+			return err
 		}
-		if node.Discriminator.Default {
-			continue
-		}
-		id, err := concepts.ParseUUID(node.DerivedID)
-		if err != nil || id.String() != node.DerivedID {
-			return fmt.Errorf("%s: derived ID requires a canonical UUID", node.Key)
-		}
-		if previous := ids[node.DerivedID]; previous != "" {
-			return fmt.Errorf("duplicate derived ID for %s and %s", previous, node.Key)
-		}
-		ids[node.DerivedID] = node.Key
 	}
+	return nil
+}
+
+func validateDerivative(node TypeDescriptor, ids map[string]string) error {
+	for _, field := range node.Fields {
+		if field.Name == "_derivedTypeId" {
+			return fmt.Errorf("%s: derived discriminator is a reserved wire field", node.Key)
+		}
+	}
+	if node.Discriminator.Default {
+		return nil
+	}
+	id, err := concepts.ParseUUID(node.DerivedID)
+	if err != nil || id.String() != node.DerivedID {
+		return fmt.Errorf("%s: derived ID requires a canonical UUID", node.Key)
+	}
+	if previous := ids[node.DerivedID]; previous != "" {
+		return fmt.Errorf("duplicate derived ID for %s and %s", previous, node.Key)
+	}
+	ids[node.DerivedID] = node.Key
 	return nil
 }
 
@@ -117,31 +124,36 @@ func scalarContract(basic *types.Basic, sizes types.Sizes) (*ScalarContract, err
 	case basic.Info()&types.IsBoolean != 0:
 		scalar.Representation = "boolean"
 	case basic.Info()&(types.IsInteger|types.IsFloat) != 0:
-		if sizes == nil {
-			return nil, fmt.Errorf("exact scalar widths require target compiler sizes")
-		}
-		scalar.Bits = int(sizes.Sizeof(basic) * 8)
-		if basic.Info()&types.IsFloat != 0 {
-			scalar.Representation = "float"
-			scalar.SpecialValues = []string{"NaN", "Infinity", "-Infinity"}
-			return scalar, nil
-		}
-		scalar.Representation = "integer"
-		scalar.Unsigned = basic.Info()&types.IsUnsigned != 0
-		bits := scalar.Bits
-		if !scalar.Unsigned {
-			bits--
-		}
-		upper := new(big.Int).Lsh(big.NewInt(1), uint(bits))
-		if scalar.Unsigned {
-			scalar.Minimum = "0"
-		} else {
-			scalar.Minimum = new(big.Int).Neg(new(big.Int).Set(upper)).String()
-		}
-		scalar.Maximum = upper.Sub(upper, big.NewInt(1)).String()
+		return numericScalarContract(scalar, basic, sizes)
 	default:
 		return nil, fmt.Errorf("unsupported scalar %s", basic)
 	}
+	return scalar, nil
+}
+
+func numericScalarContract(scalar *ScalarContract, basic *types.Basic, sizes types.Sizes) (*ScalarContract, error) {
+	if sizes == nil {
+		return nil, fmt.Errorf("exact scalar widths require target compiler sizes")
+	}
+	scalar.Bits = int(sizes.Sizeof(basic) * 8)
+	if basic.Info()&types.IsFloat != 0 {
+		scalar.Representation = "float"
+		scalar.SpecialValues = []string{"NaN", "Infinity", "-Infinity"}
+		return scalar, nil
+	}
+	scalar.Representation = "integer"
+	scalar.Unsigned = basic.Info()&types.IsUnsigned != 0
+	bits := scalar.Bits
+	if !scalar.Unsigned {
+		bits--
+	}
+	upper := new(big.Int).Lsh(big.NewInt(1), uint(bits))
+	if scalar.Unsigned {
+		scalar.Minimum = "0"
+	} else {
+		scalar.Minimum = new(big.Int).Neg(new(big.Int).Set(upper)).String()
+	}
+	scalar.Maximum = upper.Sub(upper, big.NewInt(1)).String()
 	return scalar, nil
 }
 
@@ -169,6 +181,22 @@ func (w *wireAnalyzer) describe(t types.Type) (WireType, error) {
 	if err != nil || !w.contract {
 		return wire, err
 	}
+	wire.Contract = newWireContract(t, wire)
+	base, depth := wirePointerShape(t)
+	wire.Contract.PointerDepth = depth
+	w.seenTypes[typeKey(base)] = true
+	w.applyWireSchema(base, wire)
+	representation, recognized, err := conceptstypes.Underlying(t)
+	if err != nil {
+		return WireType{}, err
+	}
+	if recognized {
+		return w.describeConceptContract(t, wire, representation)
+	}
+	return w.describeStandardContract(wire, base)
+}
+
+func newWireContract(t types.Type, wire WireType) *WireContract {
 	contract := &WireContract{Declared: typeKey(t), InputNull: wire.Nullable || nilableGo(t), OutputNull: wire.Nullable || nilableGo(t), Presence: "value"}
 	if wire.Contract != nil {
 		*contract = *wire.Contract
@@ -176,43 +204,53 @@ func (w *wireAnalyzer) describe(t types.Type) (WireType, error) {
 		contract.InputNull = wire.Nullable || nilableGo(t) || contract.InputNull
 		contract.OutputNull = wire.Nullable || nilableGo(t) || contract.OutputNull
 	}
-	wire.Contract = contract
+	return contract
+}
+
+func wirePointerShape(t types.Type) (types.Type, int) {
 	base := types.Unalias(t)
-	contract.PointerDepth = 0
+	depth := 0
 	for {
 		pointer, ok := base.(*types.Pointer)
 		if !ok {
-			break
+			return base, depth
 		}
-		contract.PointerDepth++
+		depth++
 		base = types.Unalias(pointer.Elem())
 	}
-	w.seenTypes[typeKey(base)] = true
+}
+
+func (w *wireAnalyzer) applyWireSchema(base types.Type, wire WireType) {
 	if schemas, exists := w.profile.WireSchemas[typeKey(base)]; exists {
 		copy := schemas
-		contract.Schemas = &copy
-		contract.InputNull = schemaAcceptsNull(schemas.Input) || wire.Nullable
-		contract.OutputNull = schemaAcceptsNull(schemas.Output) || wire.Nullable
+		wire.Contract.Schemas = &copy
+		wire.Contract.InputNull = schemaAcceptsNull(schemas.Input) || wire.Nullable
+		wire.Contract.OutputNull = schemaAcceptsNull(schemas.Output) || wire.Nullable
 	}
-	representation, recognized, err := conceptstypes.Underlying(t)
-	if err != nil {
-		return WireType{}, err
+}
+
+func (w *wireAnalyzer) describeConceptContract(t types.Type, wire WireType, representation conceptstypes.Representation) (WireType, error) {
+	contract := wire.Contract
+	contract.Concept = typeKey(representation.Declared)
+	if hasMethod(representation.Declared, "ConceptValue") && contract.Schemas == nil {
+		return WireType{}, w.fail(t, "concept codec requires explicit input/output wireSchemas; scalar identity alone does not prove codec acceptance")
 	}
-	if recognized {
-		contract.Concept = typeKey(representation.Declared)
-		if hasMethod(representation.Declared, "ConceptValue") && contract.Schemas == nil {
-			return WireType{}, w.fail(t, "concept codec requires explicit input/output wireSchemas; scalar identity alone does not prove codec acceptance")
-		}
-		// Known scalar codecs take precedence over primitive backing types:
-		// TimeSpan is int64-backed, but its wire representation is a string.
-		format := map[string]string{"Guid": "uuid", "DateOnly": "date", "TimeOnly": "local-time", "TimeSpan": "dotnet-time-span"}[wire.Kind]
-		if format != "" {
-			contract.Scalar = &ScalarContract{GoKind: typeKey(representation.Type), Representation: "string", Format: format}
-		} else if basic, ok := representation.Type.Underlying().(*types.Basic); ok {
-			contract.Scalar, err = scalarContract(basic, w.sizes)
-		}
-		return wire, err
+	// Known scalar codecs take precedence over primitive backing types:
+	// TimeSpan is int64-backed, but its wire representation is a string.
+	format := map[string]string{"Guid": "uuid", "DateOnly": "date", "TimeOnly": "local-time", "TimeSpan": "dotnet-time-span"}[wire.Kind]
+	if format != "" {
+		contract.Scalar = &ScalarContract{GoKind: typeKey(representation.Type), Representation: "string", Format: format}
+		return wire, nil
 	}
+	var err error
+	if basic, ok := representation.Type.Underlying().(*types.Basic); ok {
+		contract.Scalar, err = scalarContract(basic, w.sizes)
+	}
+	return wire, err
+}
+
+func (w *wireAnalyzer) describeStandardContract(wire WireType, base types.Type) (WireType, error) {
+	contract := wire.Contract
 	if wire.Kind == "optional" {
 		contract.Presence = "missing-null-value"
 		contract.InputNull = true
@@ -224,21 +262,27 @@ func (w *wireAnalyzer) describe(t types.Type) (WireType, error) {
 		contract.Scalar = &ScalarContract{GoKind: "time.Time", Representation: "string", Format: "date-time"}
 		return wire, nil
 	}
-	if basic, ok := base.Underlying().(*types.Basic); ok {
-		contract.Scalar, err = scalarContract(basic, w.sizes)
+	switch value := base.Underlying().(type) {
+	case *types.Basic:
+		var err error
+		contract.Scalar, err = scalarContract(value, w.sizes)
+		return wire, err
+	case *types.Array:
+		applyArrayContract(contract, value)
 	}
-	if array, ok := base.Underlying().(*types.Array); ok {
-		length := array.Len()
-		contract.FixedLength = &length
-		contract.ArrayInputLength = "exact"
-		if basic, ok := types.Unalias(array.Elem()).Underlying().(*types.Basic); ok && basic.Kind() == types.Uint8 {
-			contract.ByteArray = true
-			// Arc delegates byte arrays to encoding/json: input zero-fills or
-			// truncates, while output still has exactly the declared length.
-			contract.ArrayInputLength = "zero-fill-or-truncate"
-		}
+	return wire, nil
+}
+
+func applyArrayContract(contract *WireContract, array *types.Array) {
+	length := array.Len()
+	contract.FixedLength = &length
+	contract.ArrayInputLength = "exact"
+	if basic, ok := types.Unalias(array.Elem()).Underlying().(*types.Basic); ok && basic.Kind() == types.Uint8 {
+		contract.ByteArray = true
+		// Arc delegates byte arrays to encoding/json: input zero-fills or
+		// truncates, while output still has exactly the declared length.
+		contract.ArrayInputLength = "zero-fill-or-truncate"
 	}
-	return wire, err
 }
 
 func emptyOmission(t types.Type) bool {
@@ -265,10 +309,21 @@ func unwrapOptional(t types.Type) types.Type {
 	if pointer, ok := t.(*types.Pointer); ok {
 		return types.NewPointer(unwrapOptional(pointer.Elem()))
 	}
-	if named, ok := t.(*types.Named); ok && namedType(named, runtimePath+"/serialization", "Optional") && named.TypeArgs().Len() == 1 {
-		return unwrapOptional(named.TypeArgs().At(0))
+	if element, ok := optionalTypeArgument(t); ok {
+		return unwrapOptional(element)
 	}
 	return t
+}
+
+func optionalTypeArgument(t types.Type) (types.Type, bool) {
+	named, ok := t.(*types.Named)
+	if !ok || !namedType(named, runtimePath+"/serialization", "Optional") {
+		return nil, false
+	}
+	if named.TypeArgs().Len() != 1 {
+		return nil, false
+	}
+	return named.TypeArgs().At(0), true
 }
 
 func validateBuiltinQueryType(t types.Type, collection bool) error {
@@ -276,29 +331,41 @@ func validateBuiltinQueryType(t types.Type, collection bool) error {
 	if pointer, ok := t.(*types.Pointer); ok {
 		return validateBuiltinQueryType(pointer.Elem(), collection)
 	}
-	if _, recognized, err := conceptstypes.Underlying(t); err != nil {
+	if _, recognized, err := conceptstypes.Underlying(t); err != nil || recognized {
 		return err
-	} else if recognized {
-		return nil
 	}
 	if hasMethod(t, "UnmarshalText") {
 		return nil
 	}
-	switch t := t.Underlying().(type) {
-	case *types.Basic:
-		if t.Info()&(types.IsString|types.IsBoolean|types.IsInteger|types.IsFloat) != 0 && t.Kind() != types.Uintptr {
-			return nil
-		}
-	case *types.Slice:
-		if !collection {
-			return validateBuiltinQueryType(t.Elem(), true)
-		}
-	case *types.Array:
-		if !collection {
-			return validateBuiltinQueryType(t.Elem(), true)
+	return validateBuiltinQueryShape(t, collection)
+}
+
+func validateBuiltinQueryShape(t types.Type, collection bool) error {
+	underlying := t.Underlying()
+	if basic, ok := underlying.(*types.Basic); ok && supportedQueryBasic(basic) {
+		return nil
+	}
+	if !collection {
+		if element, ok := queryCollectionElement(underlying); ok {
+			return validateBuiltinQueryType(element, true)
 		}
 	}
 	return fmt.Errorf("unsupported builtin query binding type %s; an explicit binder contract is required", t)
+}
+
+func supportedQueryBasic(basic *types.Basic) bool {
+	return basic.Info()&(types.IsString|types.IsBoolean|types.IsInteger|types.IsFloat) != 0 && basic.Kind() != types.Uintptr
+}
+
+func queryCollectionElement(t types.Type) (types.Type, bool) {
+	switch value := t.(type) {
+	case *types.Slice:
+		return value.Elem(), true
+	case *types.Array:
+		return value.Elem(), true
+	default:
+		return nil, false
+	}
 }
 
 func (w *wireAnalyzer) declaredResponse(field ResponseField) (WireType, error) {

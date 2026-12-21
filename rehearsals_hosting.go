@@ -5,10 +5,12 @@ package arc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/cratis/arc.go/auditing"
@@ -50,7 +52,8 @@ func (b *Builder) WithRehearsal(definition rehearsals.Definition) error {
 // information, each declared rehearsal that has no value of its own in the section and so uses
 // production's.
 func PerRehearsal[T any](b *Builder, section string, factory rehearsals.Factory[T]) (*rehearsals.Instances[T], error) {
-	if b == nil || factory == nil || strings.TrimSpace(section) == "" {
+	invalid := b == nil || factory == nil || strings.TrimSpace(section) == ""
+	if invalid {
 		return nil, ErrInvalidOptions
 	}
 	instances := rehearsals.NewInstances(b.options.RehearsalConfiguration, section, factory)
@@ -104,19 +107,7 @@ func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (co
 		return ctx, false, err
 	}
 	if resolution.Refusal != rehearsals.Accepted {
-		requested := resolution.Requested
-		if !rehearsals.ValidName(requested) {
-			requested = ""
-		}
-		if a.options.Logger != nil {
-			a.options.Logger.WarnContext(ctx, "A request asked for a rehearsal and was refused", "path", r.URL.Path, "rehearsal", requested, "refusal", resolution.Refusal.String())
-		}
-		// An anonymous caller or a header that cannot name a rehearsal could otherwise write
-		// arbitrary entries into the audit trail.
-		if resolution.Refusal != rehearsals.Malformed && principal.IsAuthenticated() && requested != "" {
-			a.record(ctx, auditing.Record{Action: auditing.RehearsalSelectionRefused, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Refusal: resolution.Refusal.Wire()})
-		}
-		a.publish(w, r, http.StatusForbidden, rehearsals.RefusalResponse{Refusal: resolution.Refusal.Wire()})
+		a.refuseRehearsal(w, r, principal, resolution)
 		return ctx, false, nil
 	}
 	if effective := unexpectedRehearsal(r.Header, resolution.Context); effective != "" {
@@ -132,6 +123,26 @@ func (a *Application) admitRehearsal(w http.ResponseWriter, r *http.Request) (co
 	ctx = rehearsals.WithContext(ctx, resolution.Context)
 	a.auditAdmitted(ctx, resolution.Context)
 	return ctx, true, nil
+}
+
+// refuseRehearsal logs and answers a refused rehearsal, and audits the refusal of an
+// authenticated caller with a well-formed name.
+func (a *Application) refuseRehearsal(w http.ResponseWriter, r *http.Request, principal identity.Principal, resolution rehearsals.Resolution) {
+	ctx := r.Context()
+	requested := resolution.Requested
+	if !rehearsals.ValidName(requested) {
+		requested = ""
+	}
+	if a.options.Logger != nil {
+		a.options.Logger.WarnContext(ctx, "A request asked for a rehearsal and was refused", "path", r.URL.Path, "rehearsal", requested, "refusal", resolution.Refusal.String())
+	}
+	// An anonymous caller or a header that cannot name a rehearsal could otherwise write
+	// arbitrary entries into the audit trail.
+	auditable := resolution.Refusal != rehearsals.Malformed && principal.IsAuthenticated() && requested != ""
+	if auditable {
+		a.record(ctx, auditing.Record{Action: auditing.RehearsalSelectionRefused, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Refusal: resolution.Refusal.Wire()})
+	}
+	a.publish(w, r, http.StatusForbidden, rehearsals.RefusalResponse{Refusal: resolution.Refusal.Wire()})
 }
 
 // unexpectedRehearsal returns the effective rehearsal on a mismatch, or empty when the caller's
@@ -159,7 +170,8 @@ func (a *Application) auditAdmitted(ctx context.Context, rehearsal rehearsals.Co
 		return
 	}
 	subject := subjectOf(ctx)
-	if !rehearsal.IsProduction() && (rehearsal.Trust == rehearsals.TrustDevelopment || rehearsal.Trust == rehearsals.TrustPolicy) {
+	trustedSelection := rehearsal.Trust == rehearsals.TrustDevelopment || rehearsal.Trust == rehearsals.TrustPolicy
+	if !rehearsal.IsProduction() && trustedSelection {
 		a.record(ctx, auditing.Record{Action: auditing.NonDefaultContextAccepted, Subject: subject, Tenant: tenant, Rehearsal: name, Detail: rehearsal.Trust.String()})
 	}
 	if rehearsal.AvailabilityOverrides != "" && rehearsal.OverridePermission != rehearsals.PermissionNone {
@@ -221,36 +233,46 @@ func (a *Application) selectableRehearsalsEndpoint(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if requested != "" {
-		confirmed := false
-		for _, name := range selectable.Rehearsals {
-			confirmed = confirmed || strings.EqualFold(name, requested)
-		}
-		action := auditing.Action(0)
-		switch {
-		case purpose == rehearsals.PurposeSelect && confirmed:
-			action = auditing.RehearsalSelectionConfirmed
-		case purpose == rehearsals.PurposeSelect:
-			action = auditing.RehearsalSelectionRefused
-		case !confirmed:
-			action = auditing.RehearsalRevalidationRefused
-		}
-		if action != 0 {
-			// Only a valid name is recorded, so a caller cannot write arbitrary text into the audit trail.
-			if !rehearsals.ValidName(requested) {
-				requested = ""
-			}
-			refusal := ""
-			if !confirmed {
-				refusal = selectable.Refusal
-				if refusal == "" {
-					refusal = rehearsals.WireForbidden
-				}
-			}
-			a.record(ctx, auditing.Record{Action: action, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Detail: selectable.OverridePermission, Refusal: refusal})
-		}
-	}
+	a.auditSelection(ctx, purpose, requested, selectable)
 	a.publish(w, r, http.StatusOK, selectable)
+}
+
+// auditSelection audits a confirmed or refused selection and a refused revalidation of the asked
+// rehearsal.
+func (a *Application) auditSelection(ctx context.Context, purpose rehearsals.Purpose, requested string, selectable rehearsals.SelectableRehearsals) {
+	if requested == "" {
+		return
+	}
+	confirmed := slices.ContainsFunc(selectable.Rehearsals, func(name string) bool { return strings.EqualFold(name, requested) })
+	action := selectionAction(purpose, confirmed)
+	if action == 0 {
+		return
+	}
+	// Only a valid name is recorded, so a caller cannot write arbitrary text into the audit trail.
+	if !rehearsals.ValidName(requested) {
+		requested = ""
+	}
+	a.record(ctx, auditing.Record{Action: action, Subject: subjectOf(ctx), Tenant: tenantOf(ctx), Rehearsal: requested, Detail: selectable.OverridePermission, Refusal: selectionRefusal(confirmed, selectable.Refusal)})
+}
+
+func selectionAction(purpose rehearsals.Purpose, confirmed bool) auditing.Action {
+	switch {
+	case purpose == rehearsals.PurposeSelect && confirmed:
+		return auditing.RehearsalSelectionConfirmed
+	case purpose == rehearsals.PurposeSelect:
+		return auditing.RehearsalSelectionRefused
+	case !confirmed:
+		return auditing.RehearsalRevalidationRefused
+	}
+	return 0
+}
+
+// selectionRefusal is empty for a confirmed selection, otherwise the decided refusal or forbidden.
+func selectionRefusal(confirmed bool, refusal string) string {
+	if confirmed {
+		return ""
+	}
+	return cmp.Or(refusal, rehearsals.WireForbidden)
 }
 
 // identityWithSwitching appends the request rehearsal and what the caller may switch to the
@@ -278,7 +300,7 @@ func (a *Application) identityWithSwitching(ctx context.Context, body []byte) ([
 		return nil, err
 	}
 	body = bytes.TrimSpace(body)
-	if len(body) < 2 || body[0] != '{' || body[len(body)-1] != '}' {
+	if !jsonObject(body) {
 		return nil, fmt.Errorf("the identity is not a JSON object")
 	}
 	spliced := append([]byte(nil), body[:len(body)-1]...)
@@ -286,4 +308,8 @@ func (a *Application) identityWithSwitching(ctx context.Context, body []byte) ([
 		spliced = append(spliced, ',')
 	}
 	return append(spliced, extra[1:]...), nil
+}
+
+func jsonObject(body []byte) bool {
+	return len(body) >= 2 && body[0] == '{' && body[len(body)-1] == '}'
 }

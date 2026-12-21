@@ -64,62 +64,96 @@ func NewMode(generated bool) (*Fixture, error) { return newFixture(generated, ni
 
 func newFixture(generated bool, browserAssets fs.FS) (*Fixture, error) {
 	f := &Fixture{Names: map[string]string{}, states: map[string]*observable.State[[]Item]{}, active: map[string]int{}, changed: make(chan struct{}), shutdown: make(chan struct{})}
-	for _, group := range []string{"alpha", "beta", "pending", "nil", "guarded"} {
-		var state *observable.State[[]Item]
-		var err error
-		switch group {
-		case "pending":
-			state, err = observable.NewPendingState(observable.SubjectOptions[[]Item]{Buffer: 16})
-		case "nil":
-			state, err = observable.NewState[[]Item](nil, observable.SubjectOptions[[]Item]{Buffer: 16})
-		default:
-			items := []Item{{ID: "a", Title: group + "-old"}, {ID: "b", Title: group + "-gone"}}
-			if generated {
-				for i := range items {
-					items[i].CreatedAt = time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
-					items[i].Rank = 7 - i
-					items[i].Enabled = true
-				}
-			}
-			state, err = observable.NewState(items, observable.SubjectOptions[[]Item]{Buffer: 16})
-		}
-		if err != nil {
-			return nil, err
-		}
-		f.states[group] = state
+	if err := f.initializeStates(generated); err != nil {
+		return nil, err
 	}
+	transport := fixtureObservableOptions(browserAssets)
+	builder, err := arc.NewBuilder(arc.Options{OpenResources: func(context.Context) (execution.Resources, error) { return &feedResources{fixture: f}, nil }, HTTP: arc.HTTPOptions{ShutdownTimeout: 5 * time.Second}, Observable: transport})
+	if err != nil {
+		return nil, err
+	}
+	if err := f.registerQuery(builder, generated); err != nil {
+		return nil, err
+	}
+	if err := f.registerDenialGuard(builder); err != nil {
+		return nil, err
+	}
+	if err := f.registerHandlers(builder, browserAssets); err != nil {
+		return nil, err
+	}
+	f.App, err = builder.Build()
+	if err != nil {
+		return nil, err
+	}
+	for _, query := range f.App.Catalog().Queries {
+		f.Names[query.Name] = query.Identity()
+	}
+	return f, nil
+}
+
+func fixtureObservableOptions(browserAssets fs.FS) arc.ObservableOptions {
 	transport := arc.ObservableOptions{}
 	if browserAssets == nil {
 		// Preserve the explicit Node session. Browser mode must use Arc cookies.
 		transport.AnonymousOwner = func(context.Context, *http.Request) (string, error) { return "loopback-client-fixture", nil }
 	}
-	builder, err := arc.NewBuilder(arc.Options{OpenResources: func(context.Context) (execution.Resources, error) { return &feedResources{fixture: f}, nil }, HTTP: arc.HTTPOptions{ShutdownTimeout: 5 * time.Second}, Observable: transport})
-	if err != nil {
-		return nil, err
+	return transport
+}
+
+func (f *Fixture) initializeStates(generated bool) error {
+	for _, group := range []string{"alpha", "beta", "pending", "nil", "guarded"} {
+		state, err := newFixtureState(group, generated)
+		if err != nil {
+			return err
+		}
+		f.states[group] = state
 	}
+	return nil
+}
+
+func newFixtureState(group string, generated bool) (*observable.State[[]Item], error) {
+	switch group {
+	case "pending":
+		return observable.NewPendingState(observable.SubjectOptions[[]Item]{Buffer: 16})
+	case "nil":
+		return observable.NewState[[]Item](nil, observable.SubjectOptions[[]Item]{Buffer: 16})
+	default:
+		items := []Item{{ID: "a", Title: group + "-old"}, {ID: "b", Title: group + "-gone"}}
+		if generated {
+			for i := range items {
+				items[i].CreatedAt = time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+				items[i].Rank = 7 - i
+				items[i].Enabled = true
+			}
+		}
+		return observable.NewState(items, observable.SubjectOptions[[]Item]{Buffer: 16})
+	}
+}
+
+func (f *Fixture) registerQuery(builder *arc.Builder, generated bool) error {
 	if generated {
-		err = generatedconsumerfixture.RegisterArtifacts(builder, generatedconsumerfixture.ArcBindings{ResolveItemFeed: func(_ context.Context, scope *execution.Scope) (generatedconsumerfixture.ItemFeed, error) {
+		return generatedconsumerfixture.RegisterArtifacts(builder, generatedconsumerfixture.ArcBindings{ResolveItemFeed: func(_ context.Context, scope *execution.Scope) (generatedconsumerfixture.ItemFeed, error) {
 			f.signal(func(s *Signals) { s.Resolve++ })
 			return scope.Resources().(*feedResources), nil
 		}})
-	} else {
-		err = queries.RegisterObservable[Item](builder, "All", queries.Function(func(ctx context.Context, args arguments) (observable.Source[[]Item], error) {
-			return (&feedResources{fixture: f}).ForGroup(ctx, args.Group)
-		}), queries.WithPath[arguments]("/items"), queries.WithAuthorization[arguments](metadata.Authorization{AllowAnonymous: true}))
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := builder.Queries().AddEmissionGuard("fixture-denial", func(context.Context, *execution.Scope) (queries.EmissionGuard, error) {
+	return queries.RegisterObservable[Item](builder, "All", queries.Function(func(ctx context.Context, args arguments) (observable.Source[[]Item], error) {
+		return (&feedResources{fixture: f}).ForGroup(ctx, args.Group)
+	}), queries.WithPath[arguments]("/items"), queries.WithAuthorization[arguments](metadata.Authorization{AllowAnonymous: true}))
+}
+
+func (f *Fixture) registerDenialGuard(builder *arc.Builder) error {
+	return builder.Queries().AddEmissionGuard("fixture-denial", func(context.Context, *execution.Scope) (queries.EmissionGuard, error) {
 		return queries.EmissionGuardFunc(func(context.Context, queries.EmissionContext) (queries.EmissionVerdict, error) {
 			if f.deny.Load() {
 				return queries.DenyAndTerminate, nil
 			}
 			return queries.Allow, nil
 		}), nil
-	}); err != nil {
-		return nil, err
-	}
+	})
+}
+
+func (f *Fixture) registerHandlers(builder *arc.Builder, browserAssets fs.FS) error {
 	for pattern, handler := range map[string]http.HandlerFunc{
 		"GET /fixture/ready":    f.ready,
 		"POST /fixture/publish": f.publish,
@@ -135,23 +169,16 @@ func newFixture(generated bool, browserAssets fs.FS) (*Fixture, error) {
 		},
 	} {
 		if err := builder.Handle(pattern, handler); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if browserAssets != nil {
 		handler := http.StripPrefix("/fixture/browser/", http.FileServerFS(browserAssets))
 		if err := builder.Handle("GET /fixture/browser/", handler); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	f.App, err = builder.Build()
-	if err != nil {
-		return nil, err
-	}
-	for _, query := range f.App.Catalog().Queries {
-		f.Names[query.Name] = query.Identity()
-	}
-	return f, nil
+	return nil
 }
 
 func (f *Fixture) ready(w http.ResponseWriter, _ *http.Request) {
@@ -195,49 +222,20 @@ func (f *Fixture) delta(group string, n int) {
 	f.changed = make(chan struct{})
 }
 func (f *Fixture) wait(w http.ResponseWriter, r *http.Request) {
-	value := r.URL.Query().Get("active")
-	if r.URL.Query().Get("event") != "" {
-		value = r.URL.Query().Get("count")
-	}
-	target, err := strconv.Atoi(value)
-	if err != nil || target < 0 {
-		http.Error(w, "invalid active count", http.StatusBadRequest)
+	target, event, group, valid := parseWaitTarget(w, r)
+	if !valid {
 		return
 	}
-	event := r.URL.Query().Get("event")
-	if event != "" {
-		target, err = strconv.Atoi(r.URL.Query().Get("count"))
-		if err != nil || target < 0 {
-			http.Error(w, "invalid event count", 400)
-			return
-		}
-	}
-	group := r.URL.Query().Get("group")
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	for {
 		f.mu.Lock()
-		count := 0
-		for key, value := range f.active {
-			if group == "" || strings.EqualFold(key, group) {
-				count += value
-			}
-		}
-		if event != "" {
-			switch event {
-			case "factory":
-				count = f.signals.Factory
-			case "open":
-				count = f.signals.Open
-			case "close":
-				count = f.signals.Close
-			case "dispose":
-				count = f.signals.Dispose
-			default:
-				f.mu.Unlock()
-				http.Error(w, "unknown event", 400)
-				return
-			}
+		active := f.activeCountLocked(group)
+		count, known := f.waitCountLocked(event, active)
+		if !known {
+			f.mu.Unlock()
+			http.Error(w, "unknown event", 400)
+			return
 		}
 		changed := f.changed
 		f.mu.Unlock()
@@ -251,6 +249,54 @@ func (f *Fixture) wait(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("active=%d, want %d: %v", count, target, ctx.Err()), http.StatusRequestTimeout)
 			return
 		}
+	}
+}
+
+func parseWaitTarget(w http.ResponseWriter, r *http.Request) (int, string, string, bool) {
+	value := r.URL.Query().Get("active")
+	if r.URL.Query().Get("event") != "" {
+		value = r.URL.Query().Get("count")
+	}
+	target, err := strconv.Atoi(value)
+	if err != nil || target < 0 {
+		http.Error(w, "invalid active count", http.StatusBadRequest)
+		return 0, "", "", false
+	}
+	event := r.URL.Query().Get("event")
+	if event != "" {
+		target, err = strconv.Atoi(r.URL.Query().Get("count"))
+		if err != nil || target < 0 {
+			http.Error(w, "invalid event count", 400)
+			return 0, "", "", false
+		}
+	}
+	return target, event, r.URL.Query().Get("group"), true
+}
+
+func (f *Fixture) activeCountLocked(group string) int {
+	count := 0
+	for key, value := range f.active {
+		if group == "" || strings.EqualFold(key, group) {
+			count += value
+		}
+	}
+	return count
+}
+
+func (f *Fixture) waitCountLocked(event string, active int) (int, bool) {
+	switch event {
+	case "":
+		return active, true
+	case "factory":
+		return f.signals.Factory, true
+	case "open":
+		return f.signals.Open, true
+	case "close":
+		return f.signals.Close, true
+	case "dispose":
+		return f.signals.Dispose, true
+	default:
+		return 0, false
 	}
 }
 

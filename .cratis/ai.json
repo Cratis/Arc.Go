@@ -22,7 +22,8 @@
     "cratis/arc/core",
     "cratis/arc/identity",
     "cratis/engineering/go",
-    "cratis/arc/go"
+    "cratis/arc/go",
+    "cratis/direct"
   ],
   "languages": [
     "language-agnostic",

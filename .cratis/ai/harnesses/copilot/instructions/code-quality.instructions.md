@@ -11,6 +11,7 @@ paths:
   - "**/*.ex"
   - "**/*.exs"
   - "**/*.py"
+audience: public
 ---
 <!-- cratis-ai-managed: harnesses/copilot/instructions/code-quality.instructions.md -->
 <!-- cratis-ai: generated Copilot instructions. Do not edit; rules/ is the source. -->

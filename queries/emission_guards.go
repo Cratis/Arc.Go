@@ -85,7 +85,10 @@ type guardEntry struct {
 // AddEmissionGuard appends a named lazy guard factory in declaration order.
 // Factories activate only for authorized observable emissions, not unary queries.
 func (r *Registry) AddEmissionGuard(name string, f Factory[EmissionGuard], keys ...di.Key) error {
-	if r == nil || name == "" || f == nil {
+	if r == nil {
+		return ErrInvalidRegistration
+	}
+	if name == "" || f == nil {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
@@ -140,6 +143,10 @@ func checkSnapshotType(t reflect.Type, seen map[reflect.Type]bool) error {
 	if _, ok := t.MethodByName("Next"); ok {
 		return ErrResponseType
 	}
+	return checkSnapshotKind(t, seen)
+}
+
+func checkSnapshotKind(t reflect.Type, seen map[reflect.Type]bool) error {
 	switch t.Kind() {
 	case reflect.Chan, reflect.Func, reflect.UnsafePointer, reflect.Complex64, reflect.Complex128:
 		return ErrResponseType
@@ -151,17 +158,22 @@ func checkSnapshotType(t reflect.Type, seen map[reflect.Type]bool) error {
 		}
 		return checkSnapshotType(t.Elem(), seen)
 	case reflect.Struct:
-		for i := 0; i < t.NumField(); i++ {
-			field := t.Field(i)
-			if field.Name == "_" {
-				continue
-			}
-			if field.PkgPath != "" {
-				return ErrResponseType
-			}
-			if err := checkSnapshotType(field.Type, seen); err != nil {
-				return err
-			}
+		return checkSnapshotFieldTypes(t, seen)
+	}
+	return nil
+}
+
+func checkSnapshotFieldTypes(t reflect.Type, seen map[reflect.Type]bool) error {
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if field.Name == "_" {
+			continue
+		}
+		if field.PkgPath != "" {
+			return ErrResponseType
+		}
+		if err := checkSnapshotType(field.Type, seen); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -180,32 +192,51 @@ func checkSnapshotValue(v reflect.Value, depth int) error {
 	if v.Type().Implements(reflect.TypeFor[json.Marshaler]()) {
 		return nil
 	}
+	return checkSnapshotChildren(v, depth)
+}
+
+func checkSnapshotChildren(v reflect.Value, depth int) error {
 	switch v.Kind() {
 	case reflect.Interface, reflect.Pointer:
 		if !v.IsNil() {
 			return checkSnapshotValue(v.Elem(), depth+1)
 		}
 	case reflect.Slice, reflect.Array:
-		for i := 0; i < v.Len(); i++ {
-			if err := checkSnapshotValue(v.Index(i), depth+1); err != nil {
-				return err
-			}
-		}
+		return checkSnapshotElements(v, depth)
 	case reflect.Map:
-		it := v.MapRange()
-		for it.Next() {
-			if err := checkSnapshotValue(it.Value(), depth+1); err != nil {
-				return err
-			}
-		}
+		return checkSnapshotMapValues(v, depth)
 	case reflect.Struct:
-		for i := 0; i < v.NumField(); i++ {
-			if v.Type().Field(i).Name == "_" {
-				continue
-			}
-			if err := checkSnapshotValue(v.Field(i), depth+1); err != nil {
-				return err
-			}
+		return checkSnapshotFields(v, depth)
+	}
+	return nil
+}
+
+func checkSnapshotElements(v reflect.Value, depth int) error {
+	for i := 0; i < v.Len(); i++ {
+		if err := checkSnapshotValue(v.Index(i), depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSnapshotMapValues(v reflect.Value, depth int) error {
+	it := v.MapRange()
+	for it.Next() {
+		if err := checkSnapshotValue(it.Value(), depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSnapshotFields(v reflect.Value, depth int) error {
+	for i := 0; i < v.NumField(); i++ {
+		if v.Type().Field(i).Name == "_" {
+			continue
+		}
+		if err := checkSnapshotValue(v.Field(i), depth+1); err != nil {
+			return err
 		}
 	}
 	return nil

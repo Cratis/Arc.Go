@@ -257,3 +257,17 @@ func TestQueryLayoutAliasesAndNoAutomaticPaging(t *testing.T) {
 		t.Fatal("plain list gained paging or unspecified HTTP override", content)
 	}
 }
+
+func TestQueryModelExportCollisionNamesTheSameOwnersEveryRun(t *testing.T) {
+	const want = "TypeScript barrel export collision: a and enum"
+	for run := 0; run < 50; run++ {
+		graph := queryGraph(t)
+		graph.Types = append(graph.Types,
+			modelNode("a", "Shop", "allAccess"),
+			TypeDescriptor{Key: "enum", Name: metadata.TypeName{Namespace: "Shop", Name: "Access"}, Kind: "enum", Flags: true, Members: []EnumMember{{Name: "read", Value: "1"}}})
+		outputs, err := renderTypeScriptQueries(graph)
+		if outputs != nil || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("run %d: outputs %v error %v; want nil and %q", run, outputs, err, want)
+		}
+	}
+}
