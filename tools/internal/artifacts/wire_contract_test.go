@@ -81,42 +81,62 @@ func (Save) Handle() error { return nil }
 		{"double", "float", "", "", 64, false},
 	} {
 		scalar := fields[tc.name].Type.Contract.Scalar
-		if scalar.Representation != tc.representation || scalar.Minimum != tc.minimum || scalar.Maximum != tc.maximum || scalar.Bits != tc.bits || scalar.Unsigned != tc.unsigned {
+		switch {
+		case scalar.Representation != tc.representation, scalar.Minimum != tc.minimum, scalar.Maximum != tc.maximum, scalar.Bits != tc.bits, scalar.Unsigned != tc.unsigned:
 			t.Fatalf("%s: %+v", tc.name, scalar)
 		}
 	}
+	assertContractGraphArrayFields(t, fields)
+
+	assertContractGraphEnumAndProvenance(t, graph)
+
+}
+
+func assertContractGraphArrayFields(t *testing.T, fields map[string]FieldDescriptor) {
+	t.Helper()
 	if got := fields["float"].Type.Contract.Scalar.SpecialValues; !reflect.DeepEqual(got, []string{"NaN", "Infinity", "-Infinity"}) {
 		t.Fatal(got)
 	}
-	if got := fields["fixed"].Type.Contract.FixedLength; got == nil || *got != 3 {
+	switch got := fields["fixed"].Type.Contract.FixedLength; {
+	case got == nil, *got != 3:
 		t.Fatal(got)
 	}
-	if got := fields["empty"].Type.Contract.FixedLength; got == nil || *got != 0 {
+	switch got := fields["empty"].Type.Contract.FixedLength; {
+	case got == nil, *got != 0:
 		t.Fatal(got)
 	}
-	if bytes := fields["bytes"].Type; bytes.Kind != "array" || bytes.Contract.FixedLength == nil || *bytes.Contract.FixedLength != 16 || bytes.Element.Contract.Scalar.Maximum != "255" || !bytes.Contract.ByteArray || bytes.Contract.ArrayInputLength != "zero-fill-or-truncate" {
+	switch bytes := fields["bytes"].Type; {
+	case bytes.Kind != "array", bytes.Contract.FixedLength == nil, *bytes.Contract.FixedLength != 16, bytes.Element.Contract.Scalar.Maximum != "255", !bytes.Contract.ByteArray, bytes.Contract.ArrayInputLength != "zero-fill-or-truncate":
 		t.Fatal(bytes)
 	}
-	if !fields["fixed"].Presence.OutputRequired || fields["fixed"].Presence.InputRequired {
+	switch {
+	case !fields["fixed"].Presence.OutputRequired, fields["fixed"].Presence.InputRequired:
 		t.Fatal(fields["fixed"])
 	}
+}
+
+func assertContractGraphEnumAndProvenance(t *testing.T, graph *Graph) {
+	t.Helper()
 	var enum *TypeDescriptor
 	for i := range graph.Types {
 		if graph.Types[i].Kind == "enum" {
 			enum = &graph.Types[i]
 		}
 	}
-	if enum == nil || !enum.Flags || enum.Scalar.Maximum != "18446744073709551615" || enum.Members[1].Value != "18446744073709551615" {
+	switch {
+	case enum == nil, !enum.Flags, enum.Scalar.Maximum != "18446744073709551615", enum.Members[1].Value != "18446744073709551615":
 		t.Fatal(enum)
 	}
 	data, err := json.Marshal(graph)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "18446744073709551615") || strings.Contains(string(data), "go/types") {
+	switch {
+	case !strings.Contains(string(data), "18446744073709551615"), strings.Contains(string(data), "go/types"):
 		t.Fatal(string(data))
 	}
-	if graph.Assertions.Provenance != "application-profile-assertion" || graph.Assertions.SecurityVerification != "not-verified-by-route-expectations" {
+	switch {
+	case graph.Assertions.Provenance != "application-profile-assertion", graph.Assertions.SecurityVerification != "not-verified-by-route-expectations":
 		t.Fatal(graph.Assertions)
 	}
 }
@@ -190,11 +210,13 @@ func (Save) Handle() error { return nil }
 		{"optional", "missing", true, false, true}, {"promoted", "zero", false, false, false},
 	} {
 		presence := fields[tc.name].Presence
-		if presence.InputMissing != tc.missing || presence.InputNull != tc.null || presence.OutputRequired != tc.required || presence.OutputNull != tc.outnull || presence.InputRequired {
+		switch {
+		case presence.InputMissing != tc.missing, presence.InputNull != tc.null, presence.OutputRequired != tc.required, presence.OutputNull != tc.outnull, presence.InputRequired:
 			t.Fatalf("%s: %+v", tc.name, presence)
 		}
 	}
-	if !fields["promoted"].Presence.EmbeddedParentNullable || !fields["list"].Type.Element.Contract.OutputNull || fields["optional"].Type.Contract.Presence != "missing-null-value" {
+	switch {
+	case !fields["promoted"].Presence.EmbeddedParentNullable, !fields["list"].Type.Element.Contract.OutputNull, fields["optional"].Type.Contract.Presence != "missing-null-value":
 		t.Fatal(fields)
 	}
 	// These expected instances are source-derived, not generated from the graph.
@@ -256,7 +278,8 @@ type Save struct { Value Wide }; func (Save) Handle() error { return nil }`, "sa
 			if _, err := freshContractGraph(t, analyses, contractProfile(), false); err != nil {
 				t.Fatal("OpenAPI analysis:", err)
 			}
-			if _, err := freshContractGraph(t, analyses, contractProfile(), true); err == nil || !strings.Contains(err.Error(), tc.message) {
+			switch _, err := freshContractGraph(t, analyses, contractProfile(), true); {
+			case err == nil, !strings.Contains(err.Error(), tc.message):
 				t.Fatalf("TS admission: %v, want %s", err, tc.message)
 			}
 		})
@@ -288,19 +311,24 @@ func (Listing) Find(Args) (Listing, error) { return Listing{}, nil }
 		t.Fatal(err)
 	}
 	params := fieldsByName(graph.Queries[0].Parameters)
-	if !params["ID"].Required || params["ID"].Binding.Missing != "error" || params["ID"].Presence.InputRequired {
+	switch {
+	case !params["ID"].Required, params["ID"].Binding.Missing != "error", params["ID"].Presence.InputRequired:
 		t.Fatal(params)
 	}
-	if params["enabled"].Default != "false" || params["enabled"].Binding.Missing != "default" || params["wide"].Default != "18446744073709551615" {
+	switch {
+	case params["enabled"].Default != "false", params["enabled"].Binding.Missing != "default", params["wide"].Default != "18446744073709551615":
 		t.Fatal(params)
 	}
-	if params["value"].Binding.EmptyAsMissing || params["value"].Binding.NullAsMissing || !params["tags"].Binding.CaseInsensitive || params["tags"].Binding.Encoding != "csv-or-json-array" {
+	switch {
+	case params["value"].Binding.EmptyAsMissing, params["value"].Binding.NullAsMissing, !params["tags"].Binding.CaseInsensitive, params["tags"].Binding.Encoding != "csv-or-json-array":
 		t.Fatal(params)
 	}
-	if params["optionalTags"].Binding.Encoding != "csv-or-json-array" || params["bytes"].Binding.FixedLength == nil || *params["bytes"].Binding.FixedLength != 2 || params["key"].Binding.Encoding != "scalar-text" || params["key"].Binding.FixedLength != nil {
+	switch {
+	case params["optionalTags"].Binding.Encoding != "csv-or-json-array", params["bytes"].Binding.FixedLength == nil, *params["bytes"].Binding.FixedLength != 2, params["key"].Binding.Encoding != "scalar-text", params["key"].Binding.FixedLength != nil:
 		t.Fatal(params)
 	}
-	if len(graph.Endpoints) != 1 || graph.Endpoints[0].Method != "GET" {
+	switch {
+	case len(graph.Endpoints) != 1, graph.Endpoints[0].Method != "GET":
 		t.Fatal(graph.Endpoints)
 	}
 }
@@ -316,7 +344,8 @@ func (*ID) UnmarshalText([]byte) error { panic("analysis executed codec") }
 type Save struct { ID *ID }; func (Save) Handle() error { panic("analysis executed handler") }
 `
 	profile := contractProfile()
-	if _, err := contractGraph(t, source, profile, false); err == nil || !strings.Contains(err.Error(), "concept codec requires") {
+	switch _, err := contractGraph(t, source, profile, false); {
+	case err == nil, !strings.Contains(err.Error(), "concept codec requires"):
 		t.Fatal(err)
 	}
 	profile.WireSchemas = map[string]WireSchemas{"example.test/consumer.ID": {Input: json.RawMessage(`{"type":"integer","maximum":18446744073709551615}`), Output: json.RawMessage(`{"type":"integer"}`)}}
@@ -325,7 +354,8 @@ type Save struct { ID *ID }; func (Save) Handle() error { panic("analysis execut
 		t.Fatal(err)
 	}
 	wire := graph.Commands[0].Fields[0].Type.Contract
-	if wire.Concept != "example.test/consumer.ID" || wire.Scalar.Maximum != "18446744073709551615" || wire.Schemas == nil || wire.PointerDepth != 1 {
+	switch {
+	case wire.Concept != "example.test/consumer.ID", wire.Scalar.Maximum != "18446744073709551615", wire.Schemas == nil, wire.PointerDepth != 1:
 		t.Fatal(wire)
 	}
 }
@@ -340,26 +370,37 @@ type Value struct{}; func (Value) Handle() (commands.Outcome[int], error) { retu
 	if err != nil {
 		t.Fatal(err)
 	}
-	if graph.Commands[0].ResponseKind != "none" || graph.Commands[1].ResponseKind != "value" || graph.Commands[1].Response.Contract.Scalar.Representation != "integer" {
+	switch {
+	case graph.Commands[0].ResponseKind != "none", graph.Commands[1].ResponseKind != "value", graph.Commands[1].Response.Contract.Scalar.Representation != "integer":
 		t.Fatal(graph.Commands)
 	}
-	for _, contract := range graph.Framework {
-		for _, field := range contract.Fields {
-			if field.Name == "members" || field.Name == "validationResults" || field.Name == "exceptionMessages" {
-				if !field.Presence.OutputRequired || field.Presence.OutputNull || field.Optional || field.Type.Nullable {
-					t.Fatal(contract.Key, field)
-				}
-			}
-		}
-	}
+	assertContractGraphRequiredFrameworkArrays(t, graph)
+
 	source := "//arc:command\ntype Save struct{}; func (Save) Handle() (int, error) { return 0, nil }"
-	if _, err := contractGraph(t, source, contractProfile(), false); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	switch _, err := contractGraph(t, source, contractProfile(), false); {
+	case err == nil, !strings.Contains(err.Error(), "ambiguous"):
 		t.Fatal(err)
 	}
 	profile := contractProfile()
 	profile.ResponseFields["Shop.Save"] = map[string]ResponseField{"response": {Schema: json.RawMessage(`{"type":"integer"}`)}}
-	if graph, err := contractGraph(t, source, profile, false); err != nil || graph.Commands[0].Response.Contract.Schemas == nil {
+	switch graph, err := contractGraph(t, source, profile, false); {
+	case err != nil, graph.Commands[0].Response.Contract.Schemas == nil:
 		t.Fatal(graph, err)
+	}
+}
+
+func assertContractGraphRequiredFrameworkArrays(t *testing.T, graph *Graph) {
+	t.Helper()
+	for _, contract := range graph.Framework {
+		for _, field := range contract.Fields {
+			switch field.Name {
+			case "members", "validationResults", "exceptionMessages":
+				switch {
+				case !field.Presence.OutputRequired, field.Presence.OutputNull, field.Optional, field.Type.Nullable:
+					t.Fatal(contract.Key, field)
+				}
+			}
+		}
 	}
 }
 
@@ -373,20 +414,25 @@ func TestFrameworkArrayAndPayloadExamplesAreIndependentOfClientOptionality(t *te
 		if err := json.Unmarshal(data, &object); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"validationResults", "exceptionMessages", "members", "roles"} {
-			if field, exists := object[name]; exists && string(field) != "[]" {
-				t.Fatalf("%s: %s", name, data)
-			}
+		assertFrameworkPayloadExample(t, data, object)
+	}
+}
+
+func assertFrameworkPayloadExample(t *testing.T, data []byte, object map[string]json.RawMessage) {
+	t.Helper()
+	for _, name := range []string{"validationResults", "exceptionMessages", "members", "roles"} {
+		if field, exists := object[name]; exists && string(field) != "[]" {
+			t.Fatalf("%s: %s", name, data)
 		}
-		if _, exists := object["data"]; exists {
-			t.Fatal(string(data))
-		}
-		if _, exists := object["response"]; exists {
-			t.Fatal(string(data))
-		}
-		if field, exists := object["details"]; exists && string(field) != "null" {
-			t.Fatal(string(data))
-		}
+	}
+	if _, exists := object["data"]; exists {
+		t.Fatal(string(data))
+	}
+	if _, exists := object["response"]; exists {
+		t.Fatal(string(data))
+	}
+	if field, exists := object["details"]; exists && string(field) != "null" {
+		t.Fatal(string(data))
 	}
 }
 
@@ -427,7 +473,8 @@ func TestContractProfileAssertionsRejectUnknownAndContradictoryReferences(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			profile := contractProfile()
 			tc.mutate(&profile)
-			if _, err := contractGraph(t, source, profile, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+			switch _, err := contractGraph(t, source, profile, false); {
+			case err == nil, !strings.Contains(err.Error(), tc.want):
 				t.Fatalf("got %v want %s", err, tc.want)
 			}
 		})
