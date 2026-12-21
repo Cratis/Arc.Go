@@ -19,37 +19,61 @@ func TestQueryStatusPrecedence(t *testing.T) {
 		for _, authorized := range []bool{false, true} {
 			for _, valid := range []bool{false, true} {
 				for _, exceptions := range []bool{false, true} {
-					d := queries.Details{Ready: ready, Authorized: authorized}
-					if !valid {
-						d.ValidationResults = []validation.Result{{Severity: validation.Warning}}
-					}
-					if exceptions {
-						d.ExceptionMessages = []string{"error"}
-					}
-					result := queries.NewResult(d, serialization.Optional[int]{})
-					want := 200
-					if !authorized {
-						want = 403
-					} else if !valid {
-						want = 400
-					} else if !ready {
-						want = 202
-					} else if exceptions {
-						want = 500
-					}
-					if result.StatusCode() != want {
-						t.Fatalf("status = %d, want %d for %#v", result.StatusCode(), want, d)
-					}
+					assertQueryStatusCase(t, queryStatusCase{
+						ready: ready, authorized: authorized, valid: valid, exceptions: exceptions,
+					})
 				}
 			}
 		}
 	}
 }
 
+type queryStatusCase struct {
+	ready      bool
+	authorized bool
+	valid      bool
+	exceptions bool
+}
+
+func assertQueryStatusCase(t *testing.T, tc queryStatusCase) {
+	t.Helper()
+	d := queries.Details{Ready: tc.ready, Authorized: tc.authorized}
+	if !tc.valid {
+		d.ValidationResults = []validation.Result{{Severity: validation.Warning}}
+	}
+	if tc.exceptions {
+		d.ExceptionMessages = []string{"error"}
+	}
+	result := queries.NewResult(d, serialization.Optional[int]{})
+	want := tc.expectedStatus()
+	if result.StatusCode() != want {
+		t.Fatalf("status = %d, want %d for %#v", result.StatusCode(), want, d)
+	}
+}
+
+func (tc queryStatusCase) expectedStatus() int {
+	if !tc.authorized {
+		return 403
+	}
+	if !tc.valid {
+		return 400
+	}
+	if !tc.ready {
+		return 202
+	}
+	if tc.exceptions {
+		return 500
+	}
+	return 200
+}
+
 func TestNullIsReadyAndAbsentIsPending(t *testing.T) {
 	result := queries.Success[*int](concepts.UUID{}, nil)
 	value, present := result.Data()
-	if !present || value != nil || !result.IsSuccess() {
+	if !present || value != nil {
+		t.Fatal("null emission is not ready")
+	}
+	if !result.IsSuccess() {
 		t.Fatal("null emission is not ready")
 	}
 	pending := queries.NotReady[*int](concepts.UUID{})
@@ -70,9 +94,17 @@ func TestQueryOwnsSlicesButNotApplicationItems(t *testing.T) {
 	copy.ChangeSet.Added[0] = "changed again"
 	copy.ValidationResults[0].Members[0] = "changed again"
 	got := result.Details()
-	if got.ChangeSet.Added[0] != "one" || got.ValidationResults[0].Members[0] != "name" || got.ExceptionMessages[0] != "safe" {
+	if got.ChangeSet.Added[0] != "one" {
 		t.Fatalf("mutated details %#v", got)
 	}
+	if got.ValidationResults[0].Members[0] != "name" || got.ExceptionMessages[0] != "safe" {
+		t.Fatalf("mutated details %#v", got)
+	}
+	assertUnsupportedQueryValuesFailSerialization(t)
+}
+
+func assertUnsupportedQueryValuesFailSerialization(t *testing.T) {
+	t.Helper()
 	if _, err := json.Marshal(queries.Success(concepts.UUID{}, make(chan int))); err == nil {
 		t.Fatal("unsupported data silently serialized")
 	}
