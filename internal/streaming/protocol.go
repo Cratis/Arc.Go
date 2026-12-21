@@ -186,14 +186,24 @@ func parseWSSubscribe(body []byte) (WSControl, error) {
 }
 
 func parseWSUnsubscribe(body []byte) (WSControl, error) {
-	var unsubscribe struct {
+	target, err := ParseSubscriptionTarget(body)
+	if err != nil {
+		return WSControl{}, err
+	}
+	return WSControl{Type: "Unsubscribe", QueryID: target.QueryID, Revision: target.Revision}, nil
+}
+
+// ParseSubscriptionTarget decodes only the query ID and revision of a control
+// whose envelope has already been checked for ambiguous members.
+func ParseSubscriptionTarget(body []byte) (SSEControl, error) {
+	var target struct {
 		QueryID  string    `json:"queryId"`
 		Revision *Revision `json:"revision"`
 	}
-	if err := json.Unmarshal(body, &unsubscribe); err != nil || !validControlID(unsubscribe.QueryID) {
-		return WSControl{}, ErrControl
+	if json.Unmarshal(body, &target) != nil || !validControlID(target.QueryID) {
+		return SSEControl{}, ErrControl
 	}
-	return WSControl{Type: "Unsubscribe", QueryID: unsubscribe.QueryID, Revision: unsubscribe.Revision}, nil
+	return SSEControl{QueryID: target.QueryID, Revision: target.Revision}, nil
 }
 
 func uniqueJSON(body []byte) error {
