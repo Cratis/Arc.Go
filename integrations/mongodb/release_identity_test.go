@@ -39,7 +39,8 @@ func collisionRelease[T any](t *testing.T, documents []bson.Raw, reversed []T) {
 		return &recordingCollection{total: 2, cursor: cursor}, nil
 	}
 	result, err := renderer.Execute(t.Context(), Find[T]{}, queries.QueryContext{})
-	if !released || !errors.Is(err, ErrValue) || result.Data != nil || result.TotalItems != 0 || cursor.closes != 1 {
+	switch {
+	case !released, !errors.Is(err, ErrValue), result.Data != nil, result.TotalItems != 0, cursor.closes != 1:
 		t.Fatalf("ambiguous release: %v, %v, released %v, closes %d", result, err, released, cursor.closes)
 	}
 }
