@@ -29,6 +29,26 @@ They must be validated before normalization in live tests.
   `queries/ServerSentEventHubConnection.ts`, and `queries/reconcileQueryData.ts`:
   actual consumer defaults, subscribe/unsubscribe, and collection reconstruction.
 
+## Hub Subscribe refusals
+
+The [Arc HTTP contract's Multiplexed hubs section](https://github.com/Cratis/Arc/blob/7c1e78075b737df64f69fddfaae83374f75e3612/Documentation/http-contract.md#multiplexed-hubs)
+at `7c1e78075b737df64f69fddfaae83374f75e3612` defines valid revisions, duplicate
+and stale handling, and the revision-echoing `Unauthorized` frame. It does not
+specify the SSE status for missing caller identity or the WebSocket close behavior
+for malformed revisions. At that pin, `ObservableQueryDemultiplexer.cs` returns
+401 for generic SSE subscription denial and 400 for an invalid decoded revision;
+the WebSocket Subscribe handler ignores an invalid decoded revision. The C#
+`and_original_is_unauthorized_after_replacement_is_installed` SSE spec covers a
+late pipeline denial, not a refusal already queued for delivery.
+
+No upstream vector at this pin covers a Subscribe refused for missing caller
+identity. The local source-derived `hub.json` pins the payload-less `Unauthorized`
+frame, `revisions.json` pins generic ownership transitions, and `sse-control.json`
+records generic 401 and 400 cases. None combines caller identity and revision
+validation or exercises a pending refusal at the writer. The paired HTTP
+checkpoint covers snapshot GET/QUERY, not hubs. The Go hub specs characterize
+these refusal cases without changing the pinned fixtures.
+
 ## Findings affecting the Go port
 
 1. The default JavaScript transport is one multiplexed WebSocket connection,

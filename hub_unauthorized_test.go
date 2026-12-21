@@ -5,6 +5,9 @@ package arc_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -67,6 +70,36 @@ func TestHubUnauthorizedRevisionAdmission(t *testing.T) {
 	}
 }
 
+func TestHubIdentityDeniedSubscribeRejectsMalformedRevision(t *testing.T) {
+	for _, transport := range []string{"SSE", "WebSocket"} {
+		t.Run(transport, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				revision json.Number
+			}{
+				{"zero", "0"},
+				{"exponent", "1e0"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					h := openUnauthorizedHub(t, transport, nil)
+					delete(h.denied, "arguments") // only the revision is malformed
+					h.subscribe(tc.revision, h.denied, http.StatusBadRequest)
+					if transport == "WebSocket" {
+						flags, body, err := h.readWireFrame()
+						if !errors.Is(err, io.EOF) || flags != 0 || len(body) != 0 {
+							t.Fatalf("got WebSocket frame %x %q or read error %v, want EOF without a frame", flags, body, err)
+						}
+						return
+					}
+					// The rejected POST emits no frame and does not claim the ID or close the stream.
+					h.subscribe(1, h.allowed, http.StatusOK)
+					requireUnauthorizedHubFrame(t, h.read(), "QueryResult", 1)
+				})
+			}
+		})
+	}
+}
+
 type pendingHubReplacement struct{ reading, closed chan struct{} }
 
 func (p *pendingHubReplacement) Open(context.Context) (observable.Stream[builderModel], error) {
@@ -94,8 +127,9 @@ func awaitHubReplacement(t *testing.T, done <-chan struct{}, waitingFor string) 
 }
 
 type unauthorizedHubTest struct {
-	subscribe                func(int, map[string]any, int)
+	subscribe                func(any, map[string]any, int)
 	read                     func() map[string]any
+	readWireFrame            func() (byte, []byte, error)
 	barrier                  func()
 	allowed, denied, pending map[string]any
 	state                    *observable.State[builderModel]
@@ -153,7 +187,7 @@ func openUnauthorizedHubTransport(t *testing.T, transport string, server *httpte
 	if transport == "SSE" {
 		client := openTestHub(t, server, nil)
 		return unauthorizedHubTest{
-			subscribe: func(revision int, request map[string]any, status int) {
+			subscribe: func(revision any, request map[string]any, status int) {
 				client.control(t, "/subscribe", "q", revision, request, nil, status)
 			},
 			read:    func() map[string]any { return readSSEResult(t, client.reader) },
@@ -166,10 +200,11 @@ func openUnauthorizedHubTransport(t *testing.T, transport string, server *httpte
 	}
 	client.message(t) // Connected
 	return unauthorizedHubTest{
-		subscribe: func(revision int, request map[string]any, _ int) {
+		subscribe: func(revision any, request map[string]any, _ int) {
 			client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": revision, "payload": request})
 		},
-		read: func() map[string]any { return client.message(t) },
+		read:          func() map[string]any { return client.message(t) },
+		readWireFrame: func() (byte, []byte, error) { return client.readWireWSFrame(t) },
 		barrier: func() {
 			client.send(t, map[string]any{"type": "Ping", "timestamp": 123})
 			if message := client.message(t); message["type"] != "Pong" || message["timestamp"] != float64(123) {
