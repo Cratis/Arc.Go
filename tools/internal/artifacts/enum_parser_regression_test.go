@@ -38,7 +38,8 @@ func TestImportedEnumParserRejectsStaleMembersBeforePublication(t *testing.T) {
 			before := outputInventory(t, dir)
 			for _, check := range []bool{false, true} {
 				err := Generate(t.Context(), Config{Dir: dir, TypeScriptOut: "web", Check: check})
-				if err == nil || !strings.Contains(err.Error(), "imported enum parser for Access is stale; run arc-gen on example.test/consumer/access") {
+				switch {
+				case err == nil, !strings.Contains(err.Error(), "imported enum parser for Access is stale; run arc-gen on example.test/consumer/access"):
 					t.Fatalf("check=%v admitted stale parser: %v", check, err)
 				}
 				assertOutputInventory(t, dir, before)
@@ -77,7 +78,8 @@ func TestImportedEnumParserGoOnlyCheckRequiresSelectingEnumPackage(t *testing.T)
 	for _, pattern := range []string{"./access", "./..."} {
 		t.Run(pattern, func(t *testing.T) {
 			err := Generate(t.Context(), Config{Dir: dir, Patterns: []string{pattern}, Check: true})
-			if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "access", Filename)+": generated adapters are stale") {
+			switch {
+			case err == nil, !strings.Contains(err.Error(), filepath.Join(dir, "access", Filename)+": generated adapters are stale"):
 				t.Fatalf("pattern=%s did not detect stale enum output: %v", pattern, err)
 			}
 			assertOutputInventory(t, dir, before)
@@ -149,46 +151,68 @@ func TestEnumParserOpenAPICommandInputRefusesLocalAndImportedProfiles(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			found := false
-			for _, node := range graph.Types {
-				if node.Kind == "enum" {
-					found = true
-					if node.EnumDomain != "int32-parser" {
-						t.Fatal("parser projected as ordinary open integer", node)
-					}
-				}
+			assertEnumParserRegressionDomain(t, graph)
+			assertEnumParserRegressionRenderRefusal(t, graph)
+			assertEnumParserRegressionConsumer(t, dir, testImport, typ)
+			assertEnumParserRegressionPublishRefusal(t, dir)
+		})
+	}
+}
+
+func assertEnumParserRegressionDomain(t *testing.T, graph *Graph) {
+	t.Helper()
+	found := false
+	for _, node := range graph.Types {
+		if node.Kind == "enum" {
+			found = true
+			if node.EnumDomain != "int32-parser" {
+				t.Fatal("parser projected as ordinary open integer", node)
 			}
-			if !found {
-				t.Fatal("missing command-input enum")
-			}
-			for _, candidate := range []*Graph{graph, openAPICloneGraph(t, graph)} {
-				document, err := renderOpenAPI(candidate)
-				if err == nil || !strings.Contains(err.Error(), "Int32 enum parser input semantics") || len(document.bytes()) != 0 {
-					t.Fatalf("parser published misleading input schema: %v\n%s", err, document.bytes())
-				}
-			}
-			// Pin the generated runtime behavior responsible for refusing the
-			// integer-only schema: strings succeed, undeclared numeric 2 fails.
-			generate(t, Config{Dir: dir})
-			put(t, filepath.Join(dir, "consumer_test.go"), "package consumer\n"+testImport+`import ("testing"; "encoding/json")
+		}
+	}
+	if !found {
+		t.Fatal("missing command-input enum")
+	}
+}
+
+func assertEnumParserRegressionRenderRefusal(t *testing.T, graph *Graph) {
+	t.Helper()
+	for _, candidate := range []*Graph{graph, openAPICloneGraph(t, graph)} {
+		document, err := renderOpenAPI(candidate)
+		switch {
+		case err == nil, !strings.Contains(err.Error(), "Int32 enum parser input semantics"), len(document.bytes()) != 0:
+			t.Fatalf("parser published misleading input schema: %v\n%s", err, document.bytes())
+		}
+	}
+}
+
+func assertEnumParserRegressionConsumer(t *testing.T, dir, testImport, typ string) {
+	t.Helper()
+	// Pin the generated runtime behavior responsible for refusing the
+	// integer-only schema: strings succeed, undeclared numeric 2 fails.
+	generate(t, Config{Dir: dir})
+	put(t, filepath.Join(dir, "consumer_test.go"), "package consumer\n"+testImport+`import ("testing"; "encoding/json")
 func TestParserInputContract(t *testing.T) {
  var value `+typ+`
  if err := json.Unmarshal([]byte("\"Read\""), &value); err != nil || value != 1 { t.Fatalf("value=%v error=%v", value, err) }
  if err := json.Unmarshal([]byte("2"), &value); err == nil || value != 1 { t.Fatalf("numeric input accepted or mutated receiver: value=%v error=%v", value, err) }
 }
 `)
-			testEnumConsumer(t, dir)
-			profile := contractProfile()
-			profile.OpenAPI.Out = "openapi.json"
-			before := outputInventory(t, dir)
-			for _, check := range []bool{false, true} {
-				err := Generate(t.Context(), Config{Dir: dir, Profile: &profile, Check: check})
-				if err == nil || !strings.Contains(err.Error(), "Int32 enum parser input semantics") {
-					t.Fatalf("check=%v published parser OpenAPI: %v", check, err)
-				}
-				assertOutputInventory(t, dir, before)
-			}
-		})
+	testEnumConsumer(t, dir)
+}
+
+func assertEnumParserRegressionPublishRefusal(t *testing.T, dir string) {
+	t.Helper()
+	profile := contractProfile()
+	profile.OpenAPI.Out = "openapi.json"
+	before := outputInventory(t, dir)
+	for _, check := range []bool{false, true} {
+		err := Generate(t.Context(), Config{Dir: dir, Profile: &profile, Check: check})
+		switch {
+		case err == nil, !strings.Contains(err.Error(), "Int32 enum parser input semantics"):
+			t.Fatalf("check=%v published parser OpenAPI: %v", check, err)
+		}
+		assertOutputInventory(t, dir, before)
 	}
 }
 
