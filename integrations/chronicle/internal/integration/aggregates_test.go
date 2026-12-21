@@ -17,6 +17,7 @@ import (
 	"github.com/cratis/arc.go/integrations/chronicle/sdk"
 	"github.com/cratis/arc.go/validation"
 	"github.com/cratis/chronicle.go"
+	"github.com/cratis/chronicle.go/events"
 )
 
 type AuthorAggregate struct {
@@ -67,7 +68,8 @@ func TestIncompatibleAggregateRoutesOnSameSourceRejectWithoutPersistence(t *test
 	t.Cleanup(func() { require(t, app.Shutdown(context.Background())) })
 	result, err := app.Commands().Execute(ctx, CreatePair{ID: "same"})
 	records := history(t, ctx, client, store, "Default", "same")
-	if result.IsSuccess() || !errors.Is(err, integration.ErrMismatch) || result.Completion().Disposition != commands.NotCommitted || len(records) != 0 {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, integration.ErrMismatch), result.Completion().Disposition != commands.NotCommitted, len(records) != 0:
 		t.Fatal(result, err, records)
 	}
 }
@@ -84,6 +86,45 @@ func TestCompetingAggregateDecisionsAreAtomicAcrossTargets(t *testing.T) {
 	require(t, adapter.Install(builder))
 	factory, err := integration.DefineAggregate(func(root *integration.AggregateRoot) *AuthorAggregate { return &AuthorAggregate{AggregateRoot: root} }, integration.OnAggregateEvent(func(a *AuthorAggregate, e AuthorCreated) error { a.Name = e.Name; return nil }))
 	require(t, err)
+	registerCompetingAggregateDecision(t, builder, factory)
+	app, err := builder.Build()
+	require(t, err)
+	require(t, app.Start(ctx))
+	defer func() { require(t, app.Shutdown(context.Background())) }()
+	finished := make(chan competingAggregateOutcome, 2)
+	for _, target := range []string{"A", "B"} {
+		go func() {
+			result, err := app.Commands().Execute(ctx, RaceAuthor{ID: "same", Target: target})
+			finished <- competingAggregateOutcome{target, result, err}
+		}()
+	}
+	successes := 0
+	for range 2 {
+		outcome := <-finished
+		records := history(t, ctx, client, store, "Default", outcome.target)
+		if outcome.result.IsSuccess() {
+			require(t, outcome.err)
+			successes++
+			if len(records) != 1 {
+				t.Fatal(records)
+			}
+		} else {
+			assertCompetingAggregateOutcomeRejected(t, outcome, records)
+		}
+	}
+	if successes != 1 || len(history(t, ctx, client, store, "Default", "same")) != 1 {
+		t.Fatal("competing decisions did not reject atomically", successes)
+	}
+}
+
+type competingAggregateOutcome struct {
+	target string
+	result commands.Result[any]
+	err    error
+}
+
+func registerCompetingAggregateDecision(t *testing.T, builder *arc.Builder, factory *integration.AggregateFactory[*AuthorAggregate]) {
+	t.Helper()
 	var loaded sync.WaitGroup
 	loaded.Add(2)
 	require(t, commands.Register[RaceAuthor](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, c RaceAuthor) (integration.EventBatch, error) {
@@ -102,43 +143,15 @@ func TestCompetingAggregateDecisionsAreAtomicAcrossTargets(t *testing.T) {
 		}
 		return integration.Events(integration.EventForSource(integration.EventSourceID(c.Target), AuthorCreated{Name: "side"})), nil
 	}), commands.WithNoResponse[RaceAuthor]()))
-	app, err := builder.Build()
-	require(t, err)
-	require(t, app.Start(ctx))
-	defer func() { require(t, app.Shutdown(context.Background())) }()
-	type outcome struct {
-		target string
-		result commands.Result[any]
-		err    error
+}
+
+func assertCompetingAggregateOutcomeRejected(t *testing.T, outcome competingAggregateOutcome, records []events.Appended) {
+	t.Helper()
+	if outcome.err == nil || len(records) != 0 {
+		t.Fatal("rejected target persisted", outcome, records)
 	}
-	finished := make(chan outcome, 2)
-	for _, target := range []string{"A", "B"} {
-		go func() {
-			result, err := app.Commands().Execute(ctx, RaceAuthor{ID: "same", Target: target})
-			finished <- outcome{target, result, err}
-		}()
-	}
-	successes := 0
-	for range 2 {
-		outcome := <-finished
-		records := history(t, ctx, client, store, "Default", outcome.target)
-		if outcome.result.IsSuccess() {
-			require(t, outcome.err)
-			successes++
-			if len(records) != 1 {
-				t.Fatal(records)
-			}
-		} else {
-			if outcome.err == nil || len(records) != 0 {
-				t.Fatal("rejected target persisted", outcome, records)
-			}
-			findings := outcome.result.Details().ValidationResults
-			if len(findings) != 1 || findings[0].Reason != validation.ConcurrencyViolation {
-				t.Fatal(outcome.result.Details(), outcome.err)
-			}
-		}
-	}
-	if successes != 1 || len(history(t, ctx, client, store, "Default", "same")) != 1 {
-		t.Fatal("competing decisions did not reject atomically", successes)
+	findings := outcome.result.Details().ValidationResults
+	if len(findings) != 1 || findings[0].Reason != validation.ConcurrencyViolation {
+		t.Fatal(outcome.result.Details(), outcome.err)
 	}
 }
