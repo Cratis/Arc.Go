@@ -96,7 +96,7 @@ func postHub(t *testing.T, client *http.Client, server *httptest.Server, path, b
 		t.Fatalf("status/body = %d/%q, want %d/empty: %v", response.StatusCode, data, want, err)
 	}
 }
-func (c *hubTestClient) control(t *testing.T, path, queryID string, revision int, request any, headers http.Header, want int) {
+func (c *hubTestClient) control(t *testing.T, path, queryID string, revision any, request any, headers http.Header, want int) {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{"connectionId": c.id, "queryId": queryID, "revision": revision, "request": request})
 	if err != nil {
