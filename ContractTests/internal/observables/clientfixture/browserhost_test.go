@@ -58,6 +58,38 @@ func TestBrowserHostRestartsOnSameAddressAndJoinsEveryGeneration(t *testing.T) {
 	}
 	origin := "http://" + listener.Addr().String()
 	reports := make(chan clientfixture.BrowserReport, 4)
+	stop := launchRestartableBrowserHost(t, listener, reports)
+
+	owner := browserFixtureClient(t, true)
+	waitBrowserHostReady(t, owner, origin)
+	hub := openBrowserFixtureHub(t, owner, origin)
+	names := readyNames(t, owner, origin)
+	control := map[string]any{"connectionId": hub.id, "queryId": "restart", "revision": 1, "request": map[string]any{"queryName": names["All"], "arguments": map[string]string{"group": "alpha"}}}
+	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
+	startBrowserFixtureRestart(t, owner, origin, hub)
+	assertRestartedBrowserReport(t, nextBrowserReport(t, reports))
+
+	// The same address serves a fresh generation: new ownership, fresh baseline.
+	waitBrowserHostReady(t, owner, origin)
+	next := openBrowserFixtureHub(t, owner, origin)
+	if next.id == hub.id {
+		t.Fatal("restarted generation reused the retired connection ID")
+	}
+	control["connectionId"] = next.id
+	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
+	if frame := next.read(t); frame.Type != "QueryResult" {
+		t.Fatalf("second generation did not deliver: %q", frame.Type)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("browser host: %v", err)
+	}
+	assertJoinedBrowserReport(t, nextBrowserReport(t, reports))
+	if next.scanner.Scan() || next.scanner.Err() != nil {
+		t.Fatalf("joined shutdown did not end the live hub cleanly: %v", next.scanner.Err())
+	}
+}
+
+func launchRestartableBrowserHost(t *testing.T, listener net.Listener, reports chan<- clientfixture.BrowserReport) func() error {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -80,49 +112,23 @@ func TestBrowserHostRestartsOnSameAddressAndJoinsEveryGeneration(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	return stop
+}
 
-	owner := browserFixtureClient(t, true)
-	waitBrowserHostReady(t, owner, origin)
-	hub := openBrowserFixtureHub(t, owner, origin)
-	names := readyNames(t, owner, origin)
-	control := map[string]any{"connectionId": hub.id, "queryId": "restart", "revision": 1, "request": map[string]any{"queryName": names["All"], "arguments": map[string]string{"group": "alpha"}}}
-	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
-	if frame := hub.read(t); frame.Type != "QueryResult" {
-		t.Fatalf("first generation did not deliver: %q", frame.Type)
-	}
-	response := browserFixtureRequest(t, owner, http.MethodPost, origin+"/fixture/shutdown", "", "")
-	closeBrowserBody(t, response)
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("restart control status=%d", response.StatusCode)
-	}
-	if hub.scanner.Scan() || hub.scanner.Err() != nil {
-		t.Fatalf("server close did not end the live hub cleanly: %v", hub.scanner.Err())
-	}
-	restarted := nextBrowserReport(t, reports)
-	if restarted.Restarted != 1 || restarted.Joined || restarted.Generation != 1 || restarted.Signals.Open != 1 || restarted.Signals.Close != 1 || restarted.Signals.Dispose != 1 {
+func assertRestartedBrowserReport(t *testing.T, restarted clientfixture.BrowserReport) {
+	t.Helper()
+	switch {
+	case restarted.Restarted != 1, restarted.Joined, restarted.Generation != 1,
+		restarted.Signals.Open != 1, restarted.Signals.Close != 1, restarted.Signals.Dispose != 1:
 		t.Fatalf("first generation report: %+v", restarted)
 	}
+}
 
-	// The same address serves a fresh generation: new ownership, fresh baseline.
-	waitBrowserHostReady(t, owner, origin)
-	next := openBrowserFixtureHub(t, owner, origin)
-	if next.id == hub.id {
-		t.Fatal("restarted generation reused the retired connection ID")
-	}
-	control["connectionId"] = next.id
-	postBrowserFixtureControl(t, owner, origin, "/subscribe", control, origin, http.StatusOK)
-	if frame := next.read(t); frame.Type != "QueryResult" {
-		t.Fatalf("second generation did not deliver: %q", frame.Type)
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("browser host: %v", err)
-	}
-	joined := nextBrowserReport(t, reports)
-	if !joined.Joined || joined.Generation != 2 || joined.Signals.Open != 1 || joined.Signals.Close != 1 {
+func assertJoinedBrowserReport(t *testing.T, joined clientfixture.BrowserReport) {
+	t.Helper()
+	switch {
+	case !joined.Joined, joined.Generation != 2, joined.Signals.Open != 1, joined.Signals.Close != 1:
 		t.Fatalf("final report: %+v", joined)
-	}
-	if next.scanner.Scan() || next.scanner.Err() != nil {
-		t.Fatalf("joined shutdown did not end the live hub cleanly: %v", next.scanner.Err())
 	}
 }
 
@@ -151,6 +157,16 @@ func TestBrowserHostReturnsReportFailure(t *testing.T) {
 	})
 	client := browserFixtureClient(t, false)
 	waitBrowserHostReady(t, client, origin)
+	assertShutdownReusesConnection(t, ctx, client, origin)
+	assertBrowserReportFailure(t, done, failure, &joined)
+	// A failed restart report must not leave the rebound listener open.
+	if _, err := net.Dial("tcp", listener.Addr().String()); err == nil {
+		t.Fatal("failed restart report left the rebound listener open")
+	}
+}
+
+func assertShutdownReusesConnection(t *testing.T, ctx context.Context, client *http.Client, origin string) {
+	t.Helper()
 	// Readiness must finish reading to EOF before returning. Otherwise Go's
 	// asynchronous Body.Close drain can race the next request: a new dial
 	// loses to the drained connection becoming idle and leaves an unused TCP
@@ -170,19 +186,6 @@ func TestBrowserHostReturnsReportFailure(t *testing.T) {
 	closeBrowserBody(t, response)
 	if !reused || response.StatusCode != http.StatusNoContent {
 		t.Fatalf("shutdown must reuse the fully read readiness connection: reused=%v status=%d", reused, response.StatusCode)
-	}
-	select {
-	case err := <-done:
-		joined = true
-		if !errors.Is(err, failure) {
-			t.Fatalf("report failure not returned: %v", err)
-		}
-	case <-time.After(7 * time.Second):
-		t.Fatal("browser host did not stop after its report failed")
-	}
-	// A failed restart report must not leave the rebound listener open.
-	if _, err := net.Dial("tcp", listener.Addr().String()); err == nil {
-		t.Fatal("failed restart report left the rebound listener open")
 	}
 }
 
@@ -232,5 +235,33 @@ func nextBrowserReport(t *testing.T, reports <-chan clientfixture.BrowserReport)
 	case <-time.After(7 * time.Second):
 		t.Fatal("browser host report missing")
 		return clientfixture.BrowserReport{}
+	}
+}
+
+func startBrowserFixtureRestart(t *testing.T, owner *http.Client, origin string, hub *browserFixtureHub) {
+	t.Helper()
+	if frame := hub.read(t); frame.Type != "QueryResult" {
+		t.Fatalf("first generation did not deliver: %q", frame.Type)
+	}
+	response := browserFixtureRequest(t, owner, http.MethodPost, origin+"/fixture/shutdown", "", "")
+	closeBrowserBody(t, response)
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("restart control status=%d", response.StatusCode)
+	}
+	if hub.scanner.Scan() || hub.scanner.Err() != nil {
+		t.Fatalf("server close did not end the live hub cleanly: %v", hub.scanner.Err())
+	}
+}
+
+func assertBrowserReportFailure(t *testing.T, done <-chan error, failure error, joined *bool) {
+	t.Helper()
+	select {
+	case err := <-done:
+		*joined = true
+		if !errors.Is(err, failure) {
+			t.Fatalf("report failure not returned: %v", err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("browser host did not stop after its report failed")
 	}
 }
