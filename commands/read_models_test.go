@@ -35,9 +35,7 @@ func TestReadModelProviderPrecedenceIsIndependentOfOrder(t *testing.T) {
 		for _, owner := range order {
 			must(t, commands.RegisterReadModelProvider[commandModel](&r, fmt.Sprint(owner), owner, func(_ context.Context, _ *commands.Invocation, key string) (commands.ReadModelInstance[commandModel], error) {
 				calls++
-				if owner != want || key != " key " {
-					t.Fatal("wrong owner or changed key", owner, key)
-				}
+				requireReadModelProviderSelection(t, owner, want, key)
 				return commands.ReadModelInstance[commandModel]{Exists: true}, nil
 			}))
 		}
@@ -53,6 +51,13 @@ func TestReadModelProviderPrecedenceIsIndependentOfOrder(t *testing.T) {
 		if !result.IsSuccess() || calls != 1 {
 			t.Fatal(result, calls)
 		}
+	}
+}
+
+func requireReadModelProviderSelection(t *testing.T, owner, want commands.ReadModelOwnership, key string) {
+	t.Helper()
+	if owner != want || key != " key " {
+		t.Fatal("wrong owner or changed key", owner, key)
 	}
 }
 
@@ -72,14 +77,16 @@ func TestReadModelDuplicateDeclaredOwnersFailEvenWithOverride(t *testing.T) {
 	}
 }
 
+type readModelPresenceCase struct {
+	name, key        string
+	exists, required bool
+	readerErr        error
+	reason           validation.Reason
+}
+
 func TestReadModelPresenceKeyAndFailureSemantics(t *testing.T) {
 	cause := errors.New("reader or release failed")
-	for _, tc := range []struct {
-		name, key        string
-		exists, required bool
-		readerErr        error
-		reason           validation.Reason
-	}{
+	for _, tc := range []readModelPresenceCase{
 		{name: "present zero", key: "id", exists: true, required: true},
 		{name: "optional absent", key: "id"},
 		{name: "required absent", key: "id", required: true, reason: validation.DependencyUnavailable},
@@ -106,24 +113,36 @@ func TestReadModelPresenceKeyAndFailureSemantics(t *testing.T) {
 				return commands.NoResponse{}, err
 			})))
 			result, err := build(t, &r, commands.PipelineOptions{}).Execute(t.Context(), keyedCommand{ID: tc.key})
-			if tc.readerErr != nil {
-				if !errors.Is(err, cause) || !result.HasExceptions() {
-					t.Fatal(result, err)
-				}
-			} else if tc.reason != "" {
-				if !errors.Is(err, validation.ErrRejected) || len(result.Details().ValidationResults) != 1 || result.Details().ValidationResults[0].Reason != tc.reason {
-					t.Fatal(result, err)
-				}
-			} else {
-				must(t, err)
-				if !result.IsSuccess() {
-					t.Fatal(result)
-				}
-			}
+			requireReadModelPresenceResult(t, tc, result, err)
 			if tc.reason == validation.MalformedRequest && calls != 0 {
 				t.Fatal("invalid key invoked provider")
 			}
 		})
+	}
+}
+
+func requireReadModelPresenceResult(t *testing.T, tc readModelPresenceCase, result commands.Result[any], err error) {
+	t.Helper()
+	switch {
+	case tc.readerErr != nil:
+		if !errors.Is(err, tc.readerErr) || !result.HasExceptions() {
+			t.Fatal(result, err)
+		}
+	case tc.reason != "":
+		requireReadModelPresenceValidation(t, result, err, tc.reason)
+	default:
+		must(t, err)
+		if !result.IsSuccess() {
+			t.Fatal(result)
+		}
+	}
+}
+
+func requireReadModelPresenceValidation(t *testing.T, result commands.Result[any], err error, reason validation.Reason) {
+	t.Helper()
+	switch {
+	case !errors.Is(err, validation.ErrRejected), len(result.Details().ValidationResults) != 1, result.Details().ValidationResults[0].Reason != reason:
+		t.Fatal(result, err)
 	}
 }
 

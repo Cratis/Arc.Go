@@ -60,83 +60,23 @@ func TestArtifactsPublishCheckAndRemoveStaleWithoutTypeScript(t *testing.T) {
 	if !strings.Contains(report.String(), "openapi.json") || !strings.Contains(report.String(), "published") {
 		t.Fatalf("publication not reported: %s", report.String())
 	}
-	openAPI := get(t, filepath.Join(dir, "api", "openapi.json"))
-	var document map[string]any
-	if err := json.Unmarshal(openAPI, &document); err != nil {
-		t.Fatal(err)
-	}
-	if document["openapi"] != "3.1.1" || document[openAPIGeneratedMember] != openAPIGeneratedMarker || !ownedArtifact(openAPIRoot, openAPI) {
-		t.Fatal("published OpenAPI document lacks its version or ownership marker")
-	}
-	paths := document["paths"].(map[string]any)
-	if paths["/api/tasks/register"] == nil || paths["/api/tasks/all"] == nil {
-		t.Fatal("published document lost application operations", paths)
-	}
-	play := get(t, filepath.Join(dir, "docs", "model.play"))
-	if !bytes.HasPrefix(play, []byte(Header)) || !bytes.Contains(play, []byte("domain Tasks\n")) || !bytes.Contains(play, []byte("command Register")) {
-		t.Fatalf("published Screenplay metadata is incomplete:\n%s", play)
-	}
-	manifest := get(t, filepath.Join(dir, manifestName))
-	for _, entry := range []string{`"root": "openapi"`, `"path": "api/openapi.json"`, `"root": "screenplay"`, `"path": "docs/model.play"`} {
-		if !bytes.Contains(manifest, []byte(entry)) {
-			t.Fatalf("manifest lacks %s:\n%s", entry, manifest)
-		}
-	}
-	if bytes.Contains(manifest, []byte(`"root": "go"`)) {
-		t.Fatal("artifact-only manifest adopted marker-owned Go adapters")
-	}
+	openAPI := readPublishedOpenAPI(t, dir)
+	assertPublishedScreenplay(t, dir)
+	assertArtifactOnlyManifest(t, dir)
 	generate(t, artifactConfig(dir, true, true))
 
 	// A hand edit is detected by check mode and is never overwritten.
-	edited := bytes.Replace(openAPI, []byte(`"Tasks"`), []byte(`"Edited"`), 1)
-	put(t, filepath.Join(dir, "api", "openapi.json"), string(edited))
-	for _, check := range []bool{true, false} {
-		if err := Generate(t.Context(), artifactConfig(dir, check, true)); err == nil || !strings.Contains(err.Error(), "modified generated output") {
-			t.Fatalf("check=%t accepted an edited document: %v", check, err)
-		}
-	}
-	if !bytes.Equal(edited, get(t, filepath.Join(dir, "api", "openapi.json"))) {
-		t.Fatal("edited document was overwritten")
-	}
-	put(t, filepath.Join(dir, "api", "openapi.json"), string(openAPI))
+	checkEditedOpenAPIIsPreserved(t, dir, openAPI)
 
 	// Dropping the Screenplay request is reported as stale by check mode and
 	// removes only its owned file. The Go adapters are unaffected here because
 	// the OpenAPI section still keeps wire analysis and endpoint verification on.
-	if err := Generate(t.Context(), artifactConfig(dir, true, false)); err == nil || !strings.Contains(err.Error(), "stale: ") {
-		t.Fatalf("check mode did not report the stale Screenplay file: %v", err)
-	}
-	generate(t, artifactConfig(dir, false, false))
-	if _, err := os.Stat(filepath.Join(dir, "docs", "model.play")); !os.IsNotExist(err) {
-		t.Fatal("stale owned Screenplay file was retained", err)
-	}
-	if !bytes.Equal(openAPI, get(t, filepath.Join(dir, "api", "openapi.json"))) {
-		t.Fatal("unchanged document was rewritten")
-	}
-	generate(t, artifactConfig(dir, true, false))
-	if err := Generate(t.Context(), artifactConfig(dir, true, true)); err == nil || !strings.Contains(err.Error(), "missing: ") {
-		t.Fatalf("check mode did not report the missing Screenplay file: %v", err)
-	}
+	checkArtifactScreenplayRemoval(t, dir, openAPI)
 
 	// A configured profile without artifacts still reconciles its manifest.
 	// Dropping the openapi section also drops the wire graph, so check mode
 	// first reports the Go adapters' changed endpoint expectations.
-	put(t, filepath.Join(dir, "profile.json"), `{"formatVersion":2,"name":"Tasks"}`)
-	none := artifactConfig(dir, true, false)
-	none.OpenAPIOut = ""
-	if err := Generate(t.Context(), none); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("check mode accepted the changed profile: %v", err)
-	}
-	if !bytes.Equal(openAPI, get(t, filepath.Join(dir, "api", "openapi.json"))) {
-		t.Fatal("check mode changed the published document")
-	}
-	none.Check = false
-	generate(t, none)
-	if _, err := os.Stat(filepath.Join(dir, "api", "openapi.json")); !os.IsNotExist(err) {
-		t.Fatal("stale owned OpenAPI document was retained", err)
-	}
-	none.Check = true
-	generate(t, none)
+	checkArtifactProfileRemoval(t, dir, openAPI)
 }
 
 func TestArtifactManifestDoesNotBlockUnrelatedAdapterInvocations(t *testing.T) {
@@ -147,12 +87,13 @@ func TestArtifactManifestDoesNotBlockUnrelatedAdapterInvocations(t *testing.T) {
 	for _, path := range paths {
 		before[path] = get(t, filepath.Join(dir, path))
 	}
-	for _, tc := range []struct {
+	type unrelatedAdapterCase struct {
 		name     string
 		profile  ApplicationProfile
 		patterns []string
 		tags     string
-	}{
+	}
+	for _, tc := range []unrelatedAdapterCase{
 		{"different packages", ApplicationProfile{FormatVersion: 2, Name: "Tasks"}, []string{"./commands"}, ""},
 		{"different profile", ApplicationProfile{FormatVersion: 2, Name: "Other"}, []string{"./commands", "./listings"}, ""},
 		{"different tags", ApplicationProfile{FormatVersion: 2, Name: "Tasks"}, []string{"./commands", "./listings"}, "other"},
@@ -209,7 +150,8 @@ func TestArtifactsAreDeterministicAcrossPackageOrder(t *testing.T) {
 }
 
 func TestArtifactsRefuseUnsupportedShapesWithoutWriting(t *testing.T) {
-	for _, tc := range []struct{ name, source, message string }{
+	type artifactUnsupportedShapeCase struct{ name, source, message string }
+	for _, tc := range []artifactUnsupportedShapeCase{
 		{"openapi float argument", "//arc:namespace Tasks\npackage listings\n//arc:readmodel\ntype Listing struct { Id int32 }\ntype Filter struct { Ratio float64 }\n//arc:query\nfunc (Listing) All(Filter) ([]Listing, error) { return nil, nil }\n", "special-value codec"},
 		{"screenplay map field", "//arc:namespace Tasks\npackage listings\n//arc:readmodel\ntype Listing struct { Id int32; Tags map[string]string }\n//arc:query\nfunc (Listing) All() ([]Listing, error) { return nil, nil }\n", "screenplay"},
 	} {
@@ -233,10 +175,11 @@ func TestArtifactsRefuseUnsupportedShapesWithoutWriting(t *testing.T) {
 }
 
 func TestArtifactConfigurationRefusals(t *testing.T) {
-	for _, tc := range []struct {
+	type artifactConfigRefusalCase struct {
 		name, profile, message string
 		change                 func(*Config)
-	}{
+	}
+	for _, tc := range []artifactConfigRefusalCase{
 		{"openapi flag without section", `{"formatVersion":2,"name":"Tasks"}`, "requires an openapi profile section", nil},
 		{"openapi section without output", artifactProfile, "requires an output file", func(c *Config) { c.OpenAPIOut = "" }},
 		{"wrong suffix", artifactProfile, "safe module-relative .json", func(c *Config) { c.OpenAPIOut = "api/openapi.yaml" }},
@@ -312,4 +255,101 @@ func TestArcGenCLIPublishesArtifactsAndChecks(t *testing.T) {
 	if !ownedArtifact(screenplayRoot, get(t, filepath.Join(dir, "docs", "model.play"))) {
 		t.Fatal("absolute -screenplay-out did not publish the module-relative file")
 	}
+}
+
+func checkArtifactProfileRemoval(t *testing.T, dir string, openAPI []byte) {
+	t.Helper()
+	put(t, filepath.Join(dir, "profile.json"), `{"formatVersion":2,"name":"Tasks"}`)
+	none := artifactConfig(dir, true, false)
+	none.OpenAPIOut = ""
+	if err := Generate(t.Context(), none); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("check mode accepted the changed profile: %v", err)
+	}
+	if !bytes.Equal(openAPI, get(t, filepath.Join(dir, "api", "openapi.json"))) {
+		t.Fatal("check mode changed the published document")
+	}
+	none.Check = false
+	generate(t, none)
+	if _, err := os.Stat(filepath.Join(dir, "api", "openapi.json")); !os.IsNotExist(err) {
+		t.Fatal("stale owned OpenAPI document was retained", err)
+	}
+	none.Check = true
+	generate(t, none)
+}
+
+func checkArtifactScreenplayRemoval(t *testing.T, dir string, openAPI []byte) {
+	t.Helper()
+	if err := Generate(t.Context(), artifactConfig(dir, true, false)); err == nil || !strings.Contains(err.Error(), "stale: ") {
+		t.Fatalf("check mode did not report the stale Screenplay file: %v", err)
+	}
+	generate(t, artifactConfig(dir, false, false))
+	if _, err := os.Stat(filepath.Join(dir, "docs", "model.play")); !os.IsNotExist(err) {
+		t.Fatal("stale owned Screenplay file was retained", err)
+	}
+	if !bytes.Equal(openAPI, get(t, filepath.Join(dir, "api", "openapi.json"))) {
+		t.Fatal("unchanged document was rewritten")
+	}
+	generate(t, artifactConfig(dir, true, false))
+	if err := Generate(t.Context(), artifactConfig(dir, true, true)); err == nil || !strings.Contains(err.Error(), "missing: ") {
+		t.Fatalf("check mode did not report the missing Screenplay file: %v", err)
+	}
+}
+
+func checkEditedOpenAPIIsPreserved(t *testing.T, dir string, openAPI []byte) {
+	t.Helper()
+	edited := bytes.Replace(openAPI, []byte(`"Tasks"`), []byte(`"Edited"`), 1)
+	put(t, filepath.Join(dir, "api", "openapi.json"), string(edited))
+	for _, check := range []bool{true, false} {
+		if err := Generate(t.Context(), artifactConfig(dir, check, true)); err == nil || !strings.Contains(err.Error(), "modified generated output") {
+			t.Fatalf("check=%t accepted an edited document: %v", check, err)
+		}
+	}
+	if !bytes.Equal(edited, get(t, filepath.Join(dir, "api", "openapi.json"))) {
+		t.Fatal("edited document was overwritten")
+	}
+	put(t, filepath.Join(dir, "api", "openapi.json"), string(openAPI))
+}
+
+func assertArtifactOnlyManifest(t *testing.T, dir string) {
+	t.Helper()
+	manifest := get(t, filepath.Join(dir, manifestName))
+	for _, entry := range []string{`"root": "openapi"`, `"path": "api/openapi.json"`, `"root": "screenplay"`, `"path": "docs/model.play"`} {
+		if !bytes.Contains(manifest, []byte(entry)) {
+			t.Fatalf("manifest lacks %s:\n%s", entry, manifest)
+		}
+	}
+	if bytes.Contains(manifest, []byte(`"root": "go"`)) {
+		t.Fatal("artifact-only manifest adopted marker-owned Go adapters")
+	}
+}
+
+func assertPublishedScreenplay(t *testing.T, dir string) {
+	t.Helper()
+	play := get(t, filepath.Join(dir, "docs", "model.play"))
+	switch {
+	case !bytes.HasPrefix(play, []byte(Header)),
+		!bytes.Contains(play, []byte("domain Tasks\n")),
+		!bytes.Contains(play, []byte("command Register")):
+		t.Fatalf("published Screenplay metadata is incomplete:\n%s", play)
+	}
+}
+
+func readPublishedOpenAPI(t *testing.T, dir string) []byte {
+	t.Helper()
+	openAPI := get(t, filepath.Join(dir, "api", "openapi.json"))
+	var document map[string]any
+	if err := json.Unmarshal(openAPI, &document); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case document["openapi"] != "3.1.1",
+		document[openAPIGeneratedMember] != openAPIGeneratedMarker,
+		!ownedArtifact(openAPIRoot, openAPI):
+		t.Fatal("published OpenAPI document lacks its version or ownership marker")
+	}
+	paths := document["paths"].(map[string]any)
+	if paths["/api/tasks/register"] == nil || paths["/api/tasks/all"] == nil {
+		t.Fatal("published document lost application operations", paths)
+	}
+	return openAPI
 }

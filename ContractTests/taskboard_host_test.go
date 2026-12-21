@@ -89,6 +89,33 @@ func startTaskBoard(t *testing.T) string {
 	cmd.Env = append(os.Environ(), "ARC_GO_TASKBOARD_CHILD=1")
 	cmd.Stdout, cmd.Stderr = output, output
 	cmd.WaitDelay = 2 * time.Second
+	stdin := startTaskBoardChildWithStdin(t, cmd, cancel)
+	done := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		defer cancel()
+		_ = stdin.Close() // Graceful, portable shutdown (signals differ on Windows).
+		if !waitForTaskBoardChildExit(t, done, cmd) {
+			return
+		}
+		if waitErr != nil {
+			t.Errorf("conformance host exited: %v\n%s", waitErr, output.String())
+		}
+	})
+	select {
+	case line := <-output.ready:
+		return requireTaskBoardReadyOrigin(t, line)
+	case <-done:
+		t.Fatalf("host exited before readiness: %v\n%s", waitErr, output.String())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("host readiness timed out\n%s", output.String())
+	}
+	return ""
+}
+
+func startTaskBoardChildWithStdin(t *testing.T, cmd *exec.Cmd, cancel context.CancelFunc) io.WriteCloser {
+	t.Helper()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -99,54 +126,46 @@ func startTaskBoard(t *testing.T) string {
 		_ = stdin.Close()
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	var waitErr error
-	go func() { waitErr = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		defer cancel()
-		_ = stdin.Close() // Graceful, portable shutdown (signals differ on Windows).
+	return stdin
+}
+
+func waitForTaskBoardChildExit(t *testing.T, done <-chan struct{}, cmd *exec.Cmd) bool {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("conformance host did not stop gracefully; killing it")
+		if err := cmd.Process.Kill(); err != nil {
+			t.Errorf("kill host: %v", err)
+		}
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("conformance host did not stop gracefully; killing it")
-			if err := cmd.Process.Kill(); err != nil {
-				t.Errorf("kill host: %v", err)
-			}
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				t.Error("conformance host could not be joined")
-				return
-			}
+		case <-time.After(3 * time.Second):
+			t.Error("conformance host could not be joined")
+			return false
 		}
-		if waitErr != nil {
-			t.Errorf("conformance host exited: %v\n%s", waitErr, output.String())
-		}
-	})
-	select {
-	case line := <-output.ready:
-		var ready struct {
-			Kind    string `json:"kind"`
-			BaseURL string `json:"baseUrl"`
-		}
-		decoder := json.NewDecoder(bytes.NewBufferString(line))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&ready); err != nil {
-			t.Fatalf("invalid readiness: %v: %s", err, line)
-		}
-		if ready.Kind != "arc-go-conformance-ready" {
-			t.Fatalf("unexpected readiness kind %q", ready.Kind)
-		}
-		if err := validateOrigin(ready.BaseURL); err != nil {
-			t.Fatal(err)
-		}
-		return ready.BaseURL
-	case <-done:
-		t.Fatalf("host exited before readiness: %v\n%s", waitErr, output.String())
-	case <-time.After(10 * time.Second):
-		t.Fatalf("host readiness timed out\n%s", output.String())
 	}
-	return ""
+	return true
+}
+
+func requireTaskBoardReadyOrigin(t *testing.T, line string) string {
+	t.Helper()
+	var ready struct {
+		Kind    string `json:"kind"`
+		BaseURL string `json:"baseUrl"`
+	}
+	decoder := json.NewDecoder(bytes.NewBufferString(line))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&ready); err != nil {
+		t.Fatalf("invalid readiness: %v: %s", err, line)
+	}
+	if ready.Kind != "arc-go-conformance-ready" {
+		t.Fatalf("unexpected readiness kind %q", ready.Kind)
+	}
+	if err := validateOrigin(ready.BaseURL); err != nil {
+		t.Fatal(err)
+	}
+	return ready.BaseURL
 }
 
 // hostOutput bounds combined child logs and delivers readiness without polling or

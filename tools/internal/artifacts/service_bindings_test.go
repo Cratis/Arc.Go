@@ -53,26 +53,7 @@ func TestServicePlannerSelectionAndExactKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.plan.Bindings) != 3 {
-		t.Fatal(plan.plan)
-	}
-	var constructor, forward, consumer bt.Binding
-	for _, b := range plan.plan.Bindings {
-		switch {
-		case b.Constructor != nil && b.Constructor.Name() == "NewFoo":
-			constructor = b
-		case b.Forward != nil:
-			forward = b
-		case b.Constructor != nil && b.Constructor.Name() == "NewConsumer":
-			consumer = b
-		}
-	}
-	if !constructor.PassContext || !constructor.ReturnsError || constructor.Lifetime != di.Scoped || forward.Lifetime != di.Scoped || forward.Ownership != di.Borrowed || !types.Identical(forward.Forward, constructor.Service) {
-		t.Fatal(plan.plan)
-	}
-	if len(consumer.Arguments) != 2 || len(consumer.Dependencies) != 1 || !types.Identical(consumer.Arguments[0], constructor.Service) {
-		t.Fatal(consumer)
-	}
+	assertSelectedServiceBindings(t, plan)
 	empty, err := planServiceBindings([]*analysis{a}, &serviceBindingsConfig{Package: a.pkg.PkgPath, Constructors: []string{}}, nil)
 	if err != nil || len(empty.plan.Bindings) != 0 {
 		t.Fatal("explicit empty discovers constructors", err)
@@ -82,12 +63,15 @@ func TestServicePlannerSelectionAndExactKeys(t *testing.T) {
 		t.Fatal("IFoo matching enabled by default", err)
 	}
 }
+
+type servicePlannerFailureCase struct {
+	name, source string
+	cfg          serviceBindingsConfig
+	want         string
+}
+
 func TestServicePlannerFailuresAndObligations(t *testing.T) {
-	cases := []struct {
-		name, source string
-		cfg          serviceBindingsConfig
-		want         string
-	}{
+	cases := []servicePlannerFailureCase{
 		{name: "directive", source: "//cratis:singleton\nfunc Bad() {}", want: "BT002 error"},
 		{name: "conflicting policy", source: "//cratis:singleton\n//cratis:scoped\ntype Foo struct{}", want: "BT003 error"},
 		{name: "variadic", source: "type Foo struct{}; func NewFoo(...int) Foo { return Foo{} }", want: "BT006 error"},
@@ -139,27 +123,17 @@ func TestServicePlannerKeepExistingAttestsEffectiveForwardLifetime(t *testing.T)
  `)
 	var report bytes.Buffer
 	plan, err := planServiceBindings([]*analysis{a}, &serviceBindingsConfig{Package: a.pkg.PkgPath, MatchIFoo: true, Duplicates: "keepExisting", Existing: []serviceExistingConfig{{Key: "*Foo", Lifetime: "singleton"}}}, &report)
-	if err != nil || len(plan.plan.Bindings) != 2 || len(plan.existing) != 1 {
+	switch {
+	case err != nil,
+		len(plan.plan.Bindings) != 2,
+		len(plan.existing) != 1:
 		t.Fatal(err)
 	}
 	if !strings.Contains(report.String(), "BT013 information") {
 		t.Fatal(report.String())
 	}
-	for _, b := range plan.plan.Bindings {
-		if b.Lifetime != di.Singleton {
-			t.Fatal(b)
-		}
-		if b.Forward == nil && b.Action != bt.RetainExisting {
-			t.Fatal(b)
-		}
-	}
-	data, err := emit(a, plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte("NewFoo()")) || !bytes.Contains(data, []byte("BindBorrowed")) || !bytes.Contains(data, []byte("Contains(")) {
-		t.Fatal(string(data))
-	}
+	assertAttestedServiceBindings(t, plan.plan.Bindings)
+	assertRetainedServiceBindingOutput(t, a, plan)
 }
 func TestServicePlannerForeignSignaturesMustBeAccessible(t *testing.T) {
 	owner := serviceAnalysis(t, "package owner\n")
@@ -214,5 +188,68 @@ func TestServiceReferencesAreExactCompilerNames(t *testing.T) {
 		if _, err := r.typ(name); err == nil {
 			t.Fatalf("approximated %s", name)
 		}
+	}
+}
+
+func assertSelectedServiceBindings(t *testing.T, plan *serviceBindingsPlan) {
+	t.Helper()
+	if len(plan.plan.Bindings) != 3 {
+		t.Fatal(plan.plan)
+	}
+	constructor, forward, consumer := selectTestServiceBindings(plan.plan.Bindings)
+	switch {
+	case !constructor.PassContext,
+		!constructor.ReturnsError,
+		constructor.Lifetime != di.Scoped,
+		forward.Lifetime != di.Scoped,
+		forward.Ownership != di.Borrowed,
+		!types.Identical(forward.Forward, constructor.Service):
+		t.Fatal(plan.plan)
+	}
+	switch {
+	case len(consumer.Arguments) != 2,
+		len(consumer.Dependencies) != 1,
+		!types.Identical(consumer.Arguments[0], constructor.Service):
+		t.Fatal(consumer)
+	}
+}
+
+func selectTestServiceBindings(bindings []bt.Binding) (constructor, forward, consumer bt.Binding) {
+	for _, b := range bindings {
+		switch {
+		case b.Constructor != nil && b.Constructor.Name() == "NewFoo":
+			constructor = b
+		case b.Forward != nil:
+			forward = b
+		case b.Constructor != nil && b.Constructor.Name() == "NewConsumer":
+			consumer = b
+		}
+	}
+	return constructor, forward, consumer
+}
+
+func assertAttestedServiceBindings(t *testing.T, bindings []bt.Binding) {
+	t.Helper()
+	for _, b := range bindings {
+		if b.Lifetime != di.Singleton {
+			t.Fatal(b)
+		}
+		if b.Forward == nil && b.Action != bt.RetainExisting {
+			t.Fatal(b)
+		}
+	}
+}
+
+func assertRetainedServiceBindingOutput(t *testing.T, a *analysis, plan *serviceBindingsPlan) {
+	t.Helper()
+	data, err := emit(a, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case bytes.Contains(data, []byte("NewFoo()")),
+		!bytes.Contains(data, []byte("BindBorrowed")),
+		!bytes.Contains(data, []byte("Contains(")):
+		t.Fatal(string(data))
 	}
 }

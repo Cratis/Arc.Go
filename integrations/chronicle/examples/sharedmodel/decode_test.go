@@ -10,6 +10,7 @@ import (
 
 	"github.com/cratis/arc.go/integrations/chronicle/examples/sharedmodel"
 	"github.com/cratis/chronicle.go"
+	"github.com/cratis/chronicle.go/events"
 	"github.com/cratis/chronicle.go/projections"
 )
 
@@ -70,9 +71,15 @@ func TestInventoryDescriptorDecodesSameDocumentNotePresence(t *testing.T) {
 		projections.BindEvent("registered", registered), projections.BindEvent("cleared", cleared),
 		projections.FromEvent(registered)), events)
 	must(t, err)
+	assertInventoryClearMapping(t, definition, clearDescriptor)
+}
+
+func assertInventoryClearMapping(t *testing.T, definition projections.Definition, clearDescriptor events.Descriptor) {
+	t.Helper()
 	for _, from := range definition.KernelDefinition().From {
 		if from.Key.Id == string(clearDescriptor.Ref().ID) {
-			if from.Key.Generation != 1 || from.Value.Key != "$eventSourceId" || from.Value.Properties["note"] != "$null" {
+			switch {
+			case from.Key.Generation != 1, from.Value.Key != "$eventSourceId", from.Value.Properties["note"] != "$null":
 				t.Fatalf("clear mapping = %+v", from)
 			}
 			return

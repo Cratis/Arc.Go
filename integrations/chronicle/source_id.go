@@ -14,6 +14,7 @@ import (
 
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/concepts"
+	"github.com/cratis/arc.go/identity"
 )
 
 // EventSourceIDProvider overrides field-based source resolution.
@@ -62,16 +63,31 @@ func (i *Integration) resolveSource(ctx context.Context, value any, options Comm
 	if options.Source != nil {
 		return options.Source(value), nil
 	}
+	v, ok, err := sourceStruct(value)
+	if !ok {
+		return "", err
+	}
+	if field, found := i.sourceField(v); found {
+		return i.sourceFromField(field), nil
+	}
+	return NewEventSourceID()
+}
+
+func sourceStruct(value any) (reflect.Value, bool, error) {
 	v := reflect.ValueOf(value)
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return "", nil
+			return reflect.Value{}, false, nil
 		}
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return "", ErrInvalid
+		return reflect.Value{}, false, ErrInvalid
 	}
+	return v, true, nil
+}
+
+func (i *Integration) sourceField(v reflect.Value) (reflect.Value, bool) {
 	semanticType := reflect.TypeFor[EventSourceIDValue]()
 	for index := 0; index < v.NumField(); index++ {
 		field := v.Type().Field(index)
@@ -79,37 +95,51 @@ func (i *Integration) resolveSource(ctx context.Context, value any, options Comm
 			continue
 		}
 		fv := v.Field(index)
-		declared := field.Type == reflect.TypeFor[EventSourceID]() || field.Type == reflect.TypeFor[*EventSourceID]() || field.Type.Implements(semanticType) || strings.Contains(","+field.Tag.Get("arc")+",", ",key,")
-		// Provider exact-type recognition may be tested with a zero value, but never
-		// calls a domain concept method on that fabricated value.
-		if !declared && i.options.SemanticSource != nil {
-			_, declared = i.options.SemanticSource(fv.Interface())
+		if i.declaresSource(field, fv, semanticType) {
+			return fv, true
 		}
-		if !declared {
-			continue
-		}
-		if isNil(fv.Interface()) {
-			return "", nil
-		}
-		if id, ok := i.semantic(fv.Interface()); ok {
-			return id, nil
-		}
-		if text, ok := fv.Interface().(encoding.TextMarshaler); ok {
-			body, e := text.MarshalText()
-			if e != nil {
-				return "", nil
-			}
-			return EventSourceID(body), nil
-		}
-		switch fv.Kind() {
-		case reflect.String:
-			return EventSourceID(fv.String()), nil
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			return EventSourceID(fmt.Sprint(fv.Interface())), nil
-		}
-		return "", nil
 	}
-	return NewEventSourceID()
+	return reflect.Value{}, false
+}
+
+func (i *Integration) declaresSource(field reflect.StructField, fv reflect.Value, semanticType reflect.Type) bool {
+	switch field.Type {
+	case reflect.TypeFor[EventSourceID](), reflect.TypeFor[*EventSourceID]():
+		return true
+	}
+	if field.Type.Implements(semanticType) || strings.Contains(","+field.Tag.Get("arc")+",", ",key,") {
+		return true
+	}
+	// Provider exact-type recognition may be tested with a zero value, but never
+	// calls a domain concept method on that fabricated value.
+	if i.options.SemanticSource != nil {
+		_, declared := i.options.SemanticSource(fv.Interface())
+		return declared
+	}
+	return false
+}
+
+func (i *Integration) sourceFromField(fv reflect.Value) EventSourceID {
+	if isNil(fv.Interface()) {
+		return ""
+	}
+	if id, ok := i.semantic(fv.Interface()); ok {
+		return id
+	}
+	if text, ok := fv.Interface().(encoding.TextMarshaler); ok {
+		body, err := text.MarshalText()
+		if err != nil {
+			return ""
+		}
+		return EventSourceID(body)
+	}
+	switch fv.Kind() {
+	case reflect.String:
+		return EventSourceID(fv.String())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return EventSourceID(fmt.Sprint(fv.Interface()))
+	}
+	return ""
 }
 
 // Provide publishes an authoritative key even when source resolution is Unspecified.
@@ -120,75 +150,18 @@ func (i *Integration) Provide(ctx context.Context, inv *commands.Invocation) (co
 	if err != nil {
 		return commands.ContextValues{}, err
 	}
-	coordinates, err := i.options.StoreResolver(ctx, command)
-	if err != nil {
+	coordinates, ok, err := i.commandCoordinates(ctx, command, options.Sequence)
+	if !ok {
 		return commands.ContextValues{}, err
 	}
-	if coordinates, err = withRehearsal(ctx, coordinates); err != nil {
+	actor := i.commandActor(command.Principal())
+	causes, ok, err := inheritedCauses(ctx, inv)
+	if !ok {
 		return commands.ContextValues{}, err
 	}
-	if options.Sequence != "" {
-		coordinates.Sequence = options.Sequence
-	}
-	if coordinates.Sequence == "" {
-		coordinates.Sequence = "event-log"
-	}
-	if !validCoordinates(coordinates) {
+	properties, ok := i.commandProperties(command, coordinates.Sequence)
+	if !ok {
 		return commands.ContextValues{}, ErrInvalid
-	}
-	if expected := MetadataFrom(ctx).Expected; expected != nil && (expected.Store != coordinates.Store || expected.Namespace != coordinates.Namespace) {
-		return commands.ContextValues{}, ErrMismatch
-	}
-	actor := Actor{}
-	if principal := command.Principal(); principal.IsAuthenticated() {
-		actor = Actor{Subject: principal.ID(), Name: principal.Name()}
-		if i.options.Actor != nil {
-			actor = i.options.Actor(principal)
-		}
-	}
-	causes := MetadataFrom(ctx).Causes
-	parent, present, err := inv.ParentCommandContext(ctx)
-	if err != nil {
-		return commands.ContextValues{}, err
-	}
-	if present {
-		if value, ok := parent.Values().Get("chronicle.causes"); ok {
-			if chain, ok := value.([]Cause); ok {
-				causes = cloneCauses(chain)
-			}
-		}
-	}
-	properties := map[string]string{"commandType": command.Descriptor().Type.Name, "commandTypeFullName": command.Descriptor().Type.Identity(), "eventSequenceId": string(coordinates.Sequence)}
-	budget := 8192
-	for key, value := range properties {
-		runes := []rune(value)
-		if len(runes) > 1024 {
-			value = string(runes[:1024]) + "…"
-			properties[key] = value
-		}
-		budget -= len(key) + len(value)
-	}
-	if budget < 0 {
-		return commands.ContextValues{}, ErrInvalid
-	}
-	if i.options.Audit != nil {
-		// Explicit opt-in only. No reflected nested objects or unknown sensitivity.
-		values := i.options.Audit(command)
-		for _, key := range slices.Sorted(maps.Keys(values)) {
-			value := values[key]
-			if _, reserved := properties[key]; reserved || key == "" {
-				continue
-			}
-			runes := []rune(value)
-			if len(runes) > 1024 {
-				value = string(runes[:1024]) + "…"
-			}
-			if len(key)+len(value) > budget {
-				continue
-			}
-			budget -= len(key) + len(value)
-			properties[key] = value
-		}
 	}
 	causes = append(causes, Cause{Occurred: command.ReceivedAt(), Type: "Command", Properties: properties})
 	frame := &commandFrame{coordinates: coordinates, source: source, options: options, actor: actor, causes: causes, scopes: map[string]LabeledScope{}}
@@ -199,4 +172,108 @@ func (i *Integration) Provide(ctx context.Context, inv *commands.Invocation) (co
 		return commands.ContextValues{}, err
 	}
 	return commands.NewContextValues(map[string]any{commands.ResolvedKey: string(source), "chronicle.causes": cloneCauses(causes)})
+}
+
+func (i *Integration) commandCoordinates(ctx context.Context, command commands.CommandContext, sequence SequenceID) (Coordinates, bool, error) {
+	coordinates, err := i.options.StoreResolver(ctx, command)
+	if err != nil {
+		return Coordinates{}, false, err
+	}
+	if coordinates, err = withRehearsal(ctx, coordinates); err != nil {
+		return Coordinates{}, false, err
+	}
+	if sequence != "" {
+		coordinates.Sequence = sequence
+	}
+	if coordinates.Sequence == "" {
+		coordinates.Sequence = "event-log"
+	}
+	if !validCoordinates(coordinates) {
+		return Coordinates{}, false, ErrInvalid
+	}
+	if !matchesExpectedCoordinates(ctx, coordinates) {
+		return Coordinates{}, false, ErrMismatch
+	}
+	return coordinates, true, nil
+}
+
+func matchesExpectedCoordinates(ctx context.Context, coordinates Coordinates) bool {
+	expected := MetadataFrom(ctx).Expected
+	if expected == nil {
+		return true
+	}
+	return expected.Store == coordinates.Store && expected.Namespace == coordinates.Namespace
+}
+
+func (i *Integration) commandActor(principal identity.Principal) Actor {
+	if !principal.IsAuthenticated() {
+		return Actor{}
+	}
+	actor := Actor{Subject: principal.ID(), Name: principal.Name()}
+	if i.options.Actor != nil {
+		return i.options.Actor(principal)
+	}
+	return actor
+}
+
+func inheritedCauses(ctx context.Context, inv *commands.Invocation) ([]Cause, bool, error) {
+	causes := MetadataFrom(ctx).Causes
+	parent, present, err := inv.ParentCommandContext(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if !present {
+		return causes, true, nil
+	}
+	value, ok := parent.Values().Get("chronicle.causes")
+	if !ok {
+		return causes, true, nil
+	}
+	if chain, ok := value.([]Cause); ok {
+		causes = cloneCauses(chain)
+	}
+	return causes, true, nil
+}
+
+func (i *Integration) commandProperties(command commands.CommandContext, sequence SequenceID) (map[string]string, bool) {
+	properties := map[string]string{"commandType": command.Descriptor().Type.Name, "commandTypeFullName": command.Descriptor().Type.Identity(), "eventSequenceId": string(sequence)}
+	budget := 8192
+	for key, value := range properties {
+		if truncated, changed := truncateCommandProperty(value); changed {
+			value = truncated
+			properties[key] = value
+		}
+		budget -= len(key) + len(value)
+	}
+	if budget < 0 {
+		return nil, false
+	}
+	if i.options.Audit != nil {
+		// Explicit opt-in only. No reflected nested objects or unknown sensitivity.
+		addAuditProperties(properties, i.options.Audit(command), budget)
+	}
+	return properties, true
+}
+
+func addAuditProperties(properties, values map[string]string, budget int) {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		value := values[key]
+		if _, reserved := properties[key]; reserved || key == "" {
+			continue
+		}
+		value, _ = truncateCommandProperty(value)
+		if len(key)+len(value) > budget {
+			continue
+		}
+		budget -= len(key) + len(value)
+		properties[key] = value
+	}
+}
+
+func truncateCommandProperty(value string) (string, bool) {
+	runes := []rune(value)
+	if len(runes) > 1024 {
+		return string(runes[:1024]) + "…", true
+	}
+	return value, false
 }

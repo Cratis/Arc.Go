@@ -61,7 +61,8 @@ func TestTypedInterfaceConsumersMatchImplementationsButConcreteTypesStayExact(t 
 		result, err := p.Execute(t.Context(), Clear{})
 		must(t, err)
 		_, present := result.Response()
-		if !result.IsSuccess() || present != exact || calls != map[bool]int{true: 0, false: 1}[exact] {
+		switch {
+		case !result.IsSuccess(), present != exact, calls != map[bool]int{true: 0, false: 1}[exact]:
 			t.Fatal(result.Details(), present, calls)
 		}
 	}
@@ -87,7 +88,8 @@ func TestAdditiveHandlersAndResponseDependentPredicates(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := commands.Execute[string](t.Context(), p, Clear{})
 	must(t, err)
-	if response, present := result.Response(); !result.IsSuccess() || !present || response != "new-id" || !reflect.DeepEqual(order, []string{"first", "second"}) {
+	switch response, present := result.Response(); {
+	case !result.IsSuccess(), !present, response != "new-id", !reflect.DeepEqual(order, []string{"first", "second"}):
 		t.Fatal(result.Details(), order)
 	}
 }
@@ -112,17 +114,19 @@ func TestUpdaterPassBeforeResponseSelection(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := commands.Execute[int](t.Context(), p, Clear{})
 	must(t, err)
-	if value, present := result.Response(); !present || value != 0 || updates != 1 || consumed != 1 {
+	switch value, present := result.Response(); {
+	case !present, value != 0, updates != 1, consumed != 1:
 		t.Fatal(value, present, updates, consumed)
 	}
 }
 func TestAmbiguityAndControlsPreflightBeforeEffects(t *testing.T) {
-	for _, tc := range []struct {
+	type responsePreflightCase struct {
 		name    string
 		outcome commands.Outcome[any]
 		want    error
 		valid   bool
-	}{
+	}
+	for _, tc := range []responsePreflightCase{
 		{"multiple", commands.Values[any](1, 2, Event{}), commands.ErrMultipleResponses, false},
 		{"unconsumed effect", commands.Effects[any](1), commands.ErrUnhandledEffect, false},
 		{"returned warning", commands.Values[any](Event{}, validation.Result{Severity: validation.Warning}), nil, false},
@@ -141,7 +145,8 @@ func TestAmbiguityAndControlsPreflightBeforeEffects(t *testing.T) {
 			}))
 			p := build(t, &r, commands.PipelineOptions{})
 			result, err := p.Execute(t.Context(), Clear{})
-			if !errors.Is(err, tc.want) || result.IsSuccess() != tc.valid || calls != 0 {
+			switch {
+			case !errors.Is(err, tc.want), result.IsSuccess() != tc.valid, calls != 0:
 				t.Fatal(result.Details(), err, calls)
 			}
 			if _, present := result.Response(); present {
@@ -157,7 +162,8 @@ func TestTypedNilScalarZerosAndCollectionLeaves(t *testing.T) {
 		p := build(t, &r, commands.PipelineOptions{})
 		result, err := p.Execute(t.Context(), Clear{})
 		must(t, err)
-		if got, present := result.Response(); !result.IsSuccess() || !present || !reflect.DeepEqual(got, value) {
+		switch got, present := result.Response(); {
+		case !result.IsSuccess(), !present, !reflect.DeepEqual(got, value):
 			t.Fatalf("value %T lost: %+v", value, result.Details())
 		}
 	}
@@ -187,12 +193,14 @@ func TestTypedUnrelatedEventHandlerPreservesKnownOrderIDResponse(t *testing.T) {
 	}))
 	p := build(t, &r, commands.PipelineOptions{})
 	registration, _ := p.Lookup("Clear")
-	if typ, present := registration.ResponseType(); registration.ResponseKind() != commands.ResponseValue || !present || typ != reflect.TypeFor[OrderID]() {
+	switch typ, present := registration.ResponseType(); {
+	case registration.ResponseKind() != commands.ResponseValue, !present, typ != reflect.TypeFor[OrderID]():
 		t.Fatal("unrelated typed handler erased response metadata")
 	}
 	result, err := commands.Execute[OrderID](t.Context(), p, Clear{})
 	must(t, err)
-	if value, present := result.Response(); !result.IsSuccess() || !present || value != "order-1" {
+	switch value, present := result.Response(); {
+	case !result.IsSuccess(), !present, value != "order-1":
 		t.Fatal(result.Details(), value)
 	}
 }
@@ -213,24 +221,31 @@ func TestUnknownAndEnforcedResponseContracts(t *testing.T) {
 	}
 	typed, err := commands.Execute[int](t.Context(), p, Clear{})
 	must(t, err)
-	if value, present := typed.Response(); !typed.IsSuccess() || !present || value != 1 || calls != 1 {
+	switch value, present := typed.Response(); {
+	case !typed.IsSuccess(), !present, value != 1, calls != 1:
 		t.Fatal("unknown contract was refused before runtime assertion", typed.Details(), value, calls)
 	}
 	mismatch, err := commands.Execute[string](t.Context(), p, Clear{})
-	if !errors.Is(err, commands.ErrResponseType) || mismatch.IsSuccess() || calls != 2 {
+	switch {
+	case !errors.Is(err, commands.ErrResponseType), mismatch.IsSuccess(), calls != 2:
 		t.Fatal("runtime mismatch reported success", mismatch.Details(), err, calls)
 	}
 	if _, present := mismatch.Response(); present {
 		t.Fatal("runtime mismatch retained response")
 	}
+	checkEnforcedNoResponseContract(t)
+}
+func checkEnforcedNoResponseContract(t *testing.T) {
+	t.Helper()
 	var noResponse commands.Registry
 	must(t, commands.Register[Clear](&noResponse, commands.Handle(func(Clear, context.Context) (int, error) { return 1, nil }), commands.WithNoResponse[Clear]()))
-	p = build(t, &noResponse, commands.PipelineOptions{})
+	p := build(t, &noResponse, commands.PipelineOptions{})
 	result, err := p.Execute(t.Context(), Clear{})
 	if !errors.Is(err, commands.ErrResponseType) || result.IsSuccess() {
 		t.Fatal(result.Details(), err)
 	}
 }
+
 func TestPostHandleWarningIsNeverInputFiltered(t *testing.T) {
 	var r commands.Registry
 	must(t, commands.Register[Clear](&r, commands.Handle(func(Clear, context.Context) (validation.Result, error) {

@@ -25,38 +25,31 @@ func (p admittedCommands) LookupCommand(c any) (commands.Registration, error) {
 	return p.a.commands.LookupCommand(c)
 }
 func (p admittedCommands) Execute(ctx context.Context, c any, o ...commands.ExecuteOptions) (commands.Result[any], error) {
-	return p.run(ctx, nil, c, o, false)
+	ctx, attempt := beginCommandDiagnostics(ctx, p, c, false)
+	return runAdmittedCommand(ctx, p.a, attempt, func(work context.Context) (commands.Result[any], error) {
+		return p.a.commands.Execute(work, c, o...)
+	})
 }
 func (p admittedCommands) ExecuteScoped(ctx context.Context, s *execution.Scope, c any, o ...commands.ExecuteOptions) (commands.Result[any], error) {
-	return p.run(ctx, s, c, o, true)
-}
-func (p admittedCommands) run(ctx context.Context, s *execution.Scope, c any, o []commands.ExecuteOptions, scoped bool) (result commands.Result[any], resultErr error) {
 	ctx, attempt := beginCommandDiagnostics(ctx, p, c, false)
-	var release func()
-	defer func() {
-		finishCommandDiagnostics(attempt, ctx, result, resultErr)
-		if release != nil {
-			release()
-		}
-	}()
-	work, release, err := p.a.admit(ctx)
-	if err != nil {
-		return commands.FromError[any](contextID(ctx), err), err
-	}
-	ctx = work
-	if scoped {
+	return runAdmittedCommand(ctx, p.a, attempt, func(work context.Context) (commands.Result[any], error) {
 		return p.a.commands.ExecuteScoped(work, s, c, o...)
-	}
-	return p.a.commands.Execute(work, c, o...)
+	})
 }
 func (p admittedCommands) Validate(ctx context.Context, c any, o ...commands.ExecuteOptions) (commands.Result[commands.NoResponse], error) {
-	return p.validate(ctx, nil, c, o, false)
+	ctx, attempt := beginCommandDiagnostics(ctx, p, c, true)
+	return runAdmittedCommand(ctx, p.a, attempt, func(work context.Context) (commands.Result[commands.NoResponse], error) {
+		return p.a.commands.Validate(work, c, o...)
+	})
 }
 func (p admittedCommands) ValidateScoped(ctx context.Context, s *execution.Scope, c any, o ...commands.ExecuteOptions) (commands.Result[commands.NoResponse], error) {
-	return p.validate(ctx, s, c, o, true)
-}
-func (p admittedCommands) validate(ctx context.Context, s *execution.Scope, c any, o []commands.ExecuteOptions, scoped bool) (result commands.Result[commands.NoResponse], resultErr error) {
 	ctx, attempt := beginCommandDiagnostics(ctx, p, c, true)
+	return runAdmittedCommand(ctx, p.a, attempt, func(work context.Context) (commands.Result[commands.NoResponse], error) {
+		return p.a.commands.ValidateScoped(work, s, c, o...)
+	})
+}
+
+func runAdmittedCommand[R any](ctx context.Context, a *Application, attempt *boundary.Attempt, run func(context.Context) (commands.Result[R], error)) (result commands.Result[R], resultErr error) {
 	var release func()
 	defer func() {
 		finishCommandDiagnostics(attempt, ctx, result, resultErr)
@@ -64,15 +57,12 @@ func (p admittedCommands) validate(ctx context.Context, s *execution.Scope, c an
 			release()
 		}
 	}()
-	work, release, err := p.a.admit(ctx)
+	work, release, err := a.admit(ctx)
 	if err != nil {
-		return commands.FromError[commands.NoResponse](contextID(ctx), err), err
+		return commands.FromError[R](contextID(ctx), err), err
 	}
 	ctx = work
-	if scoped {
-		return p.a.commands.ValidateScoped(work, s, c, o...)
-	}
-	return p.a.commands.Validate(work, c, o...)
+	return run(work)
 }
 
 type admittedQueries struct{ a *Application }
@@ -83,12 +73,16 @@ func (p admittedQueries) Lookup(name queries.FullyQualifiedQueryName) (queries.R
 	return p.a.queries.Lookup(name)
 }
 func (p admittedQueries) Perform(ctx context.Context, name queries.FullyQualifiedQueryName, r queries.Request) (queries.Result[any], error) {
-	return p.run(ctx, nil, name, r, false)
+	return p.run(ctx, name, func(work context.Context) (queries.Result[any], error) {
+		return p.a.queries.Perform(work, name, r)
+	})
 }
 func (p admittedQueries) PerformScoped(ctx context.Context, s *execution.Scope, name queries.FullyQualifiedQueryName, r queries.Request) (queries.Result[any], error) {
-	return p.run(ctx, s, name, r, true)
+	return p.run(ctx, name, func(work context.Context) (queries.Result[any], error) {
+		return p.a.queries.PerformScoped(work, s, name, r)
+	})
 }
-func (p admittedQueries) run(ctx context.Context, s *execution.Scope, name queries.FullyQualifiedQueryName, r queries.Request, scoped bool) (result queries.Result[any], resultErr error) {
+func (p admittedQueries) run(ctx context.Context, name queries.FullyQualifiedQueryName, perform func(context.Context) (queries.Result[any], error)) (result queries.Result[any], resultErr error) {
 	ctx, attempt := beginQueryDiagnostics(ctx, p, name, observability.SnapshotTransport, observability.Completed)
 	var release func()
 	defer func() {
@@ -102,10 +96,7 @@ func (p admittedQueries) run(ctx context.Context, s *execution.Scope, name queri
 		return queries.FromError[any](contextID(ctx), err), err
 	}
 	ctx = work
-	if scoped {
-		return p.a.queries.PerformScoped(work, s, name, r)
-	}
-	return p.a.queries.Perform(work, name, r)
+	return perform(work)
 }
 func (p admittedQueries) Open(ctx context.Context, name queries.FullyQualifiedQueryName, r queries.Request) (observation *queries.Observation, result queries.Result[any], resultErr error) {
 	ctx, attempt := beginQueryDiagnostics(ctx, p, name, observability.ObservableTransport, observability.Opening)

@@ -71,7 +71,11 @@ func TestOneModelRegistersWithBothFrameworksWithoutKernel(t *testing.T) {
 	must(t, err)
 	want := `{"id":"item-1","product_name":"Notebook","URL_value":"https://example.test","note":"initial note","state":"available"}`
 	assertJSON(t, wire, want)
+	assertSharedModelArcQueries(t, value, want)
+}
 
+func assertSharedModelArcQueries(t *testing.T, value sharedmodel.Inventory, want string) {
+	t.Helper()
 	builder, err := arc.NewBuilder(arc.Options{Namespace: "Shop"})
 	must(t, err)
 	must(t, sharedmodel.RegisterArc(builder, func(context.Context) (sharedmodel.Reader, error) {
@@ -88,7 +92,8 @@ func TestOneModelRegistersWithBothFrameworksWithoutKernel(t *testing.T) {
 	result, err := queries.Perform[sharedmodel.Inventory](t.Context(), app.Queries(), "Shop.Inventory.ByID", queries.RequestFor(sharedmodel.ByID{ID: "item-1"}, queries.Parameters{}))
 	must(t, err)
 	got, present := result.Data()
-	if !result.IsSuccess() || !present || !reflect.DeepEqual(got, value) {
+	switch {
+	case !result.IsSuccess(), !present, !reflect.DeepEqual(got, value):
 		t.Fatal(result, got)
 	}
 	response := httptest.NewRecorder()

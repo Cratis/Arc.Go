@@ -43,27 +43,22 @@ func TestAtomicPublicationFailuresPreserveStatusPrecedence(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		a.ServeHTTP(w, httptest.NewRequest("POST", "/publish", strings.NewReader("{}")))
-		if w.Code != status || strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), `"response"`) || !strings.Contains(w.Body.String(), "An internal error occurred while processing the request. See server logs for details.") {
-			t.Fatal(status, w.Code, w.Body.String())
-		}
+		assertAtomicPublicationFailure(t, w, status)
+	}
+}
+
+func assertAtomicPublicationFailure(t *testing.T, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	switch {
+	case w.Code != status, strings.Contains(w.Body.String(), "SECRET"), strings.Contains(w.Body.String(), `"response"`), !strings.Contains(w.Body.String(), "An internal error occurred while processing the request. See server logs for details."):
+		t.Fatal(status, w.Code, w.Body.String())
 	}
 }
 func TestHTTPReceiptPrecedesAuthenticationAndNestedReceiptIsFresh(t *testing.T) {
 	tick := int64(0)
 	clock := func() time.Time { tick++; return time.Unix(tick, 0) }
 	var receipts []time.Time
-	b, err := arc.NewBuilder(arc.Options{Clock: clock, Authentication: []authentication.Handler{authentication.HandlerFunc(func(ctx context.Context, _ *http.Request) (authentication.Result, error) {
-		received, _ := execution.ReceivedAt(ctx)
-		if !received.Equal(time.Unix(1, 0)) {
-			t.Fatal("receipt not established before authentication", received)
-		}
-		_, forwarded, err := boundary.Receipt(ctx, func() time.Time { return time.Unix(99, 0) })
-		if err != nil || !forwarded.Equal(time.Unix(99, 0)) {
-			t.Fatal("authentication received the pipeline forwarding marker", forwarded, err)
-		}
-		_ = clock()
-		return authentication.Anonymous(), nil
-	})}})
+	b, err := arc.NewBuilder(arc.Options{Clock: clock, Authentication: []authentication.Handler{publicationReceiptAuthentication(t, clock)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +83,25 @@ func TestHTTPReceiptPrecedesAuthenticationAndNestedReceiptIsFresh(t *testing.T) 
 	}
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, httptest.NewRequest("POST", "/receipt", strings.NewReader("{}")))
-	if w.Code != 200 || len(receipts) != 2 || !receipts[0].Equal(time.Unix(1, 0)) || !receipts[1].Equal(time.Unix(3, 0)) {
+	switch {
+	case w.Code != 200, len(receipts) != 2, !receipts[0].Equal(time.Unix(1, 0)), !receipts[1].Equal(time.Unix(3, 0)):
 		t.Fatal(w.Code, receipts, w.Body.String())
 	}
+}
+
+func publicationReceiptAuthentication(t *testing.T, clock func() time.Time) authentication.Handler {
+	t.Helper()
+	return authentication.HandlerFunc(func(ctx context.Context, _ *http.Request) (authentication.Result, error) {
+		t.Helper()
+		received, _ := execution.ReceivedAt(ctx)
+		if !received.Equal(time.Unix(1, 0)) {
+			t.Fatal("receipt not established before authentication", received)
+		}
+		_, forwarded, err := boundary.Receipt(ctx, func() time.Time { return time.Unix(99, 0) })
+		if err != nil || !forwarded.Equal(time.Unix(99, 0)) {
+			t.Fatal("authentication received the pipeline forwarding marker", forwarded, err)
+		}
+		_ = clock()
+		return authentication.Anonymous(), nil
+	})
 }

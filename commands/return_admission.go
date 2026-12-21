@@ -39,18 +39,17 @@ type ReturnAdmission struct {
 // raw return metadata to ResponseNone unless the command explicitly overrides it.
 // Dynamic admission retains unknown response metadata and requires runtime checks.
 func (r *Registry) AddReturnAdmission(name string, admission ReturnAdmission) error {
-	if r == nil || !validExtensionName(name) || (len(admission.Types) == 0 && admission.Check == nil) {
+	if r == nil || !validExtensionName(name) {
+		return ErrInvalidRegistration
+	}
+	if len(admission.Types) == 0 && admission.Check == nil {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
 		return ErrFrozen
 	}
-	seen := make(map[reflect.Type]bool)
-	for _, typ := range admission.Types {
-		if typ == nil || typ.Kind() == reflect.Interface || seen[typ] {
-			return ErrInvalidRegistration
-		}
-		seen[typ] = true
+	if !validAdmissionTypes(admission.Types) {
+		return ErrInvalidRegistration
 	}
 	if r.names == nil {
 		r.names = make(map[string]bool)
@@ -64,6 +63,21 @@ func (r *Registry) AddReturnAdmission(name string, admission ReturnAdmission) er
 	return nil
 }
 
+func validAdmissionTypes(types []reflect.Type) bool {
+	seen := make(map[reflect.Type]bool)
+	for _, typ := range types {
+		if !concreteAdmissionType(typ) || seen[typ] {
+			return false
+		}
+		seen[typ] = true
+	}
+	return true
+}
+
+func concreteAdmissionType(typ reflect.Type) bool {
+	return typ != nil && typ.Kind() != reflect.Interface
+}
+
 func (a ReturnAdmission) claims(typ reflect.Type) bool {
 	for _, listed := range a.Types {
 		if listed == typ {
@@ -74,46 +88,73 @@ func (a ReturnAdmission) claims(typ reflect.Type) bool {
 }
 
 func (f *frame) admitReturn(value any, kind leafKind) (leafKind, error) {
-	if bareOperationCollection(reflect.TypeOf(value)) {
+	typ := reflect.TypeOf(value)
+	if bareOperationCollection(typ) {
 		return kind, ErrInvalidOperation
 	}
-	if operationReturn(reflect.TypeOf(value)) {
-		if !f.registration.operations || kind == responseLeaf || kind == controlLeaf {
-			return kind, ErrInvalidOperation
-		}
-		return effectLeaf, nil
+	if operationReturn(typ) {
+		return f.admitOperationReturn(kind)
 	}
-	if kind == responseLeaf || kind == controlLeaf || value == nil {
+	if explicitReturnLeaf(kind) || value == nil {
 		return kind, nil
 	}
 	if _, builtin := builtinControl(outcomeLeaf{kind: kind, value: value}); builtin {
 		return kind, nil
 	}
 	for _, admission := range f.pipeline.admissions {
-		claimed := admission.claims(reflect.TypeOf(value))
-		if len(admission.Types) != 0 && !claimed {
-			continue
+		next, ok, err := f.applyReturnAdmission(admission, value, kind)
+		if !ok {
+			return kind, err
 		}
-		classification := OrdinaryReturn
-		if admission.Check != nil {
-			err := f.call(func(ctx context.Context, inv *Invocation) error {
-				var err error
-				classification, err = admission.Check(ctx, inv, value)
-				return err
-			})
-			if err != nil {
-				return kind, err
-			}
-			if classification > ServerConsumedReturn {
-				return kind, ErrInvalidRegistration
-			}
-		}
-		if claimed || classification == ServerConsumedReturn {
-			if nilValue(value) {
-				return kind, ErrNilReturn
-			}
-			kind = effectLeaf
-		}
+		kind = next
 	}
 	return kind, nil
+}
+
+func explicitReturnLeaf(kind leafKind) bool {
+	return kind == responseLeaf || kind == controlLeaf
+}
+
+func (f *frame) admitOperationReturn(kind leafKind) (leafKind, error) {
+	if !f.registration.operations || explicitReturnLeaf(kind) {
+		return kind, ErrInvalidOperation
+	}
+	return effectLeaf, nil
+}
+
+func (f *frame) applyReturnAdmission(admission ReturnAdmission, value any, kind leafKind) (leafKind, bool, error) {
+	claimed := admission.claims(reflect.TypeOf(value))
+	if len(admission.Types) != 0 && !claimed {
+		return kind, true, nil
+	}
+	classification, ok, err := f.checkReturnAdmission(admission, value)
+	if !ok {
+		return kind, false, err
+	}
+	if !claimed && classification != ServerConsumedReturn {
+		return kind, true, nil
+	}
+	if nilValue(value) {
+		return kind, false, ErrNilReturn
+	}
+	return effectLeaf, true, nil
+}
+
+func (f *frame) checkReturnAdmission(admission ReturnAdmission, value any) (ReturnClassification, bool, error) {
+	classification := OrdinaryReturn
+	if admission.Check == nil {
+		return classification, true, nil
+	}
+	err := f.call(func(ctx context.Context, inv *Invocation) error {
+		var err error
+		classification, err = admission.Check(ctx, inv, value)
+		return err
+	})
+	if err != nil {
+		return classification, false, err
+	}
+	if classification > ServerConsumedReturn {
+		return classification, false, ErrInvalidRegistration
+	}
+	return classification, true, nil
 }

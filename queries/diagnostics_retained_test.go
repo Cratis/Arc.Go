@@ -37,7 +37,8 @@ func TestDiagnosticsFailedOpeningRetainsHealthAndJoinsOnlyAfterResourceRelease(t
 		})
 		p := observationPipeline(t, observableRegistry(t, source), queries.PipelineOptions{Diagnostics: recorder, EnableQueryHealth: true, CleanupTimeout: time.Second, MaxObservations: 1, OpenResources: func(context.Context) (execution.Resources, error) { return holder, nil }})
 		o, result, err := p.Open(ctx, "Item.Observe", queries.Request{})
-		if o != nil || !result.HasExceptions() || !errors.Is(err, context.DeadlineExceeded) || holder.closes != 0 {
+		switch {
+		case o != nil, !result.HasExceptions(), !errors.Is(err, context.DeadlineExceeded), holder.closes != 0:
 			t.Fatal(o, result, err, holder.closes)
 		}
 		health := p.(queries.HealthReporter).QueryHealth()
@@ -47,18 +48,24 @@ func TestDiagnosticsFailedOpeningRetainsHealthAndJoinsOnlyAfterResourceRelease(t
 		if diagnosticCount(recorder, observability.Opening, observability.Cancelled) != 1 {
 			t.Fatal(recorder.Snapshot())
 		}
-		for _, event := range recorder.Snapshot().Events {
-			if event.Phase == observability.Joined {
-				t.Fatal("premature join", event)
-			}
-		}
+		assertNoPrematureObservationJoin(t, recorder)
 		close(joined)
 		mustRegister(t, p.CloseObservations(t.Context()))
 		mustRegister(t, p.CloseObservations(t.Context()))
-		if holder.closes != 1 || len(p.(queries.HealthReporter).QueryHealth()) != 0 || diagnosticCount(recorder, observability.Joined, observability.Cancelled) != 1 {
+		switch {
+		case holder.closes != 1, len(p.(queries.HealthReporter).QueryHealth()) != 0, diagnosticCount(recorder, observability.Joined, observability.Cancelled) != 1:
 			t.Fatal(holder.closes, recorder.Snapshot())
 		}
 	})
+}
+
+func assertNoPrematureObservationJoin(t *testing.T, recorder *observability.Recorder) {
+	t.Helper()
+	for _, event := range recorder.Snapshot().Events {
+		if event.Phase == observability.Joined {
+			t.Fatal("premature join", event)
+		}
+	}
 }
 
 func TestObservationDeliveryMetricsDoNotFillTheEventRing(t *testing.T) {
@@ -80,7 +87,8 @@ func TestObservationDeliveryMetricsDoNotFillTheEventRing(t *testing.T) {
 		return nil
 	}))
 	snapshot := recorder.Snapshot()
-	if len(snapshot.Events) != 5 || snapshot.Dropped != 0 || diagnosticCount(recorder, observability.Delivered, observability.Success) != 2000 || diagnosticCount(recorder, observability.Opening, observability.Success) != 1 {
+	switch {
+	case len(snapshot.Events) != 5, snapshot.Dropped != 0, diagnosticCount(recorder, observability.Delivered, observability.Success) != 2000, diagnosticCount(recorder, observability.Opening, observability.Success) != 1:
 		t.Fatal(snapshot)
 	}
 }
@@ -101,7 +109,8 @@ func TestSubscribeDiagnosticsCountTypedPreflightAndNilContextOnce(t *testing.T) 
 			case "nil":
 				err = queries.Subscribe[Item](nil, p, "Item.Observe", queries.Request{}, func(queries.Result[Item]) error { return nil })
 			}
-			if err == nil || len(recorder.Snapshot().Events) != 1 || diagnosticCount(recorder, observability.Opening, observability.Error) != 1 {
+			switch {
+			case err == nil, len(recorder.Snapshot().Events) != 1, diagnosticCount(recorder, observability.Opening, observability.Error) != 1:
 				t.Fatal(err, recorder.Snapshot())
 			}
 		})

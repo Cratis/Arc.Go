@@ -19,12 +19,7 @@ func TestAuthenticationClonesRequestContextHeadersAndURL(t *testing.T) {
 	request.Header.Set("X-Original", "original")
 	originalContext := request.Context()
 	chain, err := authentication.New(authentication.HandlerFunc(func(ctx context.Context, cloned *http.Request) (authentication.Result, error) {
-		if cloned == request || cloned.Context() != ctx || cloned.URL == request.URL {
-			t.Error("request context or URL not isolated")
-		}
-		if cloned.Body != request.Body {
-			t.Error("body unexpectedly cloned")
-		}
+		checkAuthenticationRequestClone(t, cloned, request, ctx)
 		cloned.Header["X-Original"][0] = "changed"
 		cloned.Header.Set("X-Added", "changed")
 		cloned.URL.Path = "/changed"
@@ -43,7 +38,28 @@ func TestAuthenticationClonesRequestContextHeadersAndURL(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if request.Context() != originalContext || request.Header.Get("X-Original") != "original" || request.Header.Get("X-Added") != "" || request.URL.Path != "/original" || request.URL.RawQuery != "value=original" {
+	requireAuthenticationRequestUnchanged(t, request, originalContext)
+}
+
+func checkAuthenticationRequestClone(t *testing.T, cloned, original *http.Request, ctx context.Context) {
+	t.Helper()
+	switch {
+	case cloned == original, cloned.Context() != ctx, cloned.URL == original.URL:
+		t.Error("request context or URL not isolated")
+	}
+	if cloned.Body != original.Body {
+		t.Error("body unexpectedly cloned")
+	}
+}
+
+func requireAuthenticationRequestUnchanged(t *testing.T, request *http.Request, originalContext context.Context) {
+	t.Helper()
+	switch {
+	case request.Context() != originalContext,
+		request.Header.Get("X-Original") != "original",
+		request.Header.Get("X-Added") != "",
+		request.URL.Path != "/original",
+		request.URL.RawQuery != "value=original":
 		t.Fatal("authentication mutated caller request")
 	}
 }

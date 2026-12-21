@@ -51,11 +51,15 @@ func standardLibrarySourceParser(goroot string) parseFileFunc {
 	}
 	return func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
 		file, err := parser.ParseFile(fset, filename, src, sourceParseMode)
-		if err == nil && prefix != "" && strings.HasPrefix(filepath.Clean(filename), prefix) {
+		if err == nil && isStandardLibrarySource(filename, prefix) {
 			trimFunctionBodies(file)
 		}
 		return file, err
 	}
+}
+
+func isStandardLibrarySource(filename, prefix string) bool {
+	return prefix != "" && strings.HasPrefix(filepath.Clean(filename), prefix)
 }
 
 // trimFunctionBodies removes ordinary function and method bodies and then the
@@ -63,25 +67,43 @@ func standardLibrarySourceParser(goroot string) parseFileFunc {
 // bodies, which go/types rejects as missing.
 func trimFunctionBodies(file *ast.File) {
 	before := packageQualifiers(file)
-	trimmed := false
-	for _, declaration := range file.Decls {
-		function, ok := declaration.(*ast.FuncDecl)
-		if !ok || function.Body == nil || requiresBody(function) {
-			continue
-		}
-		function.Body = nil
-		trimmed = true
-	}
-	if !trimmed {
+	if !stripOrdinaryBodies(file) {
 		return
 	}
-	after := packageQualifiers(file)
+	removeBodyOnlyImports(file, before, packageQualifiers(file))
+}
+
+func stripOrdinaryBodies(file *ast.File) bool {
+	trimmed := false
+	for _, declaration := range file.Decls {
+		if stripOrdinaryBody(declaration) {
+			trimmed = true
+		}
+	}
+	return trimmed
+}
+
+func stripOrdinaryBody(declaration ast.Decl) bool {
+	function, ok := declaration.(*ast.FuncDecl)
+	if !ok || !canStripBody(function) {
+		return false
+	}
+	function.Body = nil
+	return true
+}
+
+func canStripBody(function *ast.FuncDecl) bool {
+	return function.Body != nil && !requiresBody(function)
+}
+
+func removeBodyOnlyImports(file *ast.File, before, after qualifiers) {
 	kept := file.Imports[:0]
 	for _, spec := range file.Imports {
 		name, known := importName(spec)
 		// An import whose qualifier is not recognised stays: a wrong guess
 		// would otherwise leave an undefined reference behind.
-		if !known || !before[name] || after[name] {
+		keep := !known || !before[name] || after[name]
+		if keep {
 			kept = append(kept, spec)
 			continue
 		}
@@ -94,9 +116,17 @@ func requiresBody(function *ast.FuncDecl) bool {
 	if function.Recv == nil && function.Name.Name == "init" {
 		return true
 	}
-	if function.Type.TypeParams != nil && len(function.Type.TypeParams.List) > 0 {
+	if hasTypeParameters(function) {
 		return true
 	}
+	return hasGenericReceiver(function)
+}
+
+func hasTypeParameters(function *ast.FuncDecl) bool {
+	return function.Type.TypeParams != nil && len(function.Type.TypeParams.List) > 0
+}
+
+func hasGenericReceiver(function *ast.FuncDecl) bool {
 	if function.Recv == nil || len(function.Recv.List) == 0 {
 		return false
 	}
@@ -111,25 +141,34 @@ func requiresBody(function *ast.FuncDecl) bool {
 	return false
 }
 
+type qualifiers map[string]bool
+
 // packageQualifiers collects the unresolved identifiers used as selector
 // qualifiers outside import declarations. Parser object resolution resolves
 // local names, so an unresolved qualifier names an imported package.
-func packageQualifiers(file *ast.File) map[string]bool {
-	qualifiers := map[string]bool{}
+func packageQualifiers(file *ast.File) qualifiers {
+	names := qualifiers{}
 	for _, declaration := range file.Decls {
-		if general, ok := declaration.(*ast.GenDecl); ok && general.Tok == token.IMPORT {
+		if _, isImport := importDeclaration(declaration); isImport {
 			continue
 		}
-		ast.Inspect(declaration, func(node ast.Node) bool {
-			if selector, ok := node.(*ast.SelectorExpr); ok {
-				if identifier, ok := selector.X.(*ast.Ident); ok && identifier.Obj == nil {
-					qualifiers[identifier.Name] = true
-				}
-			}
-			return true
-		})
+		ast.Inspect(declaration, names.recordSelector)
 	}
-	return qualifiers
+	return names
+}
+
+func importDeclaration(declaration ast.Decl) (*ast.GenDecl, bool) {
+	general, ok := declaration.(*ast.GenDecl)
+	return general, ok && general.Tok == token.IMPORT
+}
+
+func (names qualifiers) recordSelector(node ast.Node) bool {
+	if selector, ok := node.(*ast.SelectorExpr); ok {
+		if identifier, ok := selector.X.(*ast.Ident); ok && identifier.Obj == nil {
+			names[identifier.Name] = true
+		}
+	}
+	return true
 }
 
 // importName returns the qualifier an import introduces. Blank, dot and cgo
@@ -147,10 +186,14 @@ func importName(spec *ast.ImportSpec) (string, bool) {
 		return "", false
 	}
 	name := path.Base(importPath)
-	if len(name) > 1 && name[0] == 'v' && isDigits(name[1:]) {
+	if isImportMajorVersion(name) {
 		name = path.Base(path.Dir(importPath))
 	}
 	return name, true
+}
+
+func isImportMajorVersion(name string) bool {
+	return len(name) > 1 && name[0] == 'v' && isDigits(name[1:])
 }
 
 func isDigits(text string) bool {
@@ -164,15 +207,18 @@ func isDigits(text string) bool {
 
 func removeImportSpec(file *ast.File, spec *ast.ImportSpec) {
 	for _, declaration := range file.Decls {
-		general, ok := declaration.(*ast.GenDecl)
-		if !ok || general.Tok != token.IMPORT {
-			continue
-		}
-		for i, candidate := range general.Specs {
-			if candidate == spec {
-				general.Specs = append(general.Specs[:i], general.Specs[i+1:]...)
-				return
-			}
+		if general, isImport := importDeclaration(declaration); isImport && removeDeclarationSpec(general, spec) {
+			return
 		}
 	}
+}
+
+func removeDeclarationSpec(general *ast.GenDecl, spec *ast.ImportSpec) bool {
+	for i, candidate := range general.Specs {
+		if candidate == spec {
+			general.Specs = append(general.Specs[:i], general.Specs[i+1:]...)
+			return true
+		}
+	}
+	return false
 }

@@ -45,12 +45,33 @@ func TestQueryValidationProductionConsumer(t *testing.T) {
 	if output, err := cli(true); err != nil {
 		t.Fatalf("production check: %v\n%s", err, output)
 	}
+	requireQueryValidationAdapter(t, dir)
+	requireQueryValidationGeneratedFixtures(t, dir, fixture)
+	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, filepath.Join(fixture, "contract_test.go.txt"))))
+	put(t, filepath.Join(dir, "cases.json"), string(get(t, filepath.Join(fixture, "cases.json"))))
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
+	command.Dir = dir
+	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("independent runtime consumer: %v\n%s", err, output)
+	}
+	requireQueryValidationPublicationRefusals(t, dir, source, cli)
+}
+
+func requireQueryValidationAdapter(t *testing.T, dir string) {
+	t.Helper()
 	adapter := get(t, filepath.Join(dir, Filename))
 	for _, expected := range []string{"NewPortable[SearchArguments]", "WithValidator[SearchArguments]", "ExpectGeneratedEndpoints"} {
 		if !bytes.Contains(adapter, []byte(expected)) {
 			t.Fatalf("missing %s in adapter", expected)
 		}
 	}
+}
+
+func requireQueryValidationGeneratedFixtures(t *testing.T, dir, fixture string) {
+	t.Helper()
 	// These tracked fixtures are bytes from the production CLI, not a handwritten
 	// validator. Frontend tests compile and execute exactly this complete inventory.
 	var inventory []string
@@ -78,16 +99,10 @@ func TestQueryValidationProductionConsumer(t *testing.T) {
 	if !reflect.DeepEqual(inventory, expected) {
 		t.Fatalf("inventory %v want %v", inventory, expected)
 	}
-	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, filepath.Join(fixture, "contract_test.go.txt"))))
-	put(t, filepath.Join(dir, "cases.json"), string(get(t, filepath.Join(fixture, "cases.json"))))
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	command := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
-	command.Dir = dir
-	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("independent runtime consumer: %v\n%s", err, output)
-	}
+}
+
+func requireQueryValidationPublicationRefusals(t *testing.T, dir, source string, cli func(bool) ([]byte, error)) {
+	t.Helper()
 	// An unproved format rule must refuse the entire publication, including all
 	// already owned adapters, proxies, manifests and journals.
 	put(t, filepath.Join(dir, "input.go"), strings.Replace(source, `\"name\":\"notEmpty\"`, `\"name\":\"emailAddress\"`, 1))
@@ -164,7 +179,8 @@ func TestQueryValidationRefusesUnprovedContractsWithoutMutation(t *testing.T) {
 				t.Fatal(err)
 			}
 			outputs, err := renderTypeScriptQueries(graph)
-			if outputs != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
+			switch {
+			case outputs != nil, err == nil, !strings.Contains(err.Error(), tc.message):
 				t.Fatalf("outputs=%v error=%v want %q", outputs, err, tc.message)
 			}
 			after, err := json.Marshal(graph)
@@ -191,13 +207,18 @@ func TestQueryValidationAliasesRuntimeNameAndReservesValidator(t *testing.T) {
 	}
 	for _, output := range outputs {
 		if strings.HasSuffix(output.path, "/All.ts") {
-			for _, expected := range []string{"QueryValidator as QueryValidator_2", "AllValidator extends QueryValidator_2<AllParameters>", "readonly validation = new AllValidator()", `this.ruleFor(c => c["text"]).minLength(3).withMessage("Three units")`} {
-				if !bytes.Contains(output.content, []byte(expected)) {
-					t.Fatalf("missing %q in %s", expected, output.content)
-				}
-			}
+			requireQueryValidationAliasContents(t, output.content)
 			return
 		}
 	}
 	t.Fatal("query output missing")
+}
+
+func requireQueryValidationAliasContents(t *testing.T, content []byte) {
+	t.Helper()
+	for _, expected := range []string{"QueryValidator as QueryValidator_2", "AllValidator extends QueryValidator_2<AllParameters>", "readonly validation = new AllValidator()", `this.ruleFor(c => c["text"]).minLength(3).withMessage("Three units")`} {
+		if !bytes.Contains(content, []byte(expected)) {
+			t.Fatalf("missing %q in %s", expected, content)
+		}
+	}
 }

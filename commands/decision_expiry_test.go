@@ -43,9 +43,7 @@ func TestDecisionIssuedReadRechecksProviderAndCurrentInvocation(t *testing.T) {
 		}
 		return nil
 	})
-	if acquired.Load() != 1 || enrolled.Load() != 1 {
-		t.Fatal("stale read reacquired or enrolled")
-	}
+	assertStaleDecisionWasNotReacquired(t, &acquired, &enrolled)
 }
 
 func TestDecisionLateAcquisitionCannotEnrollOrIssueAfterCallbackExpiry(t *testing.T) {
@@ -96,28 +94,10 @@ func TestDecisionExpiredProviderCallbackCannotReachNextStage(t *testing.T) {
 				close(entered)
 				<-release
 			}
-			source.admit = func(context.Context) error {
-				if stage == "admission" {
-					block()
-				}
-				return nil
-			}
-			source.acquire = func(context.Context) (any, error) {
-				acquired.Add(1)
-				if stage == "acquisition" {
-					block()
-				}
-				return new(int), nil
-			}
-			source.check = func(context.Context, any) error {
-				n := checked.Add(1)
-				if (stage == "acquisition-check" && n == 1) ||
-					(stage == "enrollment-check" && n == 2) ||
-					(stage == "cached-check" && n == 3) {
-					block()
-				}
-				return nil
-			}
+			installDecisionAdmissionAndAcquisitionStop(&source, stage, &acquired, block)
+			source.check = stopAtDecisionCheck(&checked, block, func(n int32) bool {
+				return initialDecisionCheckMatches(stage, n) || (stage == "cached-check" && n == 3)
+			})
 			callDecisionFrame(t, f, func(ctx context.Context, inv *Invocation) error {
 				if stage == "cached-check" {
 					if _, err := ReadDecision(ctx, inv, target, source); err != nil {
@@ -136,24 +116,11 @@ func TestDecisionExpiredProviderCallbackCannotReachNextStage(t *testing.T) {
 			// Execution() no longer supplies a view after expiry; withState may
 			// instead observe the retained view's closed callback directly.
 			closed := errors.Is(got.err, ErrExecutionClosed) || errors.Is(got.err, ErrNoContext)
-			if got.read != nil || !closed || !errors.Is(got.err, ErrDecisionRead) {
+			switch {
+			case got.read != nil, !closed, !errors.Is(got.err, ErrDecisionRead):
 				t.Fatalf("expired read = %v, %v", got.read, got.err)
 			}
-			wantAcquired, wantChecked, wantEnrolled := int32(1), int32(0), int32(0)
-			switch stage {
-			case "admission":
-				wantAcquired = 0
-			case "acquisition-check":
-				wantChecked = 1
-			case "enrollment-check":
-				wantChecked = 2
-			case "cached-check":
-				wantChecked, wantEnrolled = 3, 1 // only the earlier, live read enrolled
-			}
-			if acquired.Load() != wantAcquired || checked.Load() != wantChecked || enrolled.Load() != wantEnrolled {
-				t.Fatalf("callbacks after expiry: acquired=%d, checked=%d, enrolled=%d; want %d, %d, %d",
-					acquired.Load(), checked.Load(), enrolled.Load(), wantAcquired, wantChecked, wantEnrolled)
-			}
+			assertDecisionCallsAfterExpiry(t, stage, decisionStageCounters{acquired: &acquired, checked: &checked, enrolled: &enrolled})
 		})
 	}
 }
@@ -168,45 +135,18 @@ func TestDecisionMidCallbackCancellationCannotReachNextStage(t *testing.T) {
 			callDecisionFrame(t, f, func(ctx context.Context, inv *Invocation) error {
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
-				source.admit = func(context.Context) error {
-					if stage == "admission" {
-						cancel()
-					}
-					return nil
-				}
-				source.acquire = func(context.Context) (any, error) {
-					acquired.Add(1)
-					if stage == "acquisition" {
-						cancel()
-					}
-					return new(int), nil
-				}
-				source.check = func(context.Context, any) error {
-					n := checked.Add(1)
-					if (stage == "acquisition-check" && n == 1) || (stage == "enrollment-check" && n == 2) {
-						cancel()
-					}
-					return nil
-				}
+				installDecisionAdmissionAndAcquisitionStop(&source, stage, &acquired, cancel)
+				source.check = stopAtDecisionCheck(&checked, cancel, func(n int32) bool {
+					return initialDecisionCheckMatches(stage, n)
+				})
 				read, err := ReadDecision(ctx, inv, target, source)
-				if read != nil || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrDecisionRead) {
+				switch {
+				case read != nil, !errors.Is(err, context.Canceled), !errors.Is(err, ErrDecisionRead):
 					t.Fatalf("canceled read = %v, %v", read, err)
 				}
 				return nil
 			})
-			wantAcquired, wantChecked := int32(1), int32(0)
-			switch stage {
-			case "admission":
-				wantAcquired = 0
-			case "acquisition-check":
-				wantChecked = 1
-			case "enrollment-check":
-				wantChecked = 2
-			}
-			if acquired.Load() != wantAcquired || checked.Load() != wantChecked || enrolled.Load() != 0 {
-				t.Fatalf("callbacks after cancellation: acquired=%d, checked=%d, enrolled=%d; want %d, %d, 0",
-					acquired.Load(), checked.Load(), enrolled.Load(), wantAcquired, wantChecked)
-			}
+			assertDecisionCallsAfterCancellation(t, stage, decisionStageCounters{acquired: &acquired, checked: &checked, enrolled: &enrolled})
 		})
 	}
 }
@@ -230,5 +170,86 @@ func TestDecisionCachedReadReenrollsAgainstCurrentOwner(t *testing.T) {
 	})
 	if acquired.Load() != 1 || enrolled.Load() != 1 {
 		t.Fatal("unexpected provider calls")
+	}
+}
+
+func assertStaleDecisionWasNotReacquired(t *testing.T, acquired, enrolled *atomic.Int32) {
+	t.Helper()
+	if acquired.Load() != 1 || enrolled.Load() != 1 {
+		t.Fatal("stale read reacquired or enrolled")
+	}
+}
+
+type decisionStageCounters struct {
+	acquired, checked, enrolled *atomic.Int32
+}
+
+func installDecisionAdmissionAndAcquisitionStop(source *testDecisionSource, stage string, acquired *atomic.Int32, stop func()) {
+	source.admit = func(context.Context) error {
+		if stage == "admission" {
+			stop()
+		}
+		return nil
+	}
+	source.acquire = func(context.Context) (any, error) {
+		acquired.Add(1)
+		if stage == "acquisition" {
+			stop()
+		}
+		return new(int), nil
+	}
+}
+
+func assertDecisionCallsAfterExpiry(t *testing.T, stage string, calls decisionStageCounters) {
+	t.Helper()
+	wantAcquired, wantChecked := expectedInitialDecisionCalls(stage)
+	wantEnrolled := int32(0)
+	if stage == "cached-check" {
+		wantChecked, wantEnrolled = 3, 1 // only the earlier, live read enrolled
+	}
+	switch {
+	case calls.acquired.Load() != wantAcquired, calls.checked.Load() != wantChecked, calls.enrolled.Load() != wantEnrolled:
+		t.Fatalf("callbacks after expiry: acquired=%d, checked=%d, enrolled=%d; want %d, %d, %d",
+			calls.acquired.Load(), calls.checked.Load(), calls.enrolled.Load(), wantAcquired, wantChecked, wantEnrolled)
+	}
+}
+
+func assertDecisionCallsAfterCancellation(t *testing.T, stage string, calls decisionStageCounters) {
+	t.Helper()
+	wantAcquired, wantChecked := expectedInitialDecisionCalls(stage)
+	switch {
+	case calls.acquired.Load() != wantAcquired, calls.checked.Load() != wantChecked, calls.enrolled.Load() != 0:
+		t.Fatalf("callbacks after cancellation: acquired=%d, checked=%d, enrolled=%d; want %d, %d, 0",
+			calls.acquired.Load(), calls.checked.Load(), calls.enrolled.Load(), wantAcquired, wantChecked)
+	}
+}
+
+func stopAtDecisionCheck(checked *atomic.Int32, stop func(), matches func(int32) bool) func(context.Context, any) error {
+	return func(context.Context, any) error {
+		n := checked.Add(1)
+		if matches(n) {
+			stop()
+		}
+		return nil
+	}
+}
+
+func initialDecisionCheckMatches(stage string, n int32) bool {
+	if stage == "acquisition-check" && n == 1 {
+		return true
+	}
+	return stage == "enrollment-check" && n == 2
+}
+
+func expectedInitialDecisionCalls(stage string) (acquired, checked int32) {
+	switch stage {
+	case "admission":
+		return 0, 0
+	case "acquisition-check":
+		return 1, 1
+	case "enrollment-check":
+		return 1, 2
+	default:
+		return 1, 0
 	}
 }

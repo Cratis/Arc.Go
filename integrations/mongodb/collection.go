@@ -62,8 +62,7 @@ type Collection[T any] struct {
 // has its own registry, installed through the driver's public collection options;
 // neither the client registry nor driver globals are changed.
 func NewCollection[T any](client *mongo.Client, config CollectionOptions) (*Collection[T], error) {
-	if client == nil || !validDatabase(config.Database) || !validCollection(config.Database, config.Name) ||
-		(config.Ownership != ApplicationOwned && config.Ownership != ChronicleOwned) {
+	if client == nil || !validCollectionConfig(config) {
 		return nil, ErrConfiguration
 	}
 	t := reflect.TypeFor[T]()
@@ -78,52 +77,77 @@ func NewCollection[T any](client *mongo.Client, config CollectionOptions) (*Coll
 	if len(model.fields) == 0 {
 		return nil, ErrUnsupportedModel
 	}
-	id := false
-	var identity field
-	fields := make(map[queries.SortField]*codec)
-	storage := make(map[queries.SortField]string)
-	for _, f := range model.fields {
-		fields[queries.SortField(f.jsonName)] = f.codec
-		storage[queries.SortField(f.jsonName)] = f.name
-		if f.name == "_id" {
-			id = f.codec.scalar()
-			identity = f
-		}
-	}
-	if !id {
+	identity, fields, ok := indexCollectionFields(model.fields)
+	if !ok {
 		return nil, ErrUnsupportedModel
 	}
-	sortNames := make(map[queries.SortField]string)
-	seen := make(map[queries.SortField]bool)
-	for _, name := range config.SortFields {
-		c := fields[name]
-		if c == nil || seen[name] {
-			return nil, ErrConfiguration
-		}
-		seen[name] = true
-		for c.typeOf.Kind() == reflect.Pointer {
-			c = c.element
-		}
-		if !c.scalar() {
-			return nil, ErrConfiguration
-		}
-		alias := []rune(name)
-		alias[0] = unicode.ToUpper(alias[0])
-		for _, key := range []queries.SortField{name, queries.SortField(string(alias))} {
-			if previous, exists := sortNames[key]; exists && previous != storage[name] {
-				return nil, ErrConfiguration
-			}
-			sortNames[key] = storage[name]
-		}
+	sortNames, ok := collectionSortNames(config.SortFields, fields)
+	if !ok {
+		return nil, ErrConfiguration
 	}
 	config.SortFields = slices.Clone(config.SortFields)
 	return &Collection[T]{client: client, options: config, registry: registry, sortNames: sortNames, id: identity}, nil
 }
 
+func validCollectionConfig(config CollectionOptions) bool {
+	return validDatabase(config.Database) && validCollection(config.Database, config.Name) &&
+		(config.Ownership == ApplicationOwned || config.Ownership == ChronicleOwned)
+}
+
+func indexCollectionFields(modelFields []field) (identity field, fields map[queries.SortField]field, hasScalarID bool) {
+	fields = make(map[queries.SortField]field)
+	for _, f := range modelFields {
+		fields[queries.SortField(f.jsonName)] = f
+		if f.name == "_id" {
+			hasScalarID = f.codec.scalar()
+			identity = f
+		}
+	}
+	return identity, fields, hasScalarID
+}
+
+func collectionSortNames(names []queries.SortField, fields map[queries.SortField]field) (map[queries.SortField]string, bool) {
+	sortNames := make(map[queries.SortField]string)
+	seen := make(map[queries.SortField]bool)
+	for _, name := range names {
+		f := fields[name]
+		if f.codec == nil || seen[name] {
+			return nil, false
+		}
+		seen[name] = true
+		if !isSortScalar(f.codec) {
+			return nil, false
+		}
+		if !addSortAliases(sortNames, name, f.name) {
+			return nil, false
+		}
+	}
+	return sortNames, true
+}
+
+func isSortScalar(c *codec) bool {
+	for c.typeOf.Kind() == reflect.Pointer {
+		c = c.element
+	}
+	return c.scalar()
+}
+
+func addSortAliases(sortNames map[queries.SortField]string, name queries.SortField, storageName string) bool {
+	alias := []rune(name)
+	alias[0] = unicode.ToUpper(alias[0])
+	for _, key := range []queries.SortField{name, queries.SortField(string(alias))} {
+		if previous, exists := sortNames[key]; exists && previous != storageName {
+			return false
+		}
+		sortNames[key] = storageName
+	}
+	return true
+}
+
 // forTenant creates only a local driver handle, not a connection or operation.
 // Renderers resolve one handle per admitted execution.
 func (c *Collection[T]) forTenant(tenant tenancy.ID) (*mongo.Collection, error) {
-	if c == nil || c.client == nil || c.registry == nil {
+	if !c.isBound() {
 		return nil, ErrConfiguration
 	}
 	database, err := DatabaseName(c.options.Database, tenant)
@@ -133,4 +157,8 @@ func (c *Collection[T]) forTenant(tenant tenancy.ID) (*mongo.Collection, error) 
 	return c.client.Database(database).Collection(c.options.Name,
 		options.Collection().SetRegistry(c.registry).
 			SetReadConcern(readconcern.Majority()).SetReadPreference(readpref.Primary())), nil
+}
+
+func (c *Collection[T]) isBound() bool {
+	return c != nil && c.client != nil && c.registry != nil
 }

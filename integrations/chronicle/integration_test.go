@@ -103,7 +103,11 @@ func TestReturnedEventsNestedOrderingAndRetargeting(t *testing.T) {
 	})))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "old"})
 	must(t, err)
-	if !result.IsSuccess() || f.begins != 1 || f.commits != 1 || len(f.entries) != 4 {
+	switch {
+	case !result.IsSuccess(),
+		f.begins != 1,
+		f.commits != 1,
+		len(f.entries) != 4:
 		t.Fatal(result.Details(), f)
 	}
 	for index, want := range []c.EventSourceID{"nested-source", "A", "B", "A"} {
@@ -125,7 +129,10 @@ func TestValidationAndAuthorizationDoNotOpenStore(t *testing.T) {
 	must(t, err)
 	result, err := app.Commands().Execute(t.Context(), Change{ID: "a"})
 	must(t, err)
-	if result.IsSuccess() || f.begins != 0 || f.commits != 0 {
+	switch {
+	case result.IsSuccess(),
+		f.begins != 0,
+		f.commits != 0:
 		t.Fatal(result, f)
 	}
 }
@@ -143,19 +150,7 @@ func TestFailedNestedCommandRollsBackAndUnknownCommitRetractsResponse(t *testing
 			return commands.Respond(false, Changed{Name: "event"}), nil
 		})))
 		result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-		if result.IsSuccess() {
-			t.Fatal("failed command succeeded")
-		}
-		if _, present := result.Response(); present {
-			t.Fatal("response retained")
-		}
-		if nested {
-			if !errors.Is(err, cause) || f.commits != 0 || f.rollbacks != 1 {
-				t.Fatal(err, f)
-			}
-		} else if !errors.Is(err, c.ErrUnknownOutcome) || f.commits != 1 {
-			t.Fatal(err, f)
-		}
+		assertNestedOrCommitFailureRetractedResponse(t, result, err, failedChronicleCommand{nested: nested, cause: cause, factory: f})
 	}
 }
 
@@ -173,24 +168,19 @@ func TestSourceIdentityIsSemanticAndDeclaredNullNeverGenerates(t *testing.T) {
 		f := &fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}
 		builder, integration := setup(t, f)
 		must(t, integration.Install(builder))
-		must(t, commands.Register[PlainID](builder, commands.Handle(func(PlainID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[PlainID]()))
-		must(t, commands.Register[NullableID](builder, commands.Handle(func(NullableID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[NullableID]()))
-		must(t, commands.Register[PanickingID](builder, commands.Handle(func(PanickingID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[PanickingID]()))
-		var input any = PlainID{}
-		if which == "null" {
-			input = NullableID{}
-		}
-		if which == "panic" {
-			input = PanickingID{}
-		}
+		registerIdentityPreflightCommands(t, builder)
+		input := identityPreflightInput(which)
 		result, err := start(t, builder).Commands().Execute(t.Context(), input)
 		if which == "plain" {
 			must(t, err)
 			if len(f.entries) != 1 || len(f.entries[0].Source) != 36 {
 				t.Fatal(f)
 			}
-		} else if result.IsSuccess() || !errors.Is(err, c.ErrInvalid) || f.begins != 0 {
-			t.Fatal(result, err, f)
+		} else {
+			switch {
+			case result.IsSuccess(), !errors.Is(err, c.ErrInvalid), f.begins != 0:
+				t.Fatal(result, err, f)
+			}
 		}
 	}
 }
@@ -208,7 +198,10 @@ func TestTypedNilPreflightAndAnonymousActor(t *testing.T) {
 		ctx := identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: "unverified", Name: "unverified"}))
 		result, err := start(t, builder).Commands().Execute(ctx, Change{ID: "a"})
 		if nilEvent {
-			if result.IsSuccess() || !errors.Is(err, commands.ErrNilReturn) || f.begins != 0 {
+			switch {
+			case result.IsSuccess(),
+				!errors.Is(err, commands.ErrNilReturn),
+				f.begins != 0:
 				t.Fatal(result, err, f)
 			}
 		} else {
@@ -218,4 +211,49 @@ func TestTypedNilPreflightAndAnonymousActor(t *testing.T) {
 			}
 		}
 	}
+}
+
+func identityPreflightInput(which string) any {
+	switch which {
+	case "null":
+		return NullableID{}
+	case "panic":
+		return PanickingID{}
+	default:
+		return PlainID{}
+	}
+}
+
+func registerIdentityPreflightCommands(t *testing.T, builder *arc.Builder) {
+	t.Helper()
+	must(t, commands.Register[PlainID](builder, commands.Handle(func(PlainID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[PlainID]()))
+	must(t, commands.Register[NullableID](builder, commands.Handle(func(NullableID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[NullableID]()))
+	must(t, commands.Register[PanickingID](builder, commands.Handle(func(PanickingID, context.Context) (Changed, error) { return Changed{}, nil }), commands.WithNoResponse[PanickingID]()))
+}
+
+func assertNestedOrCommitFailureRetractedResponse(t *testing.T, result commands.Result[any], err error, failure failedChronicleCommand) {
+	t.Helper()
+	if result.IsSuccess() {
+		t.Fatal("failed command succeeded")
+	}
+	if _, present := result.Response(); present {
+		t.Fatal("response retained")
+	}
+	f := failure.factory
+	if failure.nested {
+		switch {
+		case !errors.Is(err, failure.cause),
+			f.commits != 0,
+			f.rollbacks != 1:
+			t.Fatal(err, f)
+		}
+	} else if !errors.Is(err, c.ErrUnknownOutcome) || f.commits != 1 {
+		t.Fatal(err, f)
+	}
+}
+
+type failedChronicleCommand struct {
+	nested  bool
+	cause   error
+	factory *fakeFactory
 }

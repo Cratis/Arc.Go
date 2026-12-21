@@ -43,16 +43,28 @@ func Begin(ctx context.Context, source any, operation observability.Operation, n
 	if recorder == nil {
 		return ctx, nil
 	}
-	if ctx != nil {
-		if previous, ok := ctx.Value(diagnosticsKey{}).(*Attempt); ok && previous != nil && previous.recorder == recorder && previous.event.Operation == operation {
-			return ctx, &Attempt{parent: previous}
-		}
+	if previous, ok := matchingDiagnosticAttempt(ctx, recorder, operation); ok {
+		return ctx, &Attempt{parent: previous}
 	}
 	attempt := &Attempt{recorder: recorder, event: observability.Observation{Artifact: recorder.Label(name), Operation: operation, Transport: transport, Phase: phase}, start: time.Now()}
 	if ctx != nil {
 		ctx = context.WithValue(ctx, diagnosticsKey{}, attempt)
 	}
 	return ctx, attempt
+}
+
+func matchingDiagnosticAttempt(ctx context.Context, recorder *observability.Recorder, operation observability.Operation) (*Attempt, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	previous, ok := ctx.Value(diagnosticsKey{}).(*Attempt)
+	if !ok || previous == nil {
+		return nil, false
+	}
+	if previous.recorder != recorder || previous.event.Operation != operation {
+		return nil, false
+	}
+	return previous, true
 }
 
 // ForwardDiagnostics passes an ingress-owned attempt only to framework dispatch.
@@ -122,24 +134,29 @@ func Outcome(authorized, exceptions, failed, cancelled bool, findings []validati
 		return observability.Authorization
 	}
 	if exceptions {
-		if cancelled {
-			return observability.Cancelled
-		}
-		return observability.Error
+		return failureOutcome(cancelled)
 	}
 	if len(findings) > 0 {
-		for _, finding := range findings {
-			if finding.Reason == validation.ConstraintViolation || finding.Reason == validation.ConcurrencyViolation {
-				return observability.AppendRejected
-			}
-		}
-		return observability.Validation
+		return validationOutcome(findings)
 	}
 	if failed {
-		if cancelled {
-			return observability.Cancelled
-		}
-		return observability.Error
+		return failureOutcome(cancelled)
 	}
 	return observability.Success
+}
+
+func failureOutcome(cancelled bool) observability.Outcome {
+	if cancelled {
+		return observability.Cancelled
+	}
+	return observability.Error
+}
+
+func validationOutcome(findings []validation.Result) observability.Outcome {
+	for _, finding := range findings {
+		if finding.Reason == validation.ConstraintViolation || finding.Reason == validation.ConcurrencyViolation {
+			return observability.AppendRejected
+		}
+	}
+	return observability.Validation
 }

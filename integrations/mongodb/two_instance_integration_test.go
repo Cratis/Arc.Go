@@ -7,6 +7,7 @@ package mongodb_test
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -18,7 +19,8 @@ func TestLiveTwoInstanceProviderBroadcastAndIsolation(t *testing.T) {
 	const collection = "TwoInstanceDirect"
 	first := newTwoInstanceNode(t, collection)
 	second := newTwoInstanceNode(t, collection)
-	if first.provider.client == second.provider.client || first.watcher == second.watcher || first.app == second.app {
+	switch {
+	case first.provider.client == second.provider.client, first.watcher == second.watcher, first.app == second.app:
 		t.Fatal("instances must not share application/provider owners")
 	}
 	router := twoInstanceRouter(t, first, second)
@@ -85,16 +87,10 @@ func TestLiveTwoInstanceHubAffinityLossAndExplicitBaselineReset(t *testing.T) {
 	secondOwner := twoInstanceHeaders("second", "reader", a)
 	firstHub := openTwoInstanceStream(t, router, twoInstanceHubPath, firstOwner)
 	secondHub := openTwoInstanceStream(t, router, twoInstanceHubPath, secondOwner)
-	if firstHub.id == secondHub.id {
-		t.Fatal("independent connections reused an ID")
-	}
-	for index, hub := range []*twoInstanceStream{firstHub, secondHub} {
-		headers := []http.Header{firstOwner, secondOwner}[index]
-		for _, queryID := range []string{"one", "two"} {
-			twoInstanceControl(t, router, headers, hub.id, "subscribe", queryID, 1, http.StatusOK)
-		}
-		hub.hubResults(t, 1, true, row, "one", "two")
-	}
+	subscribeTwoInstanceHubOwners(t, router, [2]twoInstanceHubOwner{
+		{stream: firstHub, headers: firstOwner},
+		{stream: secondHub, headers: secondOwner},
+	}, row)
 	direct := openTwoInstanceStream(t, router, "/observe?transferMode=full", firstOwner)
 	direct.full(t, row)
 	assertLiveWatchProfile(t, first.provider.record, 1)
@@ -161,4 +157,22 @@ func TestLiveTwoInstanceHubAffinityLossAndExplicitBaselineReset(t *testing.T) {
 	secondHub.ended(t, false)
 	reconnected.ended(t, false)
 	reopenedDirect.ended(t, false)
+}
+
+type twoInstanceHubOwner struct {
+	stream  *twoInstanceStream
+	headers http.Header
+}
+
+func subscribeTwoInstanceHubOwners(t *testing.T, router *httptest.Server, owners [2]twoInstanceHubOwner, row providerTask) {
+	t.Helper()
+	if owners[0].stream.id == owners[1].stream.id {
+		t.Fatal("independent connections reused an ID")
+	}
+	for _, owner := range owners {
+		for _, queryID := range []string{"one", "two"} {
+			twoInstanceControl(t, router, owner.headers, owner.stream.id, "subscribe", queryID, 1, http.StatusOK)
+		}
+		owner.stream.hubResults(t, 1, true, row, "one", "two")
+	}
 }

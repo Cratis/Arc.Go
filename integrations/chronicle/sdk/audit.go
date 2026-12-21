@@ -99,13 +99,10 @@ func registerAudit[T any](registry *chronicle.Registry) error {
 
 // auditEventFor returns the event of an audited action.
 func auditEventFor(record auditing.Record) (any, error) {
+	if event := rehearsalAuditEventFor(record); event != nil {
+		return event, nil
+	}
 	switch record.Action {
-	case auditing.RehearsalSelectionConfirmed:
-		return RehearsalSelectionConfirmed{record.Tenant, record.Rehearsal, record.Detail}, nil
-	case auditing.RehearsalSelectionRefused:
-		return RehearsalSelectionRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}, nil
-	case auditing.RehearsalRevalidationRefused:
-		return RehearsalRevalidationRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}, nil
 	case auditing.TenantSelectionConfirmed:
 		return TenantSelectionConfirmed{record.Tenant, record.Rehearsal, record.Detail}, nil
 	case auditing.TenantSelectionRefused:
@@ -118,6 +115,19 @@ func auditEventFor(record auditing.Record) (any, error) {
 		return AvailabilityOverridesUsed{record.Tenant, record.Rehearsal, record.Detail}, nil
 	default:
 		return nil, fmt.Errorf("%w: the audited action %s has no event to append", integration.ErrUnsupported, record.Action)
+	}
+}
+
+func rehearsalAuditEventFor(record auditing.Record) any {
+	switch record.Action {
+	case auditing.RehearsalSelectionConfirmed:
+		return RehearsalSelectionConfirmed{record.Tenant, record.Rehearsal, record.Detail}
+	case auditing.RehearsalSelectionRefused:
+		return RehearsalSelectionRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}
+	case auditing.RehearsalRevalidationRefused:
+		return RehearsalRevalidationRefused{Tenant: record.Tenant, Rehearsal: record.Rehearsal, Detail: record.Detail, Refusal: record.Refusal}
+	default:
+		return nil
 	}
 }
 
@@ -134,7 +144,7 @@ type chronicleAudit struct {
 // before NewClient; NewAudit refuses a client without them. The client is borrowed. Set the
 // result as arc.Options.Audit; Arc logs a failed append and never fails the request.
 func NewAudit(client *chronicle.Client, config Config, inner auditing.Audit) (auditing.Audit, error) {
-	if client == nil || inner == nil || strings.TrimSpace(string(config.Store)) == "" {
+	if !validAuditSetup(client, config.Store, inner) {
 		return nil, integration.ErrInvalid
 	}
 	catalog, _, err := client.Catalogs(config.Store)
@@ -153,6 +163,10 @@ func NewAudit(client *chronicle.Client, config Config, inner auditing.Audit) (au
 		}
 		return store.EventLog(), nil
 	}}, nil
+}
+
+func validAuditSetup(client *chronicle.Client, store chronicle.StoreName, inner auditing.Audit) bool {
+	return client != nil && inner != nil && strings.TrimSpace(string(store)) != ""
 }
 
 func (a chronicleAudit) Record(ctx context.Context, record auditing.Record) error {

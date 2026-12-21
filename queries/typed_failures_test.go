@@ -26,19 +26,21 @@ func TestTypedPerformFailuresAreReadyCorrelatedAndFailed(t *testing.T) {
 	id, err := correlation.Parse("00112233-4455-4677-8899-aabbccddeeff")
 	mustRegister(t, err)
 	ctx := correlation.WithID(t.Context(), id)
-	for _, tc := range []struct {
+	type typedFailureCase struct {
 		name     string
 		pipeline queries.Pipeline
 		query    queries.FullyQualifiedQueryName
 		want     error
-	}{
+	}
+	for _, tc := range []typedFailureCase{
 		{"nil pipeline", nil, "Item.One", queries.ErrInvalidRegistration},
 		{"unknown query", p, "Item.Missing", queries.ErrUnknownQuery},
 		{"runtime mismatch", wrongDataPipeline{p}, "Item.One", queries.ErrResponseType},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result, err := queries.Perform[Item](ctx, tc.pipeline, tc.query, queries.Request{})
-			if !errors.Is(err, tc.want) || result.IsSuccess() || !result.HasExceptions() || !result.IsReady() || result.Details().CorrelationID != id {
+			switch {
+			case !errors.Is(err, tc.want), result.IsSuccess(), !result.HasExceptions(), !result.IsReady(), result.Details().CorrelationID != id:
 				t.Fatal(result.Details(), err)
 			}
 			if _, present := result.Data(); present || result.Details().ChangeSet != nil {
@@ -47,7 +49,8 @@ func TestTypedPerformFailuresAreReadyCorrelatedAndFailed(t *testing.T) {
 		})
 	}
 	result, err := queries.Perform[string](ctx, p, "Item.One", queries.Request{})
-	if !errors.Is(err, queries.ErrResponseType) || result.IsSuccess() || !result.IsReady() || result.Details().CorrelationID != id || calls != 0 {
+	switch {
+	case !errors.Is(err, queries.ErrResponseType), result.IsSuccess(), !result.IsReady(), result.Details().CorrelationID != id, calls != 0:
 		t.Fatal("static mismatch did not fail before performer", result.Details(), err, calls)
 	}
 }

@@ -36,21 +36,8 @@ func read(t *testing.T, path string) string {
 // renders the remaining indentation as four spaces per tab, as the
 // documentation does.
 func dedent(lines []string) string {
-	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
-		lines = lines[1:]
-	}
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	indent := -1
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if n := len(line) - len(strings.TrimLeft(line, "\t")); indent < 0 || n < indent {
-			indent = n
-		}
-	}
+	lines = trimRecipeBlankLines(lines)
+	indent := commonRecipeIndent(lines)
 	out := make([]string, len(lines))
 	for i, line := range lines {
 		if len(line) >= indent && indent > 0 {
@@ -62,43 +49,86 @@ func dedent(lines []string) string {
 	return strings.Join(out, "\n")
 }
 
+func trimRecipeBlankLines(lines []string) []string {
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func commonRecipeIndent(lines []string) int {
+	indent := -1
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		n := len(line) - len(strings.TrimLeft(line, "\t"))
+		switch {
+		case indent < 0, n < indent:
+			indent = n
+		}
+	}
+	return indent
+}
+
 func regions(t *testing.T) map[string]string {
 	t.Helper()
 	found := map[string]string{}
 	err := filepath.WalkDir(moduleRoot, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+		switch {
+		case err != nil, entry.IsDir(), !strings.HasSuffix(path, ".go"):
 			return err
 		}
-		var name string
-		var body []string
-		for number, line := range strings.Split(read(t, path), "\n") {
-			switch {
-			case regionStart.MatchString(line):
-				if name != "" {
-					t.Fatalf("%s:%d: nested recipe region", path, number+1)
-				}
-				name, body = regionStart.FindStringSubmatch(line)[1], nil
-				if _, duplicate := found[name]; duplicate {
-					t.Fatalf("%s:%d: duplicate recipe region %q", path, number+1, name)
-				}
-			case regionEnd.MatchString(line):
-				if name == "" {
-					t.Fatalf("%s:%d: recipe:end without start", path, number+1)
-				}
-				found[name], name = dedent(body), ""
-			case name != "":
-				body = append(body, line)
-			}
-		}
-		if name != "" {
-			t.Fatalf("%s: unterminated recipe region %q", path, name)
-		}
+		readRecipeRegions(t, path, found)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return found
+}
+
+func readRecipeRegions(t *testing.T, path string, found map[string]string) {
+	t.Helper()
+	var name string
+	var body []string
+	for number, line := range strings.Split(read(t, path), "\n") {
+		switch {
+		case regionStart.MatchString(line):
+			name, body = beginRecipeRegion(t, recipeRegionStart{path, number + 1, line}, name, found), nil
+		case regionEnd.MatchString(line):
+			if name == "" {
+				t.Fatalf("%s:%d: recipe:end without start", path, number+1)
+			}
+			found[name], name = dedent(body), ""
+		case name != "":
+			body = append(body, line)
+		}
+	}
+	if name != "" {
+		t.Fatalf("%s: unterminated recipe region %q", path, name)
+	}
+}
+
+type recipeRegionStart struct {
+	path   string
+	number int
+	line   string
+}
+
+func beginRecipeRegion(t *testing.T, start recipeRegionStart, active string, found map[string]string) string {
+	t.Helper()
+	if active != "" {
+		t.Fatalf("%s:%d: nested recipe region", start.path, start.number)
+	}
+	name := regionStart.FindStringSubmatch(start.line)[1]
+	if _, duplicate := found[name]; duplicate {
+		t.Fatalf("%s:%d: duplicate recipe region %q", start.path, start.number, name)
+	}
+	return name
 }
 
 func goBlocks(content string) []string {
@@ -145,18 +175,32 @@ func TestEveryDocumentedGoBlockIsATestedRecipeRegion(t *testing.T) {
 	}
 	used := map[string]bool{}
 	for _, page := range pages {
-		for i, block := range goBlocks(read(t, page)) {
-			matched := false
-			for name, source := range sources {
-				if block == source {
-					used[name], matched = true, true
-				}
-			}
-			if !matched {
-				t.Errorf("%s: Go block %d is not an exact recipe region:\n%s", filepath.Base(page), i+1, block)
-			}
+		checkRecipePage(t, page, sources, used)
+	}
+	checkUnusedRecipeRegions(t, sources, used)
+}
+
+func checkRecipePage(t *testing.T, page string, sources map[string]string, used map[string]bool) {
+	t.Helper()
+	for i, block := range goBlocks(read(t, page)) {
+		if !markMatchingRecipeRegions(block, sources, used) {
+			t.Errorf("%s: Go block %d is not an exact recipe region:\n%s", filepath.Base(page), i+1, block)
 		}
 	}
+}
+
+func markMatchingRecipeRegions(block string, sources map[string]string, used map[string]bool) bool {
+	matched := false
+	for name, source := range sources {
+		if block == source {
+			used[name], matched = true, true
+		}
+	}
+	return matched
+}
+
+func checkUnusedRecipeRegions(t *testing.T, sources map[string]string, used map[string]bool) {
+	t.Helper()
 	var unused []string
 	for name := range sources {
 		if !used[name] {

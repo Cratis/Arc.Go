@@ -176,7 +176,9 @@ func TestSharedGraphAndModelConventionsBlockBothPipelines(t *testing.T) {
 		pipelineMust(t, err)
 		query, err := qp.Perform(ctx, "row.All", queries.RequestFor(boundInput{Name: name}, queries.Parameters{}))
 		pipelineMust(t, err)
-		if command.IsValid() || query.IsValid() || handled != 0 || performed != 0 || command.Details().CorrelationID != correlation.FromContext(ctx) || query.Details().CorrelationID != correlation.FromContext(ctx) {
+		switch {
+		case command.IsValid(), query.IsValid(), handled != 0, performed != 0,
+			command.Details().CorrelationID != correlation.FromContext(ctx), query.Details().CorrelationID != correlation.FromContext(ctx):
 			t.Fatalf("validation did not block %q: %#v / %#v", name, command.Details(), query.Details())
 		}
 		assertPipelinePayloadAbsent(t, pipelineJSON(t, command), "response")
@@ -184,7 +186,8 @@ func TestSharedGraphAndModelConventionsBlockBothPipelines(t *testing.T) {
 	}
 	validated, err := cp.Validate(pipelineContext(t), boundInput{Name: "Ada"})
 	pipelineMust(t, err)
-	if !validated.IsSuccess() || handled != 0 || factories != 7 {
+	switch {
+	case !validated.IsSuccess(), handled != 0, factories != 7:
 		t.Fatalf("Validate = %#v, handler/factories = %d/%d", validated.Details(), handled, factories)
 	}
 }

@@ -13,22 +13,14 @@ import (
 func TestSSEControlsHaveDistinctEnvelopesAndStrictRevisions(t *testing.T) {
 	valid := `{"connectionId":"c","queryId":"q","revision":1,"request":{"queryName":"Acme.Task.All","arguments":{"prefix":"Ada","other":null},"page":0,"pageSize":25,"transferMode":"full"}}`
 	got, err := streaming.ParseSSEControl([]byte(valid), true)
-	if err != nil || got.Revision == nil || *got.Revision != 1 || *got.Request.Arguments["prefix"] != "Ada" || got.Request.Arguments["other"] != nil {
+	switch {
+	case err != nil, got.Revision == nil, *got.Revision != 1, *got.Request.Arguments["prefix"] != "Ada", got.Request.Arguments["other"] != nil:
 		t.Fatal(got, err)
 	}
 	if _, err := streaming.ParseSSEControl([]byte(`{"connectionId":"c","queryId":"q","revision":1,"request":17}`), false); err != nil {
 		t.Fatal("unsubscribe decoded unknown request field", err)
 	}
-	for _, revision := range []string{"null", "9007199254740991"} {
-		if _, err := streaming.ParseSSEControl([]byte(`{"connectionId":"c","queryId":"q","revision":`+revision+`}`), false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, revision := range []string{`"1"`, "1.0", "1e0", "0", "-1", "9007199254740992"} {
-		if _, err := streaming.ParseSSEControl([]byte(`{"connectionId":"c","queryId":"q","revision":`+revision+`}`), false); err == nil {
-			t.Fatal("accepted", revision)
-		}
-	}
+	assertUnsubscribeRevisionRules(t)
 	for _, body := range []string{
 		`null`, `{}`, `{"connectionId":"c","queryId":"q","payload":{"queryName":"x"}}`,
 		`{"connectionId":"c","queryId":"q","revision":1,"Revision":null,"request":{"queryName":"x"}}`,
@@ -41,6 +33,21 @@ func TestSSEControlsHaveDistinctEnvelopesAndStrictRevisions(t *testing.T) {
 		}
 	}
 }
+
+func assertUnsubscribeRevisionRules(t *testing.T) {
+	t.Helper()
+	for _, revision := range []string{"null", "9007199254740991"} {
+		if _, err := streaming.ParseSSEControl([]byte(`{"connectionId":"c","queryId":"q","revision":`+revision+`}`), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, revision := range []string{`"1"`, "1.0", "1e0", "0", "-1", "9007199254740992"} {
+		if _, err := streaming.ParseSSEControl([]byte(`{"connectionId":"c","queryId":"q","revision":`+revision+`}`), false); err == nil {
+			t.Fatal("accepted", revision)
+		}
+	}
+}
+
 func TestHubMessageOmitsAbsentFields(t *testing.T) {
 	body, err := json.Marshal(streaming.Message{Type: "Unauthorized", QueryID: "q"})
 	if err != nil || string(body) != `{"type":"Unauthorized","queryId":"q"}` {
@@ -57,8 +64,11 @@ func FuzzSSEControl(f *testing.F) {
 			return
 		}
 		control, err := streaming.ParseSSEControl(body, subscribe)
-		if err == nil && (control.ConnectionID == "" || control.QueryID == "" || control.Revision != nil && !control.Revision.Valid() || subscribe && control.Request == nil) {
-			t.Fatal(control)
+		if err == nil {
+			switch {
+			case control.ConnectionID == "", control.QueryID == "", control.Revision != nil && !control.Revision.Valid(), subscribe && control.Request == nil:
+				t.Fatal(control)
+			}
 		}
 	})
 }

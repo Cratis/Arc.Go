@@ -46,13 +46,15 @@ func TestAuthorizationSuppressesOrdinaryFactories(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{OpenResources: func(context.Context) (execution.Resources, error) { return resources, nil }})
 	result, err := p.Execute(t.Context(), Clear{})
 	must(t, err)
-	if result.IsAuthorized() || ordinary != 0 || handled != 0 || validated != 0 || provided != 0 || resources.closed != 1 {
+	switch {
+	case result.IsAuthorized(), ordinary != 0, handled != 0, validated != 0, provided != 0, resources.closed != 1:
 		t.Fatal(result.Details(), ordinary, handled, validated, provided, resources.closed)
 	}
 	ctx := identity.WithPrincipal(t.Context(), identity.System("Editor"))
 	result, err = p.Execute(ctx, Clear{})
 	must(t, err)
-	if !result.IsSuccess() || ordinary != 1 || handled != 2 || validated != 1 || provided != 1 {
+	switch {
+	case !result.IsSuccess(), ordinary != 1, handled != 2, validated != 1, provided != 1:
 		t.Fatal(result.Details(), ordinary, handled, validated, provided)
 	}
 }
@@ -99,10 +101,15 @@ func TestScopedAndOwnedExecutionAndLifetime(t *testing.T) {
 	if err := retained.SetValue("late", true); !errors.Is(err, commands.ErrExecutionClosed) {
 		t.Fatal(err)
 	}
+	assertBorrowedCommandResources(t, p)
+}
+
+func assertBorrowedCommandResources(t *testing.T, p commands.Pipeline) {
+	t.Helper()
 	borrowed := &resource{}
 	scope, err := execution.BorrowScope(t.Context(), borrowed)
 	must(t, err)
-	result, err = p.ExecuteScoped(t.Context(), scope, Clear{})
+	result, err := p.ExecuteScoped(t.Context(), scope, Clear{})
 	must(t, err)
 	if !result.IsSuccess() || borrowed.closed != 0 {
 		t.Fatal(result.Details(), borrowed.closed)

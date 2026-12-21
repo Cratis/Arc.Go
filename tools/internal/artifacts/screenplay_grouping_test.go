@@ -30,7 +30,8 @@ func TestScreenplayRejectsEmptyModelsAndNoInputCommands(t *testing.T) {
 				node.Fields = fields.value
 				before := screenplaySnapshot(t, graph)
 				result, err := exportScreenplayMetadata(graph)
-				if err == nil || !strings.Contains(err.Error(), "model requires at least one property") || len(result.Document) != 0 || len(result.Diagnostics) != 0 {
+				switch {
+				case err == nil, !strings.Contains(err.Error(), "model requires at least one property"), len(result.Document) != 0, len(result.Diagnostics) != 0:
 					t.Fatalf("result = %+v, error = %v; want empty-model rejection without bytes or diagnostics", result, err)
 				}
 				if !bytes.Equal(before, screenplaySnapshot(t, graph)) {
@@ -89,12 +90,18 @@ func TestScreenplayGroupsNamespaceInterleavedQueriesDeterministically(t *testing
 	if !bytes.Equal(before, screenplaySnapshot(t, graph)) {
 		t.Fatal("export changed input")
 	}
+	assertScreenplayGroupingReordered(t, graph, result)
+}
+
+func assertScreenplayGroupingReordered(t *testing.T, graph *Graph, result screenplayMetadata) {
+	t.Helper()
 	slices.Reverse(graph.Queries)
 	slices.Reverse(graph.Types)
 	slices.Reverse(graph.Catalog.Queries)
-	before = screenplaySnapshot(t, graph)
+	before := screenplaySnapshot(t, graph)
 	again, err := exportScreenplayMetadata(graph)
-	if err != nil || !bytes.Equal(result.Document, again.Document) || !reflect.DeepEqual(result.Diagnostics, again.Diagnostics) {
+	switch {
+	case err != nil, !bytes.Equal(result.Document, again.Document), !reflect.DeepEqual(result.Diagnostics, again.Diagnostics):
 		t.Fatal("enumeration changed export", err)
 	}
 	if !bytes.Equal(before, screenplaySnapshot(t, graph)) {

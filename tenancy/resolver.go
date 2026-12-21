@@ -85,6 +85,18 @@ type selector struct {
 // NewResolver copies/validates options without reading any request. The result is
 // immutable and concurrent-safe. It never trusts forwarded host/identity headers.
 func NewResolver(options Options) (Resolver, error) {
+	options = withSelectorDefaults(options)
+	if !validSelectorOptions(options) {
+		return nil, ErrInvalidOptions
+	}
+	base, err := selectorBaseDomain(options)
+	if err != nil {
+		return nil, err
+	}
+	return &selector{options: options, baseDomain: base}, nil
+}
+
+func withSelectorDefaults(options Options) Options {
 	defaults := DefaultOptions()
 	if options.Header == "" {
 		options.Header = defaults.Header
@@ -98,22 +110,30 @@ func NewResolver(options Options) (Resolver, error) {
 	if !options.FixedID.IsSet() {
 		options.FixedID = defaults.FixedID
 	}
-	if options.Strategy > Fixed || !headerName(options.Header) || !selectorName(options.QueryParameter) || !selectorName(options.ClaimType) {
-		return nil, ErrInvalidOptions
-	}
-	base := ""
-	if options.Strategy == Subdomain {
-		var err error
-		base, err = normalizeHost(options.BaseDomain)
-		if err != nil {
-			return nil, errors.Join(ErrInvalidOptions, err)
-		}
-		if base == "" || len(strings.Split(base, ".")) < 2 {
-			return nil, ErrInvalidOptions
-		}
-	}
-	return &selector{options: options, baseDomain: base}, nil
+	return options
 }
+
+func validSelectorOptions(options Options) bool {
+	if options.Strategy > Fixed || !headerName(options.Header) {
+		return false
+	}
+	return selectorName(options.QueryParameter) && selectorName(options.ClaimType)
+}
+
+func selectorBaseDomain(options Options) (string, error) {
+	if options.Strategy != Subdomain {
+		return "", nil
+	}
+	base, err := normalizeHost(options.BaseDomain)
+	if err != nil {
+		return "", errors.Join(ErrInvalidOptions, err)
+	}
+	if base == "" || len(strings.Split(base, ".")) < 2 {
+		return "", ErrInvalidOptions
+	}
+	return base, nil
+}
+
 func (s *selector) Resolve(ctx context.Context, request *http.Request) (ID, error) {
 	if ctx == nil {
 		return ID{}, ErrInvalidOptions
@@ -125,13 +145,12 @@ func (s *selector) Resolve(ctx context.Context, request *http.Request) (ID, erro
 	case Fixed:
 		return s.options.FixedID, nil
 	case Claim:
-		principal, _ := identity.PrincipalFrom(ctx)
-		if !principal.IsAuthenticated() {
-			return ID{}, nil
-		}
-		text, _ := principal.Claim(s.options.ClaimType)
-		return ParseID(text)
+		return selectClaim(ctx, s.options.ClaimType)
 	}
+	return s.resolveRequest(request)
+}
+
+func (s *selector) resolveRequest(request *http.Request) (ID, error) {
 	if request == nil {
 		return ID{}, nil
 	}
@@ -139,36 +158,29 @@ func (s *selector) Resolve(ctx context.Context, request *http.Request) (ID, erro
 	case Header:
 		return selectHeader(request, s.options.Header)
 	case Query:
-		if request.URL == nil {
-			return ID{}, nil
-		}
-		values, err := queryValues(request.URL.RawQuery, s.options.QueryParameter)
-		if err != nil {
-			return ID{}, ErrInvalidID
-		}
-		return selectValues(values)
+		return selectQuery(request, s.options.QueryParameter)
 	case Subdomain:
-		host, err := normalizeHost(request.Host)
-		if err != nil {
-			return ID{}, err
-		}
-		suffix := "." + s.baseDomain
-		if strings.HasSuffix(host, suffix) {
-			label := strings.TrimSuffix(host, suffix)
-			if dnsLabel(label) {
-				return ParseID(label)
-			}
-		}
-		return selectHeader(request, s.options.Header)
+		return s.selectSubdomain(request)
 	}
 	return ID{}, ErrInvalidOptions
 }
-func selectHeader(request *http.Request, name string) (ID, error) {
-	var values []string
-	for key, entries := range request.Header {
-		if strings.EqualFold(key, name) {
-			values = append(values, entries...)
-		}
+
+func selectClaim(ctx context.Context, claimType string) (ID, error) {
+	principal, _ := identity.PrincipalFrom(ctx)
+	if !principal.IsAuthenticated() {
+		return ID{}, nil
+	}
+	text, _ := principal.Claim(claimType)
+	return ParseID(text)
+}
+
+func selectQuery(request *http.Request, name string) (ID, error) {
+	if request.URL == nil {
+		return ID{}, nil
+	}
+	values, err := queryValues(request.URL.RawQuery, name)
+	if err != nil {
+		return ID{}, ErrInvalidID
 	}
 	return selectValues(values)
 }
@@ -195,6 +207,35 @@ func queryValues(raw, name string) ([]string, error) {
 	return values, nil
 }
 
+func (s *selector) selectSubdomain(request *http.Request) (ID, error) {
+	host, err := normalizeHost(request.Host)
+	if err != nil {
+		return ID{}, err
+	}
+	if label, ok := tenantLabel(host, s.baseDomain); ok {
+		return ParseID(label)
+	}
+	return selectHeader(request, s.options.Header)
+}
+
+func tenantLabel(host, baseDomain string) (string, bool) {
+	suffix := "." + baseDomain
+	if !strings.HasSuffix(host, suffix) {
+		return "", false
+	}
+	label := strings.TrimSuffix(host, suffix)
+	return label, dnsLabel(label)
+}
+
+func selectHeader(request *http.Request, name string) (ID, error) {
+	var values []string
+	for key, entries := range request.Header {
+		if strings.EqualFold(key, name) {
+			values = append(values, entries...)
+		}
+	}
+	return selectValues(values)
+}
 func selectValues(values []string) (ID, error) {
 	if len(values) > 1 {
 		return ID{}, ErrAmbiguousSelection
@@ -220,10 +261,27 @@ func headerName(name string) bool {
 		return false
 	}
 	for _, c := range name {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", c) {
-			continue
+		if !headerRune(c) {
+			return false
 		}
-		return false
 	}
 	return true
+}
+
+func headerRune(c rune) bool {
+	if asciiLetter(c) || asciiDigit(c) {
+		return true
+	}
+	return strings.ContainsRune("!#$%&'*+-.^_`|~", c)
+}
+
+func asciiLetter(c rune) bool {
+	if c >= 'a' && c <= 'z' {
+		return true
+	}
+	return c >= 'A' && c <= 'Z'
+}
+
+func asciiDigit(c rune) bool {
+	return c >= '0' && c <= '9'
 }

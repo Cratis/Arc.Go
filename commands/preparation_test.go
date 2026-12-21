@@ -41,18 +41,30 @@ func TestPreparationControlsAndValidateExclusion(t *testing.T) {
 				return p, nil
 			})))
 			p := build(t, &r, commands.PipelineOptions{})
-			validated, err := p.Validate(t.Context(), Clear{})
-			must(t, err)
-			if !validated.IsSuccess() || provided != 0 || handled {
-				t.Fatal("Validate invoked preparation")
-			}
+			assertValidationSkipsPreparation(t, p, &provided, &handled)
 			result, err := p.Execute(t.Context(), Clear{})
-			if !errors.Is(err, tc.wantErr) || result.IsSuccess() != tc.success || handled != tc.handled {
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("result=%+v err=%v handled=%v", result.Details(), err, handled)
+			}
+			if result.IsSuccess() != tc.success || handled != tc.handled {
 				t.Fatalf("result=%+v err=%v handled=%v", result.Details(), err, handled)
 			}
 		})
 	}
 }
+
+func assertValidationSkipsPreparation(t *testing.T, p commands.Pipeline, provided *int, handled *bool) {
+	t.Helper()
+	validated, err := p.Validate(t.Context(), Clear{})
+	must(t, err)
+	if !validated.IsSuccess() {
+		t.Fatal("Validate invoked preparation")
+	}
+	if *provided != 0 || *handled {
+		t.Fatal("Validate invoked preparation")
+	}
+}
+
 func TestProvideErrorNeverSuppliesZeroPayload(t *testing.T) {
 	cause := errors.New("unavailable")
 	var r commands.Registry

@@ -51,6 +51,28 @@ func diagnoseInventory(t *testing.T, parent context.Context, store *chronicle.Ev
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	t.Logf("%s inventory failure diagnostics store=%s namespace=%s model=%s", time.Now().UTC().Format(time.RFC3339Nano), store.Name(), store.Namespace(), model.Identifier())
+	logInventoryDocumentDecodes(t, ctx, store, model)
+	readCtx, stop := context.WithTimeout(ctx, time.Second)
+	history, err := store.EventLog().ReadSource(readCtx, "item-1", eventsequences.SourceFilter{})
+	stop()
+	t.Logf("source history count=%d error=%v", len(history), err)
+	for _, event := range history {
+		generations, encodeErr := json.Marshal(event.GenerationalContent)
+		t.Logf("source history context=%+v JSON=%s originalJSON=%s generations=%s encodeError=%v", event.Context, event.Content, event.OriginalContent, generations, encodeErr)
+	}
+	logInventoryObserverDiagnostics(t, ctx, store)
+	readCtx, stop = context.WithTimeout(ctx, time.Second)
+	jobs, err := store.Jobs().List(readCtx)
+	stop()
+	t.Logf("catchup/replay jobs count=%d error=%v (absence does not prove completion)", len(jobs), err)
+	for _, job := range jobs {
+		t.Logf("job id=%s type=%s details=%s status=%d created=%s progress=%+v changes=%+v", job.ID(), job.Type(), job.Details(), job.Status(), job.Created(), job.Progress(), job.StatusChanges())
+	}
+	t.Logf("%s inventory diagnostic budget error=%v", time.Now().UTC().Format(time.RFC3339Nano), ctx.Err())
+}
+
+func logInventoryDocumentDecodes(t *testing.T, ctx context.Context, store *chronicle.EventStore, model readmodels.Model[sharedmodel.Inventory]) {
+	t.Helper()
 	readCtx, stop := context.WithTimeout(ctx, time.Second)
 	raw, err := store.ReadModels().Get(readCtx, model.Identifier(), "item-1")
 	stop()
@@ -68,15 +90,11 @@ func diagnoseInventory(t *testing.T, parent context.Context, store *chronicle.Ev
 		decodeErr := json.Unmarshal(raw.Value, &standard)
 		t.Logf("same-document standard JSON note=%s value=%+v error=%v", diagnosticValue(standard.Note), standard, decodeErr)
 	}
-	readCtx, stop = context.WithTimeout(ctx, time.Second)
-	history, err := store.EventLog().ReadSource(readCtx, "item-1", eventsequences.SourceFilter{})
-	stop()
-	t.Logf("source history count=%d error=%v", len(history), err)
-	for _, event := range history {
-		generations, encodeErr := json.Marshal(event.GenerationalContent)
-		t.Logf("source history context=%+v JSON=%s originalJSON=%s generations=%s encodeError=%v", event.Context, event.Content, event.OriginalContent, generations, encodeErr)
-	}
-	readCtx, stop = context.WithTimeout(ctx, time.Second)
+}
+
+func logInventoryObserverDiagnostics(t *testing.T, ctx context.Context, store *chronicle.EventStore) {
+	t.Helper()
+	readCtx, stop := context.WithTimeout(ctx, time.Second)
 	observers, err := store.Observers().List(readCtx)
 	stop()
 	t.Logf("observers count=%d error=%v; public snapshots do not expose catching-up partition sets", len(observers), err)
@@ -93,12 +111,4 @@ func diagnoseInventory(t *testing.T, parent context.Context, store *chronicle.Ev
 			}
 		}
 	}
-	readCtx, stop = context.WithTimeout(ctx, time.Second)
-	jobs, err := store.Jobs().List(readCtx)
-	stop()
-	t.Logf("catchup/replay jobs count=%d error=%v (absence does not prove completion)", len(jobs), err)
-	for _, job := range jobs {
-		t.Logf("job id=%s type=%s details=%s status=%d created=%s progress=%+v changes=%+v", job.ID(), job.Type(), job.Details(), job.Status(), job.Created(), job.Progress(), job.StatusChanges())
-	}
-	t.Logf("%s inventory diagnostic budget error=%v", time.Now().UTC().Format(time.RFC3339Nano), ctx.Err())
 }

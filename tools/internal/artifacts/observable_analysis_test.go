@@ -28,29 +28,7 @@ func TestObservableAnalysisSeparatesDeclarationEmissionAndData(t *testing.T) {
 	if len(graph.Queries) != 13 {
 		t.Fatalf("queries = %d", len(graph.Queries))
 	}
-	for _, q := range analyses[0].queries {
-		d := q.descriptor
-		if q.d.name == "All" {
-			if q.emission != nil || d.Delivery != "snapshot" || d.Declaration.Observable {
-				t.Fatal("slice became observable")
-			}
-			continue
-		}
-		if q.emission == nil || types.Identical(q.call.output, q.emission) || d.Delivery != "observable" || !d.Declaration.Observable {
-			t.Fatalf("lost source declaration: %s", q.d.name)
-		}
-		want := "array"
-		switch q.d.name {
-		case "Single", "Nullable", "Current", "Subject", "Pending":
-			want = "model"
-		}
-		if d.Result.Kind != want || d.Paged != (q.d.name == "Page") || d.Result.Nullable != (q.d.name == "Nullable") {
-			t.Fatalf("wrong emission data: %+v", d)
-		}
-		if d.Declaration.ReadModelIdentityMember != "id" || len(d.SortFields) != 1 {
-			t.Fatal("lost model metadata")
-		}
-	}
+	assertObservableQueryDeclarations(t, analyses[0].queries)
 	for _, q := range graph.Catalog.Queries {
 		if q.Observable != (q.Name != "All") {
 			t.Fatal("catalog delivery drift")
@@ -60,7 +38,10 @@ func TestObservableAnalysisSeparatesDeclarationEmissionAndData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(adapter, []byte("RegisterObservable[Task, WatchArgs, []Task]")) || bytes.Contains(adapter, []byte("WithEnumerable")) || bytes.Contains(adapter, []byte(".Open(")) {
+	switch {
+	case !bytes.Contains(adapter, []byte("RegisterObservable[Task, WatchArgs, []Task]")),
+		bytes.Contains(adapter, []byte("WithEnumerable")),
+		bytes.Contains(adapter, []byte(".Open(")):
 		t.Fatalf("wrong source adapter:\n%s", adapter)
 	}
 	generate(t, Config{Dir: dir})
@@ -84,7 +65,9 @@ func TestObservableInvalidEmissionsRemainQueryCandidates(t *testing.T) {
 			dir := consumer(t)
 			put(t, filepath.Join(dir, "input.go"), "package consumer\nimport (\"github.com/cratis/arc.go/observable\"; \"github.com/cratis/arc.go/queries\")\nvar _ queries.NoArguments\n//arc:readmodel\ntype Task struct{}\ntype Foreign struct{}\ntype NamedTasks []Task\nfunc (Task) Watch() ("+output+", error) { var zero "+output+"; return zero, nil }\n")
 			err := Generate(t.Context(), Config{Dir: dir})
-			if err == nil || !strings.Contains(err.Error(), "query") && !strings.Contains(err.Error(), "observable declaration") {
+			switch {
+			case err == nil,
+				!strings.Contains(err.Error(), "query") && !strings.Contains(err.Error(), "observable declaration"):
 				t.Fatalf("invalid emission silently omitted: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, Filename)); !os.IsNotExist(err) {
@@ -115,5 +98,48 @@ func ForeignSource() (Opaque[Task], error) { return nil, nil }
 `)
 	if err := Generate(t.Context(), Config{Dir: dir}); err == nil {
 		t.Fatal("foreign opaque source accepted")
+	}
+}
+
+func assertObservableQueryDeclarations(t *testing.T, queries []query) {
+	t.Helper()
+	for _, q := range queries {
+		if q.d.name == "All" {
+			d := q.descriptor
+			switch {
+			case q.emission != nil,
+				d.Delivery != "snapshot",
+				d.Declaration.Observable:
+				t.Fatal("slice became observable")
+			}
+			continue
+		}
+		assertObservableEmissionDeclaration(t, q)
+	}
+}
+
+func assertObservableEmissionDeclaration(t *testing.T, q query) {
+	t.Helper()
+	d := q.descriptor
+	switch {
+	case q.emission == nil,
+		types.Identical(q.call.output, q.emission),
+		d.Delivery != "observable",
+		!d.Declaration.Observable:
+		t.Fatalf("lost source declaration: %s", q.d.name)
+	}
+	want := "array"
+	switch q.d.name {
+	case "Single", "Nullable", "Current", "Subject", "Pending":
+		want = "model"
+	}
+	switch {
+	case d.Result.Kind != want,
+		d.Paged != (q.d.name == "Page"),
+		d.Result.Nullable != (q.d.name == "Nullable"):
+		t.Fatalf("wrong emission data: %+v", d)
+	}
+	if d.Declaration.ReadModelIdentityMember != "id" || len(d.SortFields) != 1 {
+		t.Fatal("lost model metadata")
 	}
 }

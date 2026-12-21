@@ -156,7 +156,8 @@ func (*Opaque) MarshalJSONWith(func(any) ([]byte, error)) ([]byte, error) { pani
 			for _, version := range []int{GraphVersion, ContractGraphVersion} {
 				t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 					graph, err := buildGraph(analyses, ApplicationProfile{FormatVersion: version, Name: "codec-refusal"}, true)
-					if graph != nil || err == nil || !strings.Contains(err.Error(), "opaque custom codec requires an explicit wire import mapping") || !strings.Contains(err.Error(), "MarshalJSONWith") || !strings.Contains(err.Error(), "example.test/consumer.") {
+					switch {
+					case graph != nil, err == nil, !strings.Contains(err.Error(), "opaque custom codec requires an explicit wire import mapping"), !strings.Contains(err.Error(), "MarshalJSONWith"), !strings.Contains(err.Error(), "example.test/consumer."):
 						t.Fatalf("opaque hook admitted: graph=%v error=%v", graph, err)
 					}
 				})
@@ -195,7 +196,8 @@ func (*State) UnmarshalJSON([]byte) error { panic("analysis executed enum parser
 	analyses := graphPackages(t, dir, ".")
 	for _, version := range []int{GraphVersion, ContractGraphVersion} {
 		graph, err := buildGraph(analyses, ApplicationProfile{FormatVersion: version, Name: "enum-opaque"}, true)
-		if graph != nil || err == nil || !strings.Contains(err.Error(), "opaque custom codec requires an explicit wire import mapping") {
+		switch {
+		case graph != nil, err == nil, !strings.Contains(err.Error(), "opaque custom codec requires an explicit wire import mapping"):
 			t.Fatalf("handwritten enum codec admitted: graph=%v error=%v", graph, err)
 		}
 	}
@@ -216,9 +218,17 @@ func TestTraversalCodecImportMappingRemainsExternal(t *testing.T) {
 			t.Fatal(wire)
 		}
 		for _, node := range graph.Types {
-			if node.Key == wire.Target && (node.Kind != "external" || node.Import == nil || node.Schemas != nil || len(node.Fields) != 0) {
-				t.Fatal("import mapping reinterpreted as schema evidence", node)
+			if node.Key == wire.Target {
+				assertExternalTraversalCodecNode(t, node)
 			}
 		}
+	}
+}
+
+func assertExternalTraversalCodecNode(t *testing.T, node TypeDescriptor) {
+	t.Helper()
+	switch {
+	case node.Kind != "external", node.Import == nil, node.Schemas != nil, len(node.Fields) != 0:
+		t.Fatal("import mapping reinterpreted as schema evidence", node)
 	}
 }

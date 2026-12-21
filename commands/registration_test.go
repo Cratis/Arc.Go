@@ -49,6 +49,24 @@ func TestComposableRegistration(t *testing.T) {
 		t.Fatalf("value synthesized pointer method: %v", err)
 	}
 	p := build(t, r, commands.PipelineOptions{})
+	assertComposableRegistrationMetadata(t, p)
+	result, err := commands.Execute[string](t.Context(), p, Rename{"Ada"})
+	must(t, err)
+	response, present := result.Response()
+	switch {
+	case !result.IsSuccess(), !present, response != "Ada":
+		t.Fatalf("result: %+v", result)
+	}
+	if _, err := p.LookupCommand((*PointerCommand)(nil)); !errors.Is(err, commands.ErrInvalidRegistration) {
+		t.Fatal(err)
+	}
+	if err := commands.Register[Clear](r); !errors.Is(err, commands.ErrFrozen) {
+		t.Fatal(err)
+	}
+}
+
+func assertComposableRegistrationMetadata(t *testing.T, p commands.Pipeline) {
+	t.Helper()
 	registration, ok := p.Lookup("Shop.Rename")
 	if !ok {
 		t.Fatal("missing identity")
@@ -59,18 +77,8 @@ func TestComposableRegistration(t *testing.T) {
 	if typ, known := registration.ResponseType(); !known || typ != reflect.TypeFor[string]() {
 		t.Fatal("incorrect response metadata")
 	}
-	result, err := commands.Execute[string](t.Context(), p, Rename{"Ada"})
-	must(t, err)
-	if response, present := result.Response(); !result.IsSuccess() || !present || response != "Ada" {
-		t.Fatalf("result: %+v", result)
-	}
-	if _, err := p.LookupCommand((*PointerCommand)(nil)); !errors.Is(err, commands.ErrInvalidRegistration) {
-		t.Fatal(err)
-	}
-	if err := commands.Register[Clear](r); !errors.Is(err, commands.ErrFrozen) {
-		t.Fatal(err)
-	}
 }
+
 func TestRegistrationValidationAndSnapshots(t *testing.T) {
 	var r commands.Registry
 	must(t, commands.Register[Clear](&r))
@@ -91,9 +99,7 @@ func TestRegistrationValidationAndSnapshots(t *testing.T) {
 	auth.Requirements[0].Roles[0] = "Changed"
 	catalog := r.Catalog()
 	catalog.Commands[1].Authorization.Requirements[0].Roles[0] = "Leaked"
-	if got := r.Catalog().Commands[1]; got.Type.Identity() != "Overridden.Pinned" || got.Authorization.Requirements[0].Roles[0] != "Editor" {
-		t.Fatalf("snapshot leaked: %+v", got)
-	}
+	assertRegistrationCatalogSnapshot(t, &r)
 	if _, err := r.Build(commands.PipelineOptions{CleanupTimeout: -1}); err == nil {
 		t.Fatal("invalid build passed")
 	}
@@ -103,6 +109,14 @@ func TestRegistrationValidationAndSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func assertRegistrationCatalogSnapshot(t *testing.T, r *commands.Registry) {
+	t.Helper()
+	if got := r.Catalog().Commands[1]; got.Type.Identity() != "Overridden.Pinned" || got.Authorization.Requirements[0].Roles[0] != "Editor" {
+		t.Fatalf("snapshot leaked: %+v", got)
+	}
+}
+
 func TestPointerAndValueRegistrationsAreExact(t *testing.T) {
 	var r commands.Registry
 	must(t, commands.Register[Rename](&r, commands.Handle(Rename.Handle)))

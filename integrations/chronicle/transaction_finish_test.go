@@ -32,19 +32,16 @@ func TestFinishRollsBackWhenFrameIsUnavailableAndRetainsFailure(t *testing.T) {
 	var registry commands.Registry
 	err := commands.Register[finishCommand](&registry, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ finishCommand) (commands.NoResponse, error) {
 		first, firstErr := i.finish(ctx, inv, tx, true)
-		if first.Disposition != commands.NotCommitted || !errors.Is(firstErr, commands.ErrNoContext) || !errors.Is(firstErr, rollbackFailure) {
+		switch {
+		case first.Disposition != commands.NotCommitted, !errors.Is(firstErr, commands.ErrNoContext), !errors.Is(firstErr, rollbackFailure):
 			t.Fatal(first, firstErr)
 		}
 		second, secondErr := i.finish(ctx, inv, tx, true)
-		if second != first || !errors.Is(secondErr, commands.ErrNoContext) || !errors.Is(secondErr, rollbackFailure) || owner.commits != 0 || owner.rollbacks != 1 {
+		switch {
+		case second != first, !errors.Is(secondErr, commands.ErrNoContext), !errors.Is(secondErr, rollbackFailure), owner.commits != 0, owner.rollbacks != 1:
 			t.Fatal(second, secondErr, owner)
 		}
-		tx.mu.Lock()
-		stored, storedErr := tx.result.Report, tx.failure
-		tx.mu.Unlock()
-		if stored != first || !errors.Is(storedErr, commands.ErrNoContext) || !errors.Is(storedErr, rollbackFailure) {
-			t.Fatal(stored, storedErr)
-		}
+		assertRollbackFinishRetainsFailure(t, tx, first, rollbackFailure)
 		return commands.NoResponse{}, nil
 	}))
 	if err != nil {
@@ -55,7 +52,19 @@ func TestFinishRollsBackWhenFrameIsUnavailableAndRetainsFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := pipeline.Execute(t.Context(), finishCommand{})
-	if err != nil || !result.IsSuccess() || owner.rollbacks != 1 {
+	switch {
+	case err != nil, !result.IsSuccess(), owner.rollbacks != 1:
 		t.Fatal(result, err, owner)
+	}
+}
+
+func assertRollbackFinishRetainsFailure(t *testing.T, tx *transaction, first commands.CompletionReport, rollbackFailure error) {
+	t.Helper()
+	tx.mu.Lock()
+	stored, storedErr := tx.result.Report, tx.failure
+	tx.mu.Unlock()
+	switch {
+	case stored != first, !errors.Is(storedErr, commands.ErrNoContext), !errors.Is(storedErr, rollbackFailure):
+		t.Fatal(stored, storedErr)
 	}
 }

@@ -24,23 +24,13 @@ func (t *originTransport) AppendOriginResolver() eventsequences.AppendOriginReso
 }
 
 func TestUnitCommitBypassesResolverAndCannotCountAsImmediateAppend(t *testing.T) {
-	definition, err := events.Define[event]()
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalog, err := events.NewCatalog(definition.Descriptor())
-	if err != nil {
-		t.Fatal(err)
-	}
+	catalog := originCatalogForTest(t)
 	resolved := 0
 	connection := &originTransport{resolver: func(context.Context) (eventsequences.Origin, bool, error) {
 		resolved++
 		return eventsequences.Origin{}, true, errors.New("private resolver failure")
 	}}
-	sequence, err := eventsequences.New("store", "tenant", "event-log", catalog, connection)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sequence := originSequenceForTest(t, catalog, connection)
 	immediate := eventsequences.NewOrigin()
 	ctx := eventsequences.WithOrigin(t.Context(), immediate)
 	var observed eventsequences.Origin
@@ -58,7 +48,9 @@ func TestUnitCommitBypassesResolverAndCannotCountAsImmediateAppend(t *testing.T)
 		t.Fatal(err)
 	}
 	result, err := owner.Commit(ctx)
-	if err != nil || result.Err() != nil || connection.calls != 1 || resolved != 0 || calls != 0 || observed == immediate || observed == (eventsequences.Origin{}) || observed != unit.Origin() {
+	switch {
+	case err != nil, result.Err() != nil, connection.calls != 1, resolved != 0, calls != 0,
+		observed == immediate, observed == (eventsequences.Origin{}), observed != unit.Origin():
 		t.Fatal(result, err, connection.calls, resolved, calls, observed)
 	}
 }
@@ -66,14 +58,7 @@ func TestUnitCommitBypassesResolverAndCannotCountAsImmediateAppend(t *testing.T)
 func TestResolverErrorAndPanicFailBeforeDispatchWithoutLeakingPayload(t *testing.T) {
 	for _, panicked := range []bool{false, true} {
 		t.Run(map[bool]string{false: "error", true: "panic"}[panicked], func(t *testing.T) {
-			definition, err := events.Define[event]()
-			if err != nil {
-				t.Fatal(err)
-			}
-			catalog, err := events.NewCatalog(definition.Descriptor())
-			if err != nil {
-				t.Fatal(err)
-			}
+			catalog := originCatalogForTest(t)
 			secret := errors.New("private payload")
 			connection := &originTransport{resolver: func(context.Context) (eventsequences.Origin, bool, error) {
 				if panicked {
@@ -81,18 +66,37 @@ func TestResolverErrorAndPanicFailBeforeDispatchWithoutLeakingPayload(t *testing
 				}
 				return eventsequences.NewOrigin(), false, secret
 			}}
-			sequence, err := eventsequences.New("store", "tenant", "event-log", catalog, connection)
-			if err != nil {
-				t.Fatal(err)
-			}
+			sequence := originSequenceForTest(t, catalog, connection)
 			notified := false
 			stop := sequence.OnAppend(func(eventsequences.AppendNotification) { notified = true })
 			defer stop()
 			result, err := sequence.AppendBatch(eventsequences.WithOrigin(t.Context(), eventsequences.NewOrigin()), []eventsequences.Entry{{Source: "source", Event: event{Name: "event"}}})
 			var failure *eventsequences.AppendOriginResolutionError
-			if !errors.As(err, &failure) || failure.Panicked != panicked || errors.Is(err, secret) || connection.calls != 0 || notified || result.Disposition != eventsequences.Rejected {
+			switch {
+			case !errors.As(err, &failure), failure.Panicked != panicked, errors.Is(err, secret),
+				connection.calls != 0, notified, result.Disposition != eventsequences.Rejected:
 				t.Fatal(result, err, connection.calls, notified)
 			}
 		})
 	}
+}
+
+func originCatalogForTest(t *testing.T) *events.Catalog {
+	definition, err := events.Define[event]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := events.NewCatalog(definition.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog
+}
+
+func originSequenceForTest(t *testing.T, catalog *events.Catalog, connection *originTransport) *eventsequences.Sequence {
+	sequence, err := eventsequences.New("store", "tenant", "event-log", catalog, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sequence
 }

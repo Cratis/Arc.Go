@@ -57,7 +57,11 @@ type compositionTransport struct {
 
 func (c *compositionTransport) assertIdle(t *testing.T) {
 	t.Helper()
-	if c.dials.Load() != 0 || c.unary.Load() != 0 || c.streams.Load() != 0 || c.origins.Load() != 0 {
+	switch {
+	case c.dials.Load() != 0,
+		c.unary.Load() != 0,
+		c.streams.Load() != 0,
+		c.origins.Load() != 0:
 		t.Fatalf("setup activated transport/origin: dial=%d unary=%d stream=%d origin=%d", c.dials.Load(), c.unary.Load(), c.streams.Load(), c.origins.Load())
 	}
 }
@@ -203,41 +207,22 @@ func TestCapturedProviderSDKCompositionNoTransport(t *testing.T) {
 	}
 	repeated, err := services.PrepareClient(t.Context(), p, provider)
 	compositionRequire(t, err)
-	if repeated != client || constructed.Load() != 1 || seeded.Load() != 1 {
+	switch {
+	case repeated != client,
+		constructed.Load() != 1,
+		seeded.Load() != 1:
 		t.Fatal("preparation did not retain its once-only identity/outcome")
 	}
-	scope, err := provider.NewScope(t.Context())
-	compositionRequire(t, err)
-	resolved, err := di.Resolve[*chronicle.Client](t.Context(), scope)
-	compositionRequire(t, err)
-	shared, err := di.Resolve[*compositionSeeder](t.Context(), scope)
-	compositionRequire(t, err)
-	if resolved != client || shared != collaborator || shared.client != client {
-		t.Fatal("provider lost captured client/collaborator identity")
-	}
-	compositionRequire(t, scope.Close(t.Context()))
-	app, adapter := compositionApplication(t, client, provider)
-	compositionRequire(t, app.Start(t.Context()))
-	counts.assertIdle(t)
-	compositionRequire(t, app.Shutdown(t.Context()))
-	compositionRequire(t, adapter.Close())
-	compositionRequire(t, client.Close())
-	if disposed.Load() != 0 {
-		t.Fatal("borrowed provider resource disposed by Arc/client")
-	}
-	compositionRequire(t, provider.Close(t.Context()))
-	if disposed.Load() != 1 {
-		t.Fatal("provider singleton not disposed exactly once")
-	}
+	assertCompositionCollaboratorIdentity(t, provider, client, collaborator)
+	startAndStopCompositionApplication(t, provider, client, counts)
+	assertCompositionDisposalOwnership(t, provider, client, &disposed)
 	counts.assertIdle(t)
 }
 
 func TestUnpreparedSDKNewDoesNotPoisonPreparation(t *testing.T) {
 	conn, counts := compositionConnection(t)
 	p := compositionCapture(t, conn, counts)
-	if adapter, err := sdk.New(p.Client(), sdk.Config{Store: "composition"}); adapter != nil || !errors.Is(err, chronicle.ErrNotPrepared) {
-		t.Fatal("unprepared sdk.New", adapter, err)
-	}
+	assertCompositionNotPrepared(t, p.Client(), "unprepared sdk.New")
 	entered := make(chan struct{})
 	release, unblock := compositionRelease()
 	var seeded atomic.Int32
@@ -253,12 +238,8 @@ func TestUnpreparedSDKNewDoesNotPoisonPreparation(t *testing.T) {
 		compositionRequire(t, provider.Close(context.Background()))
 	})
 	compositionWait(t, entered)
-	if adapter, err := sdk.New(p.Client(), sdk.Config{Store: "composition"}); adapter != nil || !errors.Is(err, chronicle.ErrNotPrepared) {
-		t.Fatal("running preparation accepted sdk.New", adapter, err)
-	}
-	if client, err := services.PrepareClient(t.Context(), p, provider); client != nil || !errors.Is(err, chronicle.ErrPreparationInProgress) {
-		t.Fatal("second preparation was admitted", client, err)
-	}
+	assertCompositionNotPrepared(t, p.Client(), "running preparation accepted sdk.New")
+	assertCompositionPreparationInProgress(t, p, provider, "second preparation was admitted")
 	counts.assertIdle(t)
 	unblock()
 	got := compositionWait(t, results)
@@ -276,43 +257,7 @@ func TestUnpreparedSDKNewDoesNotPoisonPreparation(t *testing.T) {
 func TestPreparationCallbackCloseDoesNotSelfWait(t *testing.T) {
 	for _, stage := range []string{"callback", "cleanup"} {
 		t.Run(stage, func(t *testing.T) {
-			conn, counts := compositionConnection(t)
-			p := compositionCapture(t, conn, counts)
-			var seeded, cleaned atomic.Int32
-			provider := compositionProvider(t, p, di.Scoped, func(_ context.Context, client *chronicle.Client) (*compositionSeeder, error) {
-				return &compositionSeeder{client: client, seed: func() error {
-					seeded.Add(1)
-					if stage == "callback" {
-						return client.Close()
-					}
-					return nil
-				}, close: func(context.Context) error {
-					cleaned.Add(1)
-					if stage == "cleanup" {
-						return client.Close()
-					}
-					return nil
-				}}, nil
-			})
-			results, done := compositionPrepare(t.Context(), p, provider)
-			t.Cleanup(func() {
-				compositionWait(t, done)
-				compositionRequire(t, p.Client().Close())
-				compositionRequire(t, provider.Close(context.Background()))
-			})
-			got := compositionWait(t, results)
-			compositionWait(t, done)
-			if got.client != nil || !errors.Is(got.err, chronicle.ErrClosed) {
-				t.Fatal("closed preparation published", got.client, got.err)
-			}
-			repeated, err := services.PrepareClient(t.Context(), p, provider)
-			if repeated != nil || err != got.err || seeded.Load() != 1 || cleaned.Load() != 1 {
-				t.Fatal("failed preparation result was not retained", err)
-			}
-			if adapter, err := sdk.New(p.Client(), sdk.Config{Store: "composition"}); adapter != nil || !errors.Is(err, chronicle.ErrClosed) {
-				t.Fatal("closed preparation produced usable integration", adapter, err)
-			}
-			counts.assertIdle(t)
+			exerciseCompositionCallbackClose(t, stage)
 		})
 	}
 }
@@ -344,17 +289,15 @@ func TestPreparationCleanupJoinedBeforeProviderClose(t *testing.T) {
 	if cleaned.Load() != 0 {
 		t.Fatal("blocked cleanup claimed complete")
 	}
-	if client, err := services.PrepareClient(t.Context(), p, provider); client != nil || !errors.Is(err, chronicle.ErrPreparationInProgress) {
-		t.Fatal("cleanup window lost running state", client, err)
-	}
-	// Provider admission still works: the application retains ownership while cleanup runs.
-	scope, err := provider.NewScope(t.Context())
-	compositionRequire(t, err)
-	compositionRequire(t, scope.Close(t.Context()))
+	assertCompositionPreparationInProgress(t, p, provider, "cleanup window lost running state")
+	assertCompositionProviderStillOpen(t, provider)
 	unblock()
 	got := compositionWait(t, results)
 	compositionWait(t, done)
-	if got.client != nil || !errors.Is(got.err, chronicle.ErrClosed) || cleaned.Load() != 1 {
+	switch {
+	case got.client != nil,
+		!errors.Is(got.err, chronicle.ErrClosed),
+		cleaned.Load() != 1:
 		t.Fatal("closed preparation/cleanup outcome", got.client, got.err, cleaned.Load())
 	}
 	compositionRequire(t, provider.Close(t.Context()))
@@ -381,9 +324,7 @@ func TestBorrowedClientSurvivesApplicationAdapterProviderClosure(t *testing.T) {
 	compositionRequire(t, app.Start(t.Context()))
 	compositionRequire(t, app.Shutdown(t.Context()))
 	// Arc never owns the provider. It can still open a scope after shutdown.
-	scope, err := provider.NewScope(t.Context())
-	compositionRequire(t, err)
-	compositionRequire(t, scope.Close(t.Context()))
+	assertCompositionProviderStillOpen(t, provider)
 	compositionRequire(t, adapter.Close())
 	if disposed.Load() != 0 {
 		t.Fatal("Arc/adapter closed borrowed provider")
@@ -405,8 +346,131 @@ func TestBorrowedClientSurvivesApplicationAdapterProviderClosure(t *testing.T) {
 	cancel()
 	err = compositionWait(t, results)
 	compositionWait(t, done)
-	if errors.Is(err, chronicle.ErrClosed) || err == nil || counts.dials.Load() == 0 || counts.unary.Load() == 0 {
+	assertBorrowedCompositionTransportReached(t, err, counts)
+	compositionRequire(t, client.Close()) // Joins the SDK-owned supervisor after the probe.
+}
+
+func assertCompositionCollaboratorIdentity(t *testing.T, provider di.Provider, client *chronicle.Client, collaborator *compositionSeeder) {
+	t.Helper()
+	scope, err := provider.NewScope(t.Context())
+	compositionRequire(t, err)
+	resolved, err := di.Resolve[*chronicle.Client](t.Context(), scope)
+	compositionRequire(t, err)
+	shared, err := di.Resolve[*compositionSeeder](t.Context(), scope)
+	compositionRequire(t, err)
+	switch {
+	case resolved != client,
+		shared != collaborator,
+		shared.client != client:
+		t.Fatal("provider lost captured client/collaborator identity")
+	}
+	compositionRequire(t, scope.Close(t.Context()))
+}
+
+func assertCompositionDisposalOwnership(t *testing.T, provider di.Provider, client *chronicle.Client, disposed *atomic.Int32) {
+	t.Helper()
+	compositionRequire(t, client.Close())
+	if disposed.Load() != 0 {
+		t.Fatal("borrowed provider resource disposed by Arc/client")
+	}
+	compositionRequire(t, provider.Close(t.Context()))
+	if disposed.Load() != 1 {
+		t.Fatal("provider singleton not disposed exactly once")
+	}
+}
+
+func assertCompositionNotPrepared(t *testing.T, client *chronicle.Client, message string) {
+	t.Helper()
+	if adapter, err := sdk.New(client, sdk.Config{Store: "composition"}); adapter != nil || !errors.Is(err, chronicle.ErrNotPrepared) {
+		t.Fatal(message, adapter, err)
+	}
+}
+
+func assertCompositionPreparationInProgress(t *testing.T, p *chronicle.ClientPreparation, provider di.Provider, message string) {
+	t.Helper()
+	if client, err := services.PrepareClient(t.Context(), p, provider); client != nil || !errors.Is(err, chronicle.ErrPreparationInProgress) {
+		t.Fatal(message, client, err)
+	}
+}
+
+func exerciseCompositionCallbackClose(t *testing.T, stage string) {
+	t.Helper()
+	conn, counts := compositionConnection(t)
+	p := compositionCapture(t, conn, counts)
+	var callbacks compositionCloseCallbacks
+	provider := compositionCallbackCloseProvider(t, p, stage, &callbacks)
+	results, done := compositionPrepare(t.Context(), p, provider)
+	t.Cleanup(func() {
+		compositionWait(t, done)
+		compositionRequire(t, p.Client().Close())
+		compositionRequire(t, provider.Close(context.Background()))
+	})
+	got := compositionWait(t, results)
+	compositionWait(t, done)
+	if got.client != nil || !errors.Is(got.err, chronicle.ErrClosed) {
+		t.Fatal("closed preparation published", got.client, got.err)
+	}
+	repeated, err := services.PrepareClient(t.Context(), p, provider)
+	switch {
+	case repeated != nil,
+		err != got.err,
+		callbacks.seeded.Load() != 1,
+		callbacks.cleaned.Load() != 1:
+		t.Fatal("failed preparation result was not retained", err)
+	}
+	if adapter, err := sdk.New(p.Client(), sdk.Config{Store: "composition"}); adapter != nil || !errors.Is(err, chronicle.ErrClosed) {
+		t.Fatal("closed preparation produced usable integration", adapter, err)
+	}
+	counts.assertIdle(t)
+}
+
+func compositionCallbackCloseProvider(t *testing.T, p *chronicle.ClientPreparation, stage string, callbacks *compositionCloseCallbacks) di.Provider {
+	t.Helper()
+	return compositionProvider(t, p, di.Scoped, func(_ context.Context, client *chronicle.Client) (*compositionSeeder, error) {
+		return &compositionSeeder{client: client, seed: func() error {
+			callbacks.seeded.Add(1)
+			if stage == "callback" {
+				return client.Close()
+			}
+			return nil
+		}, close: func(context.Context) error {
+			callbacks.cleaned.Add(1)
+			if stage == "cleanup" {
+				return client.Close()
+			}
+			return nil
+		}}, nil
+	})
+}
+
+func assertCompositionProviderStillOpen(t *testing.T, provider di.Provider) {
+	t.Helper()
+	// Provider admission still works: the application retains ownership while cleanup runs.
+	scope, err := provider.NewScope(t.Context())
+	compositionRequire(t, err)
+	compositionRequire(t, scope.Close(t.Context()))
+}
+
+func assertBorrowedCompositionTransportReached(t *testing.T, err error, counts *compositionTransport) {
+	t.Helper()
+	switch {
+	case errors.Is(err, chronicle.ErrClosed),
+		err == nil,
+		counts.dials.Load() == 0,
+		counts.unary.Load() == 0:
 		t.Fatal("borrowed client did not survive disposal", err)
 	}
-	compositionRequire(t, client.Close()) // Joins the SDK-owned supervisor after the probe.
+}
+
+func startAndStopCompositionApplication(t *testing.T, provider di.Provider, client *chronicle.Client, counts *compositionTransport) {
+	t.Helper()
+	app, adapter := compositionApplication(t, client, provider)
+	compositionRequire(t, app.Start(t.Context()))
+	counts.assertIdle(t)
+	compositionRequire(t, app.Shutdown(t.Context()))
+	compositionRequire(t, adapter.Close())
+}
+
+type compositionCloseCallbacks struct {
+	seeded, cleaned atomic.Int32
 }

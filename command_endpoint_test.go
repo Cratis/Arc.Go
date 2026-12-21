@@ -17,6 +17,12 @@ type httpCommand struct {
 	Name string `json:"name" validate:"required"`
 }
 
+type commandEndpointCase struct {
+	path, body, media, severity string
+	status, delta               int
+	contains                    string
+}
+
 func TestCommandsExecuteValidateAndTransportFailures(t *testing.T) {
 	calls := 0
 	b, err := arc.NewBuilder(arc.Options{HTTP: arc.HTTPOptions{MaxBodyBytes: 32}})
@@ -40,11 +46,7 @@ func TestCommandsExecuteValidateAndTransportFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct {
-		path, body, media, severity string
-		status, delta               int
-		contains                    string
-	}{
+	cases := []commandEndpointCase{
 		{"/add", `{"name":"ok"}`, "", "", 200, 1, `"response":0`},
 		{"/add/validate", `{"name":"ok"}`, "", "", 200, 0, `"isSuccess":true`},
 		{"/add", `{}`, "", "", 400, 0, `"isValid":false`},
@@ -62,12 +64,21 @@ func TestCommandsExecuteValidateAndTransportFailures(t *testing.T) {
 			r.Header.Set("x-cratis-tenant-id", "team")
 			w := httptest.NewRecorder()
 			a.ServeHTTP(w, r)
-			if w.Code != tc.status || calls-before != tc.delta || !strings.Contains(w.Body.String(), tc.contains) || strings.Contains(w.Body.String(), "SECRET") {
-				t.Fatal(w.Code, calls-before, w.Body.String())
-			}
+			assertCommandEndpointResponse(t, w, calls-before, tc)
 		})
 	}
 }
+
+func assertCommandEndpointResponse(t *testing.T, w *httptest.ResponseRecorder, delta int, tc commandEndpointCase) {
+	t.Helper()
+	if w.Code != tc.status || delta != tc.delta {
+		t.Fatal(w.Code, delta, w.Body.String())
+	}
+	if body := w.Body.String(); !strings.Contains(body, tc.contains) || strings.Contains(body, "SECRET") {
+		t.Fatal(w.Code, delta, body)
+	}
+}
+
 func TestAllowedSeverityHeaderFiltering(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{})
 	if err != nil {

@@ -87,7 +87,18 @@ func (genericValidator) Validate(context.Context, models.GenericModel[string]) (
 			t.Fatalf("generated adapter does not preserve accessible alias %q", want)
 		}
 	}
-	put(t, filepath.Join(dir, "consumer_test.go"), `package consumer
+	put(t, filepath.Join(dir, "consumer_test.go"), aliasRegistrationConsumerTest)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated alias consumer did not match manual registration: %v\n%s", err, output)
+	}
+}
+
+const aliasRegistrationConsumerTest = `package consumer
 import (
 	"context"
 	"reflect"
@@ -124,16 +135,7 @@ func TestGeneratedAliasesMatchManualRegistration(t *testing.T) {
 		t.Fatalf("manual and generated alias validation differ: %v", results)
 	}
 }
-`)
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("generated alias consumer did not match manual registration: %v\n%s", err, output)
-	}
-}
+`
 
 // registrationDiagnosticCases are rejected declarations; each runs in its own
 // package of one module so a single load covers every case.
@@ -276,17 +278,22 @@ var _ fake.Result
 	}
 	for _, pkg := range loaded {
 		t.Run(pkg.Name, func(t *testing.T) {
-			if len(pkg.Errors) != 0 {
-				t.Fatal(pkg.Errors)
-			}
-			want := registrationDiagnosticCases[pkg.Name].want
-			_, err := analyze(pkg)
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("error = %v, want %q", err, want)
-			}
-			if !strings.Contains(err.Error(), pkg.Name+".go:") {
-				t.Fatalf("diagnostic %q lacks a source position", err)
-			}
+			assertRegistrationDirectiveDiagnostic(t, pkg)
 		})
+	}
+}
+
+func assertRegistrationDirectiveDiagnostic(t *testing.T, pkg *packages.Package) {
+	t.Helper()
+	if len(pkg.Errors) != 0 {
+		t.Fatal(pkg.Errors)
+	}
+	want := registrationDiagnosticCases[pkg.Name].want
+	_, err := analyze(pkg)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if !strings.Contains(err.Error(), pkg.Name+".go:") {
+		t.Fatalf("diagnostic %q lacks a source position", err)
 	}
 }

@@ -21,7 +21,8 @@ func TestRunWithResourcesRetainsPendingScopeAfterSuccessfulOpening(t *testing.T)
 			return holder, nil
 		}, execution.Metadata{}, time.Second, func(context.Context, *execution.Scope) error { return failure })
 		var pending *execution.PendingScopeError
-		if !errors.Is(err, failure) || !errors.Is(err, execution.ErrScopeJoinPending) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pending) {
+		switch {
+		case !errors.Is(err, failure), !errors.Is(err, execution.ErrScopeJoinPending), !errors.Is(err, context.DeadlineExceeded), !errors.As(err, &pending):
 			t.Fatal("unary cleanup ownership hidden", err)
 		}
 		// Another incomplete attempt is independently inspectable, without
@@ -30,16 +31,12 @@ func TestRunWithResourcesRetainsPendingScopeAfterSuccessfulOpening(t *testing.T)
 		defer cancel()
 		again := pending.Scope().Close(ctx)
 		var next *execution.PendingScopeError
-		if !errors.As(again, &next) || next.Scope() != pending.Scope() || !errors.Is(again, context.DeadlineExceeded) {
+		switch {
+		case !errors.As(again, &next), next.Scope() != pending.Scope(), !errors.Is(again, context.DeadlineExceeded):
 			t.Fatal("repeated pending result lost scope", again)
 		}
 		close(holder.ready)
-		if err := next.Scope().Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := next.Scope().Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+		assertPendingScopeClosesTwice(t, next)
 		if holder.closes.Load() != 1 || holder.joins.Load() != 3 {
 			t.Fatal("unary disposal repeated")
 		}
@@ -52,7 +49,8 @@ func TestFailedResourceOpeningRetainsPendingCleanupInItsError(t *testing.T) {
 		holder := &joinHolder{ready: make(chan struct{})}
 		scope, err := execution.OpenScope(context.Background(), func(context.Context) (execution.Resources, error) { return holder, failure })
 		var pending *execution.PendingScopeError
-		if scope != nil || !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pending) {
+		switch {
+		case scope != nil, !errors.Is(err, failure), !errors.Is(err, context.DeadlineExceeded), !errors.As(err, &pending):
 			t.Fatalf("scope/error = %v, %v", scope, err)
 		}
 		if !errors.Is(pending, failure) || !errors.Is(pending, execution.ErrScopeJoinPending) {
@@ -61,18 +59,28 @@ func TestFailedResourceOpeningRetainsPendingCleanupInItsError(t *testing.T) {
 		if holder.closes.Load() != 1 || holder.joins.Load() != 1 {
 			t.Fatal("startup disposal not initiated once")
 		}
-		if err := pending.Scope().CheckContext(context.Background()); !errors.Is(err, execution.ErrScopeClosed) {
-			t.Fatal("failed scope admitted work", err)
-		}
+		assertFailedPendingScopeRejectsWork(t, pending)
 		close(holder.ready)
-		if err := pending.Scope().Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := pending.Scope().Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+		assertPendingScopeClosesTwice(t, pending)
 		if holder.closes.Load() != 1 || holder.joins.Load() != 2 {
 			t.Fatal("startup disposal repeated")
 		}
 	})
+}
+
+func assertPendingScopeClosesTwice(t *testing.T, pending *execution.PendingScopeError) {
+	t.Helper()
+	if err := pending.Scope().Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.Scope().Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFailedPendingScopeRejectsWork(t *testing.T, pending *execution.PendingScopeError) {
+	t.Helper()
+	if err := pending.Scope().CheckContext(context.Background()); !errors.Is(err, execution.ErrScopeClosed) {
+		t.Fatal("failed scope admitted work", err)
+	}
 }

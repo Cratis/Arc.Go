@@ -17,6 +17,7 @@ import (
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/fundamentals.go/concepts"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 type providerProfile struct {
@@ -46,25 +47,13 @@ func TestLiveUUIDConceptNullAndTemporalProfileRoundTripAndAtomicDecodeFailure(t 
 		t.Fatal(err)
 	}
 	collection := f.collection(t, f.a, "Profile")
-	if _, err := collection.InsertOne(t.Context(), bson.Raw(wire)); err != nil {
-		t.Fatal(err)
-	}
-	var stored bson.Raw
-	if err := collection.FindOne(t.Context(), bson.D{}).Decode(&stored); err != nil {
-		t.Fatal(err)
-	}
-	subtype, uuid := stored.Lookup("_id").Binary()
-	if subtype != 4 || !reflect.DeepEqual(uuid, []byte{0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) || stored.Lookup("Amount").Type != bson.TypeInt32 || stored.Lookup("Date").DateTime() != time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC).UnixMilli() || stored.Lookup("Time").DateTime() != 45296789 || stored.Lookup("Timestamp").DateTime() != -877 || stored.Lookup("Optional").Type != bson.TypeNull {
-		t.Fatal("stored BSON profile", stored)
-	}
+	stored := storeAndReadProviderProfile(t, collection, wire)
+	assertStoredProviderProfile(t, stored)
 	app := registeredProvider[providerProfile](t, f, "Profile", mongodb.ApplicationOwned, mongodb.RendererOptions[providerProfile]{RowFilter: func(_ context.Context, _ queries.QueryContext) (bson.D, error) { return bson.D{}, nil }}, nil, nil, nil)
 	parameters := paged(0, 2)
 	parameters.Sorting = queries.Sorting{}
 	result, err := typedSnapshot[providerProfile](t, app, f.a, parameters)
-	data, present := result.Data()
-	if err != nil || !result.IsSuccess() || !present || len(data) != 1 || !reflect.DeepEqual(data[0], value) || data[0].Values == nil {
-		t.Fatalf("round trip %+v want %+v, %v", data, value, err)
-	}
+	assertProviderProfileRoundTrip(t, result, value, err)
 	// A valid earlier row followed by an invalid stored scalar must not publish
 	// a partial slice or its authorized total. The wire remains safe HTTP 500.
 	if _, err := collection.InsertOne(t.Context(), bson.D{{Key: "_id", Value: "ffeeddcc-bbaa-9988-7766-554433221100"}, {Key: "Name", Value: "invalid stored"}, {Key: "Amount", Value: "not-a-number"}}); err != nil {
@@ -80,4 +69,45 @@ func TestLiveUUIDConceptNullAndTemporalProfileRoundTripAndAtomicDecodeFailure(t 
 		t.Fatal("decode failure was HTTP success", response.Code, response.Body.String())
 	}
 	assertProviderEnvelope(t, response, false)
+}
+
+func assertStoredProviderProfile(t *testing.T, stored bson.Raw) {
+	t.Helper()
+	subtype, uuid := stored.Lookup("_id").Binary()
+	switch {
+	case subtype != 4,
+		!reflect.DeepEqual(uuid, []byte{0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}),
+		stored.Lookup("Amount").Type != bson.TypeInt32,
+		stored.Lookup("Date").DateTime() != time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC).UnixMilli(),
+		stored.Lookup("Time").DateTime() != 45296789,
+		stored.Lookup("Timestamp").DateTime() != -877,
+		stored.Lookup("Optional").Type != bson.TypeNull:
+		t.Fatal("stored BSON profile", stored)
+	}
+}
+
+func assertProviderProfileRoundTrip(t *testing.T, result queries.Result[[]providerProfile], value providerProfile, err error) {
+	t.Helper()
+	data, present := result.Data()
+	switch {
+	case err != nil,
+		!result.IsSuccess(),
+		!present,
+		len(data) != 1,
+		!reflect.DeepEqual(data[0], value),
+		data[0].Values == nil:
+		t.Fatalf("round trip %+v want %+v, %v", data, value, err)
+	}
+}
+
+func storeAndReadProviderProfile(t *testing.T, collection *mongo.Collection, wire []byte) bson.Raw {
+	t.Helper()
+	if _, err := collection.InsertOne(t.Context(), bson.Raw(wire)); err != nil {
+		t.Fatal(err)
+	}
+	var stored bson.Raw
+	if err := collection.FindOne(t.Context(), bson.D{}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	return stored
 }

@@ -64,20 +64,8 @@ func flatten(value any, kind leafKind, depth int, leaves *[]outcomeLeaf, admit f
 	if depth >= 64 {
 		return ErrUnhandledEffect
 	}
-	// Operations remain reserved leaves even when embedding Outcome promotes
-	// its private graph methods. Admission must see the operation itself.
-	if graph, ok := value.(interface{ outcomeLeaves() []outcomeLeaf }); ok && !operationReturn(reflect.TypeOf(value)) && !nilValue(value) {
-		if kind == responseLeaf {
-			if err := checkOperationResponseGraph(value, depth); err != nil {
-				return err
-			}
-		}
-		for _, leaf := range graph.outcomeLeaves() {
-			if err := flatten(leaf.value, leaf.kind, depth+1, leaves, admit); err != nil {
-				return err
-			}
-		}
-		return nil
+	if graph := expandableOutcome(value); graph != nil {
+		return flattenGraph(graph, kind, depth, leaves, admit)
 	}
 	if _, void := value.(NoResponse); void {
 		return nil
@@ -91,5 +79,34 @@ func flatten(value any, kind leafKind, depth int, leaves *[]outcomeLeaf, admit f
 		return nil
 	}
 	*leaves = append(*leaves, outcomeLeaf{kind, value})
+	return nil
+}
+
+type outcomeGraph interface{ outcomeLeaves() []outcomeLeaf }
+
+func expandableOutcome(value any) outcomeGraph {
+	// Operations remain reserved leaves even when embedding Outcome promotes
+	// its private graph methods. Admission must see the operation itself.
+	graph, ok := value.(outcomeGraph)
+	if !ok || operationReturn(reflect.TypeOf(value)) {
+		return nil
+	}
+	if nilValue(value) {
+		return nil
+	}
+	return graph
+}
+
+func flattenGraph(graph outcomeGraph, kind leafKind, depth int, leaves *[]outcomeLeaf, admit func(any, leafKind) (leafKind, error)) error {
+	if kind == responseLeaf {
+		if err := checkOperationResponseGraph(graph, depth); err != nil {
+			return err
+		}
+	}
+	for _, leaf := range graph.outcomeLeaves() {
+		if err := flatten(leaf.value, leaf.kind, depth+1, leaves, admit); err != nil {
+			return err
+		}
+	}
 	return nil
 }

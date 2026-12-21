@@ -45,7 +45,8 @@ func TestSharedVectors(t *testing.T) {
 	if err := json.Unmarshal(data, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Format != "cratis-availability-vectors" || file.Version != 1 || len(file.Cases) == 0 {
+	switch {
+	case file.Format != "cratis-availability-vectors", file.Version != 1, len(file.Cases) == 0:
 		t.Fatalf("unexpected vector file: %s v%d with %d cases", file.Format, file.Version, len(file.Cases))
 	}
 	manifest, err := availability.DecodeManifest(file.Manifest)
@@ -54,25 +55,30 @@ func TestSharedVectors(t *testing.T) {
 	}
 	for _, c := range file.Cases {
 		t.Run(c.Name, func(t *testing.T) {
-			mc := availability.ManifestContext{Tenant: c.Context.Tenant, User: c.Context.User, Audiences: c.Context.Audiences, Suspended: c.Context.Suspended, Values: c.Context.Values}
-			if c.Arguments != nil {
-				var arguments any
-				if err := json.Unmarshal(*c.Arguments, &arguments); err != nil {
-					t.Fatal(err)
-				}
-				mc.Arguments = arguments
-			}
-			decision, err := manifest.Decide(context.Background(), c.Part, mc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if decision.Available != c.Expect.Available {
-				t.Fatalf("available = %v, want %v (causes %v)", decision.Available, c.Expect.Available, decision.Causes)
-			}
-			if !c.Expect.Available && decision.Reason() != c.Expect.Reason {
-				t.Fatalf("reason = %q, want %q", decision.Reason(), c.Expect.Reason)
-			}
+			assertAvailabilityVectorCase(t, manifest, c)
 		})
+	}
+}
+
+func assertAvailabilityVectorCase(t *testing.T, manifest *availability.Manifest, c vectorCase) {
+	t.Helper()
+	mc := availability.ManifestContext{Tenant: c.Context.Tenant, User: c.Context.User, Audiences: c.Context.Audiences, Suspended: c.Context.Suspended, Values: c.Context.Values}
+	if c.Arguments != nil {
+		var arguments any
+		if err := json.Unmarshal(*c.Arguments, &arguments); err != nil {
+			t.Fatal(err)
+		}
+		mc.Arguments = arguments
+	}
+	decision, err := manifest.Decide(context.Background(), c.Part, mc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Available != c.Expect.Available {
+		t.Fatalf("available = %v, want %v (causes %v)", decision.Available, c.Expect.Available, decision.Causes)
+	}
+	if !c.Expect.Available && decision.Reason() != c.Expect.Reason {
+		t.Fatalf("reason = %q, want %q", decision.Reason(), c.Expect.Reason)
 	}
 }
 

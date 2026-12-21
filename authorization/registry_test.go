@@ -55,12 +55,7 @@ func TestBuildValidationAndFreeze(t *testing.T) {
 			}
 			register(t, &registry, "afterFailure", false, allow)
 			build(t, &registry, catalog(nil), authorization.Options{})
-			if err := registry.Register("next", allow, authorization.PolicyOptions{}); !errors.Is(err, authorization.ErrFrozen) {
-				t.Fatal(err)
-			}
-			if _, err := registry.Build(catalog(nil), authorization.Options{}); !errors.Is(err, authorization.ErrFrozen) {
-				t.Fatal(err)
-			}
+			requireRegistryFrozen(t, &registry, allow)
 		})
 	}
 	var registry authorization.Registry
@@ -74,6 +69,21 @@ func TestBuildValidationAndFreeze(t *testing.T) {
 	if err := registry.Register("known", allow, authorization.PolicyOptions{}); !errors.Is(err, authorization.ErrDuplicate) {
 		t.Fatal(err)
 	}
+	requireRegistryInvalidCatalogs(t, &registry)
+}
+
+func requireRegistryFrozen(t *testing.T, registry *authorization.Registry, allow authorization.PolicyFunc) {
+	t.Helper()
+	if err := registry.Register("next", allow, authorization.PolicyOptions{}); !errors.Is(err, authorization.ErrFrozen) {
+		t.Fatal(err)
+	}
+	if _, err := registry.Build(catalog(nil), authorization.Options{}); !errors.Is(err, authorization.ErrFrozen) {
+		t.Fatal(err)
+	}
+}
+
+func requireRegistryInvalidCatalogs(t *testing.T, registry *authorization.Registry) {
+	t.Helper()
 	duplicate := catalog(nil)
 	duplicate.Commands = append(duplicate.Commands, duplicate.Commands[0])
 	if _, err := registry.Build(duplicate, authorization.Options{}); !errors.Is(err, authorization.ErrDuplicate) {
@@ -106,6 +116,25 @@ func TestPreparePolicyEvaluatesOneRegisteredPolicyForARehearsal(t *testing.T) {
 	})
 	evaluator := build(t, &registry, catalog(nil), authorization.Options{})
 	staging := authorization.Target{Kind: authorization.Rehearsal, Identity: "Staging"}
+	requireRegistryPolicyLookup(t, evaluator, staging)
+	prepared, err := evaluator.PreparePolicy(t.Context(), staging, "RehearsalUsers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch decision, err := prepared.Evaluate(t.Context(), "resource"); {
+	case err != nil, decision.IsAllowed(), seen.Target != (authorization.Target{}):
+		t.Fatal("a guest is denied before the policy runs", decision, err)
+	}
+	ctx := identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: "ada", AuthenticationType: "test"}))
+	prepared, _ = evaluator.PreparePolicy(ctx, staging, "RehearsalUsers")
+	switch decision, err := prepared.Evaluate(ctx, "resource"); {
+	case err != nil, !decision.IsAllowed(), seen.Target != staging, seen.Resource != "resource", seen.Principal.ID() != "ada":
+		t.Fatal(decision, err, seen)
+	}
+}
+
+func requireRegistryPolicyLookup(t *testing.T, evaluator *authorization.Evaluator, staging authorization.Target) {
+	t.Helper()
 	if !evaluator.HasPolicy("RehearsalUsers") || evaluator.HasPolicy("Nobody") {
 		t.Fatal("HasPolicy")
 	}
@@ -114,17 +143,5 @@ func TestPreparePolicyEvaluatesOneRegisteredPolicyForARehearsal(t *testing.T) {
 	}
 	if _, err := evaluator.PreparePolicy(t.Context(), create, "RehearsalUsers"); !errors.Is(err, authorization.ErrUnknownTarget) {
 		t.Fatal("only rehearsals are prepared outside the catalog", err)
-	}
-	prepared, err := evaluator.PreparePolicy(t.Context(), staging, "RehearsalUsers")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision, err := prepared.Evaluate(t.Context(), "resource"); err != nil || decision.IsAllowed() || seen.Target != (authorization.Target{}) {
-		t.Fatal("a guest is denied before the policy runs", decision, err)
-	}
-	ctx := identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: "ada", AuthenticationType: "test"}))
-	prepared, _ = evaluator.PreparePolicy(ctx, staging, "RehearsalUsers")
-	if decision, err := prepared.Evaluate(ctx, "resource"); err != nil || !decision.IsAllowed() || seen.Target != staging || seen.Resource != "resource" || seen.Principal.ID() != "ada" {
-		t.Fatal(decision, err, seen)
 	}
 }

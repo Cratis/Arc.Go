@@ -93,7 +93,10 @@ func TestServicesDoNotFlattenIntoArcStageManifestAndRejectDTOConstruction(t *tes
 	generate(t, config)
 	data := get(t, filepath.Join(dir, Filename))
 	// Dep is a constructor edge, not a callback or command stage key.
-	if bytes.Contains(data, []byte("ResolveDep")) || bytes.Count(data, []byte("KeyFor[*Dep]")) != 0 || !bytes.Contains(data, []byte("BindFunc1")) {
+	switch {
+	case bytes.Contains(data, []byte("ResolveDep")),
+		bytes.Count(data, []byte("KeyFor[*Dep]")) != 0,
+		!bytes.Contains(data, []byte("BindFunc1")):
 		t.Fatal(string(data))
 	}
 	before := data
@@ -127,30 +130,21 @@ func TestServiceOnlySymbolCollisionsLeaveAllOutputsUnchanged(t *testing.T) {
 			dir, config := newConsumer(t)
 			put(t, filepath.Join(dir, "collision.go"), "package consumer\n"+declaration+"\n")
 			// Both existing owned outputs and a fresh publication must be preflighted.
-			for _, fresh := range []bool{false, true} {
-				if fresh {
-					if err := os.Remove(filepath.Join(dir, Filename)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				before := outputInventory(t, dir)
-				if err := Generate(t.Context(), config); err == nil || !strings.Contains(err.Error(), "conflicts with a handwritten declaration") {
-					t.Fatalf("collision accepted: %v", err)
-				}
-				assertOutputInventory(t, dir, before)
-			}
+			assertServiceCollisionDoesNotPublish(t, dir, config)
 		})
 	}
 }
 
+type invalidServiceImportCase struct {
+	name, foreign, constructor string
+	files                      map[string]string
+	existing                   []serviceExistingConfig
+	want                       string
+}
+
 func TestInvalidServiceImportsLeaveAllOutputsUnchanged(t *testing.T) {
 	newConsumer := servicePublicationConsumer(t)
-	cases := []struct {
-		name, foreign, constructor string
-		files                      map[string]string
-		existing                   []serviceExistingConfig
-		want                       string
-	}{
+	cases := []invalidServiceImportCase{
 		{name: "direct back import", foreign: "feature", constructor: "NewFoo", files: map[string]string{
 			"feature/input.go": "package feature\nimport \"example.test/consumer\"\nvar _ consumer.Foo\ntype Bar struct{}\nfunc NewFoo() Bar{return Bar{}}\n",
 		}, want: "import cycle"},
@@ -176,28 +170,7 @@ func TestInvalidServiceImportsLeaveAllOutputsUnchanged(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, config := newConsumer(t)
-			for path, source := range tc.files {
-				put(t, filepath.Join(dir, path), source)
-			}
-			cfg := serviceBindingsConfig{Constructors: []string{}, Existing: tc.existing}
-			if tc.constructor != "" {
-				cfg.Constructors = []string{"example.test/consumer/" + tc.foreign + "." + tc.constructor}
-			}
-			if len(tc.existing) > 0 && tc.existing[0].Key == "Key" {
-				// The alias is owned by another selected package; its nested argument
-				// still requires the forbidden feature import in the service owner.
-				put(t, filepath.Join(dir, "keys", "input.go"), "package keys\nimport \"example.test/consumer/feature\"\ntype Box[T any] struct{}\ntype Key = Box[[]*feature.Bar]\n")
-				cfg.Existing[0].Key = "example.test/consumer/keys.Key"
-				config.Patterns = append(config.Patterns, "./keys")
-			}
-			config.Patterns = append(config.Patterns, "./"+tc.foreign)
-			config.BindingsConfigFile = bindingsConfig(t, dir, cfg)
-			before := outputInventory(t, dir)
-			if err := Generate(t.Context(), config); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("invalid generated import accepted: %v; want %s", err, tc.want)
-			}
-			assertOutputInventory(t, dir, before)
+			checkInvalidServiceImport(t, newConsumer, tc)
 		})
 	}
 }
@@ -263,7 +236,10 @@ func TestProductionCLIServiceBindingsForeignGeneratorOwnership(t *testing.T) {
 	cfg.Existing = append(cfg.Existing, serviceExistingConfig{Key: "*Foo", Lifetime: "singleton"})
 	output := runServiceCLI(t, dir, bindingsConfig(t, dir, *cfg), ".")
 	data := get(t, filepath.Join(dir, Filename))
-	if bytes.Contains(data, []byte("NewFoo()")) || !bytes.Contains(output, []byte("BT013 information")) || !bytes.Contains(output, []byte("1 explicitly retained")) {
+	switch {
+	case bytes.Contains(data, []byte("NewFoo()")),
+		!bytes.Contains(output, []byte("BT013 information")),
+		!bytes.Contains(output, []byte("1 explicitly retained")):
 		t.Fatal("foreign ownership not retained", string(output))
 	}
 	put(t, filepath.Join(dir, "foreign_test.go"), string(get(t, filepath.Join(fixture, "foreign_test.go.txt"))))
@@ -306,23 +282,14 @@ func TestProductionCLIServiceBindingsExternalCompiledWitness(t *testing.T) {
 		return output
 	}
 	inventory := cli()
-	if !bytes.Contains(inventory, []byte("service bindings published")) || bytes.Contains(inventory, []byte("0 service bindings")) {
-		t.Fatal(string(inventory))
-	}
+	assertPublishedServiceInventory(t, inventory)
 	first := get(t, filepath.Join(dir, Filename))
 	cli()
 	if !bytes.Equal(first, get(t, filepath.Join(dir, Filename))) {
 		t.Fatal("production bytes differ")
 	}
 	cli("-check")
-	for _, name := range []string{"BindFunc1", "BindFunc2", "BindFunc3", "BindFunc4", "BindBorrowed", "NewWide("} {
-		if !bytes.Contains(first, []byte(name)) {
-			t.Fatalf("missing production inventory %s", name)
-		}
-	}
-	if bytes.Contains(first, []byte("BindFunc0")) {
-		t.Fatal("nonexistent adapter")
-	}
+	assertServiceWitnessAdapters(t, first)
 	// Inspect actual resolved modules, not merely the fixture's requested manifest.
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
@@ -333,6 +300,46 @@ func TestProductionCLIServiceBindingsExternalCompiledWitness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolved module pins: %v\n%s", err, output)
 	}
+	assertResolvedServiceWitnessPins(t, output)
+	generateAdditionalServiceWitnesses(t, dir, fixture)
+	ctxRun, cancelRun := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancelRun()
+	command = exec.CommandContext(ctxRun, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
+	command.Dir = dir
+	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("external generated service/runtime witness: %v\n%s", err, output)
+	}
+}
+
+func checkInvalidServiceImport(t *testing.T, newConsumer func(*testing.T) (string, Config), tc invalidServiceImportCase) {
+	t.Helper()
+	dir, config := newConsumer(t)
+	for path, source := range tc.files {
+		put(t, filepath.Join(dir, path), source)
+	}
+	cfg := serviceBindingsConfig{Constructors: []string{}, Existing: tc.existing}
+	if tc.constructor != "" {
+		cfg.Constructors = []string{"example.test/consumer/" + tc.foreign + "." + tc.constructor}
+	}
+	if len(tc.existing) > 0 && tc.existing[0].Key == "Key" {
+		// The alias is owned by another selected package; its nested argument
+		// still requires the forbidden feature import in the service owner.
+		put(t, filepath.Join(dir, "keys", "input.go"), "package keys\nimport \"example.test/consumer/feature\"\ntype Box[T any] struct{}\ntype Key = Box[[]*feature.Bar]\n")
+		cfg.Existing[0].Key = "example.test/consumer/keys.Key"
+		config.Patterns = append(config.Patterns, "./keys")
+	}
+	config.Patterns = append(config.Patterns, "./"+tc.foreign)
+	config.BindingsConfigFile = bindingsConfig(t, dir, cfg)
+	before := outputInventory(t, dir)
+	if err := Generate(t.Context(), config); err == nil || !strings.Contains(err.Error(), tc.want) {
+		t.Fatalf("invalid generated import accepted: %v; want %s", err, tc.want)
+	}
+	assertOutputInventory(t, dir, before)
+}
+
+func assertResolvedServiceWitnessPins(t *testing.T, output []byte) {
+	t.Helper()
 	decoder := json.NewDecoder(bytes.NewReader(output))
 	found := map[string]bool{}
 	pins := map[string]string{runtimePath: "v0.0.0-20261006003625-1bc16445f410", "github.com/cratis/fundamentals.go": "v0.3.3"}
@@ -352,7 +359,10 @@ func TestProductionCLIServiceBindingsExternalCompiledWitness(t *testing.T) {
 			t.Fatalf("replacement source: %+v", module)
 		}
 		if pin, ok := pins[module.Path]; ok {
-			if module.Version != pin || module.Dir == "" || strings.HasPrefix(module.Dir, checkout+string(os.PathSeparator)) {
+			switch {
+			case module.Version != pin,
+				module.Dir == "",
+				strings.HasPrefix(module.Dir, checkout+string(os.PathSeparator)):
 				t.Fatalf("unqualified pin/source: %+v", module)
 			}
 			found[module.Path] = true
@@ -361,17 +371,48 @@ func TestProductionCLIServiceBindingsExternalCompiledWitness(t *testing.T) {
 	if len(found) != len(pins) {
 		t.Fatal("pins not resolved", found)
 	}
+}
+
+func assertServiceWitnessAdapters(t *testing.T, first []byte) {
+	t.Helper()
+	for _, name := range []string{"BindFunc1", "BindFunc2", "BindFunc3", "BindFunc4", "BindBorrowed", "NewWide("} {
+		if !bytes.Contains(first, []byte(name)) {
+			t.Fatalf("missing production inventory %s", name)
+		}
+	}
+	if bytes.Contains(first, []byte("BindFunc0")) {
+		t.Fatal("nonexistent adapter")
+	}
+}
+
+func generateAdditionalServiceWitnesses(t *testing.T, dir, fixture string) {
+	t.Helper()
 	put(t, filepath.Join(dir, "graphs", "input.go"), string(get(t, filepath.Join(fixture, "graphs.go.txt"))))
 	graphConfig := bindingsConfig(t, dir, serviceBindingsConfig{Package: "example.test/consumer/graphs"})
 	runServiceCLI(t, dir, graphConfig, "./graphs")
 	put(t, filepath.Join(dir, "graphs_test.go"), string(get(t, filepath.Join(fixture, "graphs_test.go.txt"))))
 	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, filepath.Join(fixture, "contract_test.go.txt"))))
-	ctxRun, cancelRun := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancelRun()
-	command = exec.CommandContext(ctxRun, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
-	command.Dir = dir
-	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("external generated service/runtime witness: %v\n%s", err, output)
+}
+
+func assertServiceCollisionDoesNotPublish(t *testing.T, dir string, config Config) {
+	t.Helper()
+	for _, fresh := range []bool{false, true} {
+		if fresh {
+			if err := os.Remove(filepath.Join(dir, Filename)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := outputInventory(t, dir)
+		if err := Generate(t.Context(), config); err == nil || !strings.Contains(err.Error(), "conflicts with a handwritten declaration") {
+			t.Fatalf("collision accepted: %v", err)
+		}
+		assertOutputInventory(t, dir, before)
+	}
+}
+
+func assertPublishedServiceInventory(t *testing.T, inventory []byte) {
+	t.Helper()
+	if !bytes.Contains(inventory, []byte("service bindings published")) || bytes.Contains(inventory, []byte("0 service bindings")) {
+		t.Fatal(string(inventory))
 	}
 }

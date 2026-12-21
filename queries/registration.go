@@ -81,17 +81,8 @@ func register[M, A, O any](r Registrar, name string, p Performer[A, O], emission
 	}
 	fail := func(err error) error { return &RegistrationError{Identity: name, Kind: err} }
 	m := reflect.TypeFor[M]()
-	if m.Kind() != reflect.Struct || m.Name() == "" {
-		return fail(ErrInvalidRegistration)
-	}
-	model, err := metadata.InspectModel(m, "")
+	model, err := inspectQueryModel(m)
 	if err != nil {
-		return fail(err)
-	}
-	if model.Kind != "" && model.Kind != metadata.ReadModel {
-		return fail(ErrInvalidRegistration)
-	}
-	if err := serialization.ValidateType(m); err != nil {
 		return fail(err)
 	}
 	if p.call == nil {
@@ -101,60 +92,17 @@ func register[M, A, O any](r Registrar, name string, p Performer[A, O], emission
 	if output.Kind() == reflect.Chan || output.Kind() == reflect.Func {
 		return fail(ErrUnsupportedObservable)
 	}
-	c := queryOptions[A]{descriptor: metadata.Query{ReadModel: model.Type, Name: name, ReadModelPath: model.Path, ReadModelAuthorization: copyAuthorization(model.Authorization), ReadModelIdentityMember: model.IdentityMember, ExcludeFromDiscovery: model.ExcludeFromDiscovery}, seen: map[string]bool{}}
-	// Complete descriptor precedes individual overrides regardless of option order.
-	for _, o := range options {
-		if o == nil {
-			return fail(ErrInvalidRegistration)
-		}
-		if q, ok := o.(queryOption[A]); ok && q.name == "descriptor" {
-			if err := o.applyQuery(&c); err != nil {
-				return fail(err)
-			}
-		}
+	c, err := compileQueryOptions(model, name, source != nil, options)
+	if err != nil {
+		return fail(err)
 	}
-	for _, o := range options {
-		if q, ok := o.(queryOption[A]); ok && q.name == "descriptor" {
-			continue
-		}
-		if err := o.applyQuery(&c); err != nil {
-			return fail(err)
-		}
-	}
-	if c.descriptor.Observable && source == nil || c.enumerable && source == nil {
-		return fail(ErrUnsupportedObservable)
-	}
-	c.descriptor.Observable = source != nil
 	bindings, parameters, callers, err := compileArguments(c.arguments)
 	if err != nil {
 		return fail(err)
 	}
-	data := emission
-	if emission.Kind() == reflect.Pointer && emission.Implements(reflect.TypeFor[observedCollection]()) {
-		return fail(ErrResponseType)
-	}
-	if observed, ok := reflect.Zero(emission).Interface().(observedCollection); ok {
-		data = observed.collectionType()
-	}
-	page := false
-	if emission.Kind() == reflect.Pointer && emission.Implements(reflect.TypeFor[pageValue]()) {
-		return fail(ErrResponseType)
-	}
-	if pageOutput, ok := reflect.Zero(emission).Interface().(pageValue); ok {
-		data = pageOutput.pageDataType()
-		page = true
-	}
-	if c.renderer != nil {
-		if c.renderer.queryType != emission || page {
-			return fail(ErrResponseType)
-		}
-		data = c.renderer.dataType
-	}
-	// Reusable renderer ownership is validated at Build when registrations are complete.
-	if c.renderer != nil || page {
-		if !validModelShape(m, data) {
-			return fail(ErrResponseType)
-		}
+	data, page, err := queryResponseData(m, emission, c.renderer)
+	if err != nil {
+		return fail(err)
 	}
 	registration := Registration{emissionType: emission, toSource: source, enumerable: c.enumerable, descriptor: copyDescriptor(c.descriptor), descriptorSet: c.descriptorSet, argumentType: reflect.TypeFor[A](), returnType: output, dataType: data, modelType: m, parameters: parameters, validators: c.validators, withoutModel: c.withoutModel, dependencies: slices.Clone(c.dependencies), renderer: c.renderer, page: page, identity: c.identity}
 	registration.callerIdentity = callers
@@ -163,4 +111,106 @@ func register[M, A, O any](r Registrar, name string, p Performer[A, O], emission
 	}
 	registration.invoke = func(ctx context.Context, inv *Invocation, a any) (any, error) { return p.call(ctx, inv, a.(A)) }
 	return r.RegisterQuery(registration)
+}
+
+func inspectQueryModel(m reflect.Type) (metadata.Model, error) {
+	if m.Kind() != reflect.Struct || m.Name() == "" {
+		return metadata.Model{}, ErrInvalidRegistration
+	}
+	model, err := metadata.InspectModel(m, "")
+	if err != nil {
+		return metadata.Model{}, err
+	}
+	if model.Kind != "" && model.Kind != metadata.ReadModel {
+		return metadata.Model{}, ErrInvalidRegistration
+	}
+	if err := serialization.ValidateType(m); err != nil {
+		return metadata.Model{}, err
+	}
+	return model, nil
+}
+
+func compileQueryOptions[A any](model metadata.Model, name string, hasSource bool, options []Option[A]) (*queryOptions[A], error) {
+	c := &queryOptions[A]{descriptor: metadata.Query{ReadModel: model.Type, Name: name, ReadModelPath: model.Path, ReadModelAuthorization: copyAuthorization(model.Authorization), ReadModelIdentityMember: model.IdentityMember, ExcludeFromDiscovery: model.ExcludeFromDiscovery}, seen: map[string]bool{}}
+	// Complete descriptor precedes individual overrides regardless of option order.
+	if err := applyDescriptorOptions(c, options); err != nil {
+		return nil, err
+	}
+	for _, o := range options {
+		if isQueryDescriptorOption(o) {
+			continue
+		}
+		if err := o.applyQuery(c); err != nil {
+			return nil, err
+		}
+	}
+	if !hasSource && requiresObservableSource(c) {
+		return nil, ErrUnsupportedObservable
+	}
+	c.descriptor.Observable = hasSource
+	return c, nil
+}
+
+func applyDescriptorOptions[A any](c *queryOptions[A], options []Option[A]) error {
+	for _, o := range options {
+		if o == nil {
+			return ErrInvalidRegistration
+		}
+		if !isQueryDescriptorOption(o) {
+			continue
+		}
+		if err := o.applyQuery(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isQueryDescriptorOption[A any](o Option[A]) bool {
+	q, ok := o.(queryOption[A])
+	return ok && q.name == "descriptor"
+}
+
+func requiresObservableSource[A any](c *queryOptions[A]) bool {
+	return c.descriptor.Observable || c.enumerable
+}
+
+func queryResponseData(model, emission reflect.Type, renderer *rendererEntry) (reflect.Type, bool, error) {
+	data, page, err := unwrapQueryEmission(emission)
+	if err != nil {
+		return nil, false, err
+	}
+	if renderer != nil {
+		if renderer.queryType != emission || page {
+			return nil, false, ErrResponseType
+		}
+		data = renderer.dataType
+	}
+	// Reusable renderer ownership is validated at Build when registrations are complete.
+	if renderer == nil && !page {
+		return data, page, nil
+	}
+	if !validModelShape(model, data) {
+		return nil, false, ErrResponseType
+	}
+	return data, page, nil
+}
+
+func unwrapQueryEmission(emission reflect.Type) (reflect.Type, bool, error) {
+	data := emission
+	if emission.Kind() == reflect.Pointer && emission.Implements(reflect.TypeFor[observedCollection]()) {
+		return nil, false, ErrResponseType
+	}
+	if observed, ok := reflect.Zero(emission).Interface().(observedCollection); ok {
+		data = observed.collectionType()
+	}
+	page := false
+	if emission.Kind() == reflect.Pointer && emission.Implements(reflect.TypeFor[pageValue]()) {
+		return nil, false, ErrResponseType
+	}
+	if pageOutput, ok := reflect.Zero(emission).Interface().(pageValue); ok {
+		data = pageOutput.pageDataType()
+		page = true
+	}
+	return data, page, nil
 }

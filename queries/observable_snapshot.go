@@ -28,19 +28,34 @@ func (r Request) WithWait(options WaitOptions) Request { r.wait = options; retur
 // Wait returns observable controls by value, never bound as application arguments.
 func (r Request) Wait() WaitOptions { return r.wait }
 
+const defaultSnapshotWait = 30 * time.Second
+
 func parseWait(controls map[string]string) WaitOptions {
-	w := WaitOptions{ForFirstResult: strings.EqualFold(strings.TrimSpace(controls["waitforfirstresult"]), "true"), Timeout: 30 * time.Second}
-	seconds, err := strconv.ParseFloat(strings.TrimSpace(controls["waitforfirstresulttimeout"]), 64)
-	if err == nil && seconds > 0 && !math.IsInf(seconds, 0) && !math.IsNaN(seconds) {
-		ns := seconds * float64(time.Second)
-		if ns >= float64(math.MaxInt64) {
-			w.Timeout = time.Duration(math.MaxInt64)
-		} else if ns >= 1 {
-			w.Timeout = time.Duration(ns)
-		}
+	return WaitOptions{
+		ForFirstResult: strings.EqualFold(strings.TrimSpace(controls["waitforfirstresult"]), "true"),
+		Timeout:        parseWaitTimeout(controls["waitforfirstresulttimeout"]),
 	}
-	return w
 }
+
+func parseWaitTimeout(raw string) time.Duration {
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || !isPositiveFinite(seconds) {
+		return defaultSnapshotWait
+	}
+	ns := seconds * float64(time.Second)
+	if ns >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	if ns >= 1 {
+		return time.Duration(ns)
+	}
+	return defaultSnapshotWait
+}
+
+func isPositiveFinite(seconds float64) bool {
+	return seconds > 0 && !math.IsInf(seconds, 0)
+}
+
 func formatSeconds(d time.Duration) string {
 	return strconv.FormatFloat(float64(d)/float64(time.Second), 'f', -1, 64)
 }
@@ -85,35 +100,55 @@ func (o *Observation) snapshot(ctx context.Context, wait WaitOptions) (output Re
 	defer stop()
 	defer cancel()
 	if wait.ForFirstResult {
-		timeout := wait.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		if timeout > o.pipeline.options.MaximumWait {
-			timeout = o.pipeline.options.MaximumWait
-		}
+		timeout := snapshotWaitTimeout(wait.Timeout, o.pipeline.options.MaximumWait)
 		waiting, done := context.WithTimeout(work, timeout)
 		defer done()
-		for {
-			var value any
-			err := boundary.Call(waiting, func(ctx context.Context) error { var err error; value, err = o.stream.next(ctx); return err })
-			if err != nil {
-				if work.Err() != nil {
-					err = work.Err()
-				} else if waiting.Err() == context.DeadlineExceeded {
-					err = &WaitTimeoutError{Timeout: timeout}
-				} else if errors.Is(err, io.EOF) {
-					err = ErrCompletedWithoutResult
-				}
-				return o.pipeline.observableResult(work, o.metadata.name, result, err), err
-			}
-			candidate, verdict, err := o.candidate(waiting, value)
-			if verdict == Suppress && err == nil {
-				continue
-			}
-			return candidate, err
-		}
+		return o.waitForSnapshot(work, waiting, timeout, result)
 	}
+	return o.currentSnapshot(work, result)
+}
+
+func snapshotWaitTimeout(timeout, maximum time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = defaultSnapshotWait
+	}
+	return min(timeout, maximum)
+}
+
+func (o *Observation) waitForSnapshot(work, waiting context.Context, timeout time.Duration, result Result[any]) (Result[any], error) {
+	for {
+		var value any
+		err := boundary.Call(waiting, func(ctx context.Context) error {
+			var err error
+			value, err = o.stream.next(ctx)
+			return err
+		})
+		if err != nil {
+			err = snapshotWaitError(work, waiting, timeout, err)
+			return o.pipeline.observableResult(work, o.metadata.name, result, err), err
+		}
+		candidate, verdict, err := o.candidate(waiting, value)
+		if verdict == Suppress && err == nil {
+			continue
+		}
+		return candidate, err
+	}
+}
+
+func snapshotWaitError(work, waiting context.Context, timeout time.Duration, err error) error {
+	if work.Err() != nil {
+		return work.Err()
+	}
+	if waiting.Err() == context.DeadlineExceeded {
+		return &WaitTimeoutError{Timeout: timeout}
+	}
+	if errors.Is(err, io.EOF) {
+		return ErrCompletedWithoutResult
+	}
+	return err
+}
+
+func (o *Observation) currentSnapshot(work context.Context, result Result[any]) (Result[any], error) {
 	if o.source.current == nil {
 		return result, nil
 	}

@@ -192,7 +192,10 @@ func tombstoneLocation(base string, tenant tenancy.ID, layer overlayLayer) (stri
 	if layer.branch != "" {
 		collection += LayerSeparator + layer.branch
 	}
-	if !validDatabase(base) || !validDatabase(database) || !validCollection(database, collection) {
+	if !validDatabase(base) {
+		return "", "", ErrConfiguration
+	}
+	if !validDatabase(database) || !validCollection(database, collection) {
 		return "", "", ErrConfiguration
 	}
 	return database, collection, nil
@@ -272,34 +275,9 @@ func (c *Collection[T]) removedIDs(keys []string) bson.A {
 
 // identifierFor parses a canonical key into the type of the identifier and encodes it.
 func (c *Collection[T]) identifierFor(key string) (bson.RawValue, bool) {
-	typ := c.id.codec.typeOf
-	value := reflect.New(typ)
-	switch typ.Kind() {
-	case reflect.String:
-		value.Elem().SetString(key)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		parsed, err := strconv.ParseInt(key, 10, typ.Bits())
-		if err != nil {
-			return bson.RawValue{}, false
-		}
-		value.Elem().SetInt(parsed)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		parsed, err := strconv.ParseUint(key, 10, typ.Bits())
-		if err != nil {
-			return bson.RawValue{}, false
-		}
-		value.Elem().SetUint(parsed)
-	case reflect.Float32, reflect.Float64:
-		parsed, err := strconv.ParseFloat(key, typ.Bits())
-		if err != nil {
-			return bson.RawValue{}, false
-		}
-		value.Elem().SetFloat(parsed)
-	default:
-		text, ok := value.Interface().(encoding.TextUnmarshaler)
-		if !ok || text.UnmarshalText([]byte(key)) != nil {
-			return bson.RawValue{}, false
-		}
+	value := reflect.New(c.id.codec.typeOf)
+	if !setIdentifierFromKey(value.Elem(), key) {
+		return bson.RawValue{}, false
 	}
 	var buffer bytes.Buffer
 	encoder := bson.NewEncoder(bson.NewDocumentWriter(&buffer))
@@ -313,6 +291,40 @@ func (c *Collection[T]) identifierFor(key string) (bson.RawValue, bool) {
 	}
 	id.Value = bytes.Clone(id.Value)
 	return id, true
+}
+
+func setIdentifierFromKey(value reflect.Value, key string) bool {
+	typ := value.Type()
+	switch typ.Kind() {
+	case reflect.String:
+		value.SetString(key)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		parsed, err := strconv.ParseInt(key, 10, typ.Bits())
+		if err != nil {
+			return false
+		}
+		value.SetInt(parsed)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		parsed, err := strconv.ParseUint(key, 10, typ.Bits())
+		if err != nil {
+			return false
+		}
+		value.SetUint(parsed)
+	case reflect.Float32, reflect.Float64:
+		parsed, err := strconv.ParseFloat(key, typ.Bits())
+		if err != nil {
+			return false
+		}
+		value.SetFloat(parsed)
+	default:
+		return unmarshalIdentifierText(value.Addr().Interface(), key)
+	}
+	return true
+}
+
+func unmarshalIdentifierText(pointer any, key string) bool {
+	text, ok := pointer.(encoding.TextUnmarshaler)
+	return ok && text.UnmarshalText([]byte(key)) == nil
 }
 
 // removedKeys reads the canonical keys of the instances a layer removed from the collection.

@@ -36,12 +36,12 @@ func NewConnectionOwner(ctx context.Context, anonymousEvidence string) (Connecti
 			return ConnectionOwner{}, ErrControl
 		}
 		o.subject = principal.ID()
-	} else {
-		if anonymousEvidence == "" {
-			return ConnectionOwner{}, ErrControl
-		}
-		o.anonymous = anonymousEvidence
+		return o, nil
 	}
+	if anonymousEvidence == "" {
+		return ConnectionOwner{}, ErrControl
+	}
+	o.anonymous = anonymousEvidence
 	return o, nil
 }
 
@@ -49,7 +49,10 @@ func NewConnectionOwner(ctx context.Context, anonymousEvidence string) (Connecti
 // ignore anonymous evidence. Display/role changes do not change subject ownership;
 // each new subscription still performs admission with its verified request identity.
 func (o ConnectionOwner) Equal(other ConnectionOwner) bool {
-	if o.authenticated != other.authenticated || o.principalPresent != other.principalPresent || o.tenantPresent != other.tenantPresent || o.tenant != other.tenant {
+	if o.authenticated != other.authenticated || o.principalPresent != other.principalPresent {
+		return false
+	}
+	if o.tenantPresent != other.tenantPresent || o.tenant != other.tenant {
 		return false
 	}
 	if o.authenticated {

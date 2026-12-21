@@ -42,28 +42,16 @@ func (t *collectionTransfer) prepare(result Result[any], hints collectionHints) 
 	if present {
 		result = NewResult(details, serialization.Some(data))
 	}
-	if !result.IsSuccess() || t.mode == Full || t.shape == nil || t.shape.identity == nil || !present || nilValue(data) {
+	if !t.canPrepareBaseline(result, present, data) {
 		return result, noop, noop, nil
 	}
-	candidate, err := t.shape.freeze(data)
+	candidate, err := t.freezeCandidate(data, hints)
 	if err != nil {
 		return result, noop, noop, err
 	}
-	if candidate.bytes > t.limit {
-		return result, noop, noop, ErrBaselineCapacity
-	}
-	// Retain only scalar continuity metadata; source change IDs are never retained
-	// after preparation. Hints are resolved against intercepted serialized items.
-	candidate.hints = hints
-	release := noop
-	if t.reserve != nil {
-		release, err = t.reserve(candidate.bytes)
-		if err != nil {
-			return result, noop, noop, err
-		}
-		if release == nil {
-			return result, noop, noop, ErrInvalidRegistration
-		}
+	release, err := t.reserveCandidate(candidate.bytes, noop)
+	if err != nil {
+		return result, noop, noop, err
 	}
 	prepared := false
 	defer func() {
@@ -72,13 +60,15 @@ func (t *collectionTransfer) prepare(result Result[any], hints collectionHints) 
 		}
 	}()
 	if t.mode == Legacy || t.delivered != nil {
-		details.ChangeSet = t.shape.knownChanges(t.delivered, candidate)
-		result = NewResult(details, serialization.Some(data))
-		if t.mode == Delta {
-			result = NewResult(details, serialization.Optional[any]{})
-		}
+		result = t.resultWithChanges(details, data, candidate)
 	}
 	candidate.hints.changes = nil
+	commit, discard := t.baselineTransaction(candidate, release)
+	prepared = true
+	return result, commit, discard, nil
+}
+
+func (t *collectionTransfer) baselineTransaction(candidate *collectionSnapshot, release func()) (func(), func()) {
 	// Exactly one commit or discard, serially owned by Observation.Run.
 	finished := false
 	discard := func() {
@@ -95,6 +85,52 @@ func (t *collectionTransfer) prepare(result Result[any], hints collectionHints) 
 		t.close()
 		t.delivered, t.release = candidate, release
 	}
-	prepared = true
-	return result, commit, discard, nil
+	return commit, discard
+}
+
+func (t *collectionTransfer) canPrepareBaseline(result Result[any], present bool, data any) bool {
+	if !result.IsSuccess() || t.mode == Full {
+		return false
+	}
+	if t.shape == nil || t.shape.identity == nil {
+		return false
+	}
+	return present && !nilValue(data)
+}
+
+func (t *collectionTransfer) freezeCandidate(data any, hints collectionHints) (*collectionSnapshot, error) {
+	candidate, err := t.shape.freeze(data)
+	if err != nil {
+		return nil, err
+	}
+	if candidate.bytes > t.limit {
+		return nil, ErrBaselineCapacity
+	}
+	// Retain only scalar continuity metadata; source change IDs are never retained
+	// after preparation. Hints are resolved against intercepted serialized items.
+	candidate.hints = hints
+	return candidate, nil
+}
+
+func (t *collectionTransfer) reserveCandidate(size int64, noop func()) (func(), error) {
+	if t.reserve == nil {
+		return noop, nil
+	}
+	release, err := t.reserve(size)
+	if err != nil {
+		return nil, err
+	}
+	if release == nil {
+		return nil, ErrInvalidRegistration
+	}
+	return release, nil
+}
+
+func (t *collectionTransfer) resultWithChanges(details Details, data any, candidate *collectionSnapshot) Result[any] {
+	details.ChangeSet = t.shape.knownChanges(t.delivered, candidate)
+	result := NewResult(details, serialization.Some(data))
+	if t.mode == Delta {
+		result = NewResult(details, serialization.Optional[any]{})
+	}
+	return result
 }

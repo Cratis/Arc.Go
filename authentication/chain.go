@@ -52,7 +52,7 @@ func New(handlers ...Handler) (*Chain, error) {
 // it. Other request data is not guaranteed isolated. Errors are infrastructure
 // failures, not credential rejection.
 func (c *Chain) Authenticate(ctx context.Context, request *http.Request) (Result, error) {
-	if c == nil || ctx == nil || request == nil {
+	if c.invalidRequest(ctx, request) {
 		return Result{}, ErrInvalidRequest
 	}
 	if err := ctx.Err(); err != nil {
@@ -60,27 +60,40 @@ func (c *Chain) Authenticate(ctx context.Context, request *http.Request) (Result
 	}
 	request = request.Clone(ctx)
 	for _, handler := range c.handlers {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		result, err := handler.Authenticate(ctx, request)
-		if canceled := ctx.Err(); canceled != nil {
-			return Result{}, canceled
-		}
+		result, err := authenticateHandler(ctx, request, handler)
 		if err != nil {
 			return Result{}, err
 		}
 		if principal, ok := result.Principal(); ok {
-			if c.enrichment.empty() {
-				return result, nil
-			}
-			return c.enrich(ctx, request, principal)
+			return c.finishAuthentication(ctx, request, result, principal)
 		}
 		if result.Failure() != nil {
 			return result, nil
 		}
 	}
 	return Anonymous(), nil
+}
+
+func (c *Chain) invalidRequest(ctx context.Context, request *http.Request) bool {
+	return c == nil || ctx == nil || request == nil
+}
+
+func authenticateHandler(ctx context.Context, request *http.Request, handler Handler) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	result, err := handler.Authenticate(ctx, request)
+	if canceled := ctx.Err(); canceled != nil {
+		return Result{}, canceled
+	}
+	return result, err
+}
+
+func (c *Chain) finishAuthentication(ctx context.Context, request *http.Request, result Result, principal identity.Principal) (Result, error) {
+	if c.enrichment.empty() {
+		return result, nil
+	}
+	return c.enrich(ctx, request, principal)
 }
 
 // HostPrincipal reads only trusted typed identity context metadata. It does not

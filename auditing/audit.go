@@ -31,28 +31,23 @@ const (
 	AvailabilityOverridesUsed    Action = 9107
 )
 
+var actionNames = map[Action]string{
+	RehearsalSelectionConfirmed:  "RehearsalSelectionConfirmed",
+	RehearsalSelectionRefused:    "RehearsalSelectionRefused",
+	RehearsalRevalidationRefused: "RehearsalRevalidationRefused",
+	TenantSelectionConfirmed:     "TenantSelectionConfirmed",
+	TenantSelectionRefused:       "TenantSelectionRefused",
+	TenantRevalidationRefused:    "TenantRevalidationRefused",
+	NonDefaultContextAccepted:    "NonDefaultContextAccepted",
+	AvailabilityOverridesUsed:    "AvailabilityOverridesUsed",
+}
+
 // String returns the name of the action, such as RehearsalSelectionConfirmed.
 func (a Action) String() string {
-	switch a {
-	case RehearsalSelectionConfirmed:
-		return "RehearsalSelectionConfirmed"
-	case RehearsalSelectionRefused:
-		return "RehearsalSelectionRefused"
-	case RehearsalRevalidationRefused:
-		return "RehearsalRevalidationRefused"
-	case TenantSelectionConfirmed:
-		return "TenantSelectionConfirmed"
-	case TenantSelectionRefused:
-		return "TenantSelectionRefused"
-	case TenantRevalidationRefused:
-		return "TenantRevalidationRefused"
-	case NonDefaultContextAccepted:
-		return "NonDefaultContextAccepted"
-	case AvailabilityOverridesUsed:
-		return "AvailabilityOverridesUsed"
-	default:
-		return "Action(" + strconv.Itoa(int(a)) + ")"
+	if name, ok := actionNames[a]; ok {
+		return name
 	}
+	return "Action(" + strconv.Itoa(int(a)) + ")"
 }
 
 // Record is one audited action. An empty field is absent.

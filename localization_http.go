@@ -19,18 +19,30 @@ const uiLanguageHint = "_cratisUiCulture"
 const cultureCookie = ".AspNetCore.Culture"
 
 func (l *requestLocalization) selectLanguage(r *http.Request, maxQueryBytes int, stream bool) string {
-	var query url.Values
-	if (stream || slices.Contains(l.providers, QueryString)) && len(r.URL.RawQuery) <= maxQueryBytes {
-		values, err := url.ParseQuery(r.URL.RawQuery)
-		if err == nil {
-			query = values
-		}
-	}
+	query := l.localizationQuery(r, maxQueryBytes, stream)
 	if stream {
 		if match := l.policy.Match(singleQueryValue(query, uiLanguageHint)); match != "" {
 			return match
 		}
 	}
+	return l.selectProviderLanguage(r, query)
+}
+
+func (l *requestLocalization) localizationQuery(r *http.Request, maxQueryBytes int, stream bool) url.Values {
+	if !stream && !slices.Contains(l.providers, QueryString) {
+		return nil
+	}
+	if len(r.URL.RawQuery) > maxQueryBytes {
+		return nil
+	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil
+	}
+	return values
+}
+
+func (l *requestLocalization) selectProviderLanguage(r *http.Request, query url.Values) string {
 	fallback := l.policy.Default
 	for _, provider := range l.providers {
 		var match string
@@ -53,30 +65,21 @@ func singleQueryValue(query url.Values, key string) string {
 	var value string
 	found := false
 	for name, values := range query {
-		if strings.EqualFold(name, key) {
-			if found || len(values) != 1 {
-				return ""
-			}
-			value, found = values[0], true
+		if !strings.EqualFold(name, key) {
+			continue
 		}
+		if found || len(values) != 1 {
+			return ""
+		}
+		value, found = values[0], true
 	}
 	return value
 }
 
 func readCultureCookie(lines []string) string {
-	var value string
-	found := false
-	for _, line := range lines {
-		for part := range strings.FieldsFuncSeq(line, func(r rune) bool { return r == ';' || r == ',' }) {
-			name, raw, ok := strings.Cut(part, "=")
-			if !ok || !strings.EqualFold(strings.TrimSpace(name), cultureCookie) {
-				continue
-			}
-			if found {
-				return ""
-			}
-			value, found = strings.TrimSpace(raw), true
-		}
+	value, ok := cultureCookieValue(lines)
+	if !ok {
+		return ""
 	}
 	if unquoted, ok := strings.CutPrefix(value, `"`); ok {
 		var closed bool
@@ -89,10 +92,38 @@ func readCultureCookie(lines []string) string {
 	if err != nil {
 		return ""
 	}
+	return parseCultureCookie(value)
+}
+
+func cultureCookieValue(lines []string) (string, bool) {
+	var value string
+	found := false
+	for _, line := range lines {
+		for part := range strings.FieldsFuncSeq(line, func(r rune) bool { return r == ';' || r == ',' }) {
+			name, raw, ok := strings.Cut(part, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), cultureCookie) {
+				continue
+			}
+			if found {
+				return "", false
+			}
+			value, found = strings.TrimSpace(raw), true
+		}
+	}
+	return value, found
+}
+
+func parseCultureCookie(value string) string {
 	culture, ui, separated := strings.Cut(value, "|")
+	if !separated {
+		return ""
+	}
 	culture, hasCulture := strings.CutPrefix(culture, "c=")
+	if !hasCulture || strings.ContainsAny(culture, `="`) {
+		return ""
+	}
 	ui, hasUI := strings.CutPrefix(ui, "uic=")
-	if !separated || !hasCulture || !hasUI || strings.ContainsAny(culture, `="`) || strings.ContainsAny(ui, `|="`) {
+	if !hasUI || strings.ContainsAny(ui, `|="`) {
 		return ""
 	}
 	if ui != "" {
@@ -113,7 +144,7 @@ func (a *Application) localizationHandshake(r *http.Request) bool {
 }
 
 func localizationHandshakeRequested(r *http.Request) bool {
-	if r.Method != http.MethodGet || strings.EqualFold(r.URL.Path, hubSSEPath+"/subscribe") || strings.EqualFold(r.URL.Path, hubSSEPath+"/unsubscribe") {
+	if r.Method != http.MethodGet || isHubSSESubscriptionPath(r.URL.Path) {
 		return false
 	}
 	if strings.EqualFold(r.URL.Path, hubSSEPath) || websockettransport.IsUpgrade(r) {
@@ -121,16 +152,25 @@ func localizationHandshakeRequested(r *http.Request) bool {
 	}
 	for _, line := range headerValues(r.Header, "Accept") {
 		for item := range strings.SplitSeq(line, ",") {
-			media, params, err := mime.ParseMediaType(item)
-			if err != nil || media != "text/event-stream" {
-				continue
-			}
-			if quality, ok := params["q"]; !ok || localization.Quality("q="+quality) > 0 {
+			if acceptsEventStreamMediaType(item) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func isHubSSESubscriptionPath(path string) bool {
+	return strings.EqualFold(path, hubSSEPath+"/subscribe") || strings.EqualFold(path, hubSSEPath+"/unsubscribe")
+}
+
+func acceptsEventStreamMediaType(item string) bool {
+	media, params, err := mime.ParseMediaType(item)
+	if err != nil || media != "text/event-stream" {
+		return false
+	}
+	quality, ok := params["q"]
+	return !ok || localization.Quality("q="+quality) > 0
 }
 
 func (l *requestLocalization) applyHeaders(w http.ResponseWriter, tag string) {

@@ -19,17 +19,9 @@ type Greet struct {
 func (c Greet) Handle(context.Context) (string, error) { return "Hello, " + c.Name, nil }
 func ExampleHandle() {
 	var registry commands.Registry
-	if err := commands.Register(&registry, commands.Handle(Greet.Handle)); err != nil {
-		panic(err)
-	}
-	pipeline, err := registry.Build(commands.PipelineOptions{})
-	if err != nil {
-		panic(err)
-	}
-	result, err := commands.Execute[string](context.Background(), pipeline, Greet{Name: "Ada"})
-	if err != nil {
-		panic(err)
-	}
+	requireCommandExampleSuccess(commands.Register(&registry, commands.Handle(Greet.Handle)))
+	pipeline := mustCommandExampleValue(registry.Build(commands.PipelineOptions{}))
+	result := mustCommandExampleValue(commands.Execute[string](context.Background(), pipeline, Greet{Name: "Ada"}))
 	response, present := result.Response()
 	fmt.Println(result.IsSuccess(), present, response)
 	// Output: true true Hello, Ada
@@ -40,17 +32,9 @@ type ClearLocalCache struct{}
 func (ClearLocalCache) Handle(context.Context) error { return nil }
 func ExampleRegister() {
 	var registry commands.Registry
-	if err := commands.Register[ClearLocalCache](&registry); err != nil {
-		panic(err)
-	}
-	pipeline, err := registry.Build(commands.PipelineOptions{})
-	if err != nil {
-		panic(err)
-	}
-	result, err := pipeline.Execute(context.Background(), ClearLocalCache{})
-	if err != nil {
-		panic(err)
-	}
+	requireCommandExampleSuccess(commands.Register[ClearLocalCache](&registry))
+	pipeline := mustCommandExampleValue(registry.Build(commands.PipelineOptions{}))
+	result := mustCommandExampleValue(pipeline.Execute(context.Background(), ClearLocalCache{}))
 	_, present := result.Response()
 	fmt.Println(result.IsSuccess(), present)
 	// Output: true false
@@ -71,17 +55,9 @@ func (c Calculate) Handle(_ context.Context, service Multiplier) (int, error) {
 func ExampleHandle_dependencies() {
 	service := multiplier(2)
 	var registry commands.Registry
-	if err := commands.Register(&registry, commands.Handle(func(c Calculate, ctx context.Context) (int, error) { return c.Handle(ctx, service) })); err != nil {
-		panic(err)
-	}
-	pipeline, err := registry.Build(commands.PipelineOptions{})
-	if err != nil {
-		panic(err)
-	}
-	result, err := commands.Execute[int](context.Background(), pipeline, Calculate{Number: 21})
-	if err != nil {
-		panic(err)
-	}
+	requireCommandExampleSuccess(commands.Register(&registry, commands.Handle(func(c Calculate, ctx context.Context) (int, error) { return c.Handle(ctx, service) })))
+	pipeline := mustCommandExampleValue(registry.Build(commands.PipelineOptions{}))
+	result := mustCommandExampleValue(commands.Execute[int](context.Background(), pipeline, Calculate{Number: 21}))
 	response, _ := result.Response()
 	fmt.Println(response)
 	// Output: 42
@@ -124,17 +100,9 @@ func (c Double) Provide(context.Context) (int, error)           { return c.Numbe
 func (Double) Handle(_ context.Context, value int) (int, error) { return value, nil }
 func ExampleWithProvide() {
 	var registry commands.Registry
-	if err := commands.Register(&registry, commands.WithProvide(Double.Provide, Double.Handle)); err != nil {
-		panic(err)
-	}
-	pipeline, err := registry.Build(commands.PipelineOptions{})
-	if err != nil {
-		panic(err)
-	}
-	result, err := commands.Execute[int](context.Background(), pipeline, Double{Number: 21})
-	if err != nil {
-		panic(err)
-	}
+	requireCommandExampleSuccess(commands.Register(&registry, commands.WithProvide(Double.Provide, Double.Handle)))
+	pipeline := mustCommandExampleValue(registry.Build(commands.PipelineOptions{}))
+	result := mustCommandExampleValue(commands.Execute[int](context.Background(), pipeline, Double{Number: 21}))
 	response, _ := result.Response()
 	fmt.Println(response)
 	// Output: 42
@@ -209,4 +177,15 @@ func ExampleRespond() {
 	response, _ := result.Response()
 	fmt.Println(response, recorder.Events[0].Name)
 	// Output: receipt Book
+}
+
+func requireCommandExampleSuccess(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func mustCommandExampleValue[T any](value T, err error) T {
+	requireCommandExampleSuccess(err)
+	return value
 }

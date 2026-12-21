@@ -54,16 +54,21 @@ func TestResourceTypesAndInvalidScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, open := range []execution.OpenResources{nil, func(context.Context) (execution.Resources, error) { return nil, nil }} {
-		empty, err := execution.OpenScope(ctx, open)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if empty.Resources() != nil {
-			t.Fatal("nonempty")
-		}
-		if err := empty.Close(ctx); err != nil {
-			t.Fatal(err)
-		}
+		assertEmptyResourceScope(t, ctx, open)
+	}
+}
+
+func assertEmptyResourceScope(t *testing.T, ctx context.Context, open execution.OpenResources) {
+	t.Helper()
+	empty, err := execution.OpenScope(ctx, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Resources() != nil {
+		t.Fatal("nonempty")
+	}
+	if err := empty.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -80,7 +85,8 @@ func TestOpenFailureJoinsCleanupAndCancellation(t *testing.T) {
 		return closeErr
 	}}
 	scope, err := execution.OpenScope(ctx, func(context.Context) (execution.Resources, error) { cancel(); return h, openErr })
-	if scope != nil || !errors.Is(err, openErr) || !errors.Is(err, closeErr) || !errors.Is(err, context.Canceled) {
+	switch {
+	case scope != nil, !errors.Is(err, openErr), !errors.Is(err, closeErr), !errors.Is(err, context.Canceled):
 		t.Fatalf("scope/error = %v, %v", scope, err)
 	}
 	if h.closes.Load() != 1 {
@@ -103,7 +109,8 @@ func TestOpeningRechecksCapturedSecurityBeforePublishing(t *testing.T) {
 		ctx.current = identity.WithPrincipal(base, identity.Principal{})
 		return h, nil
 	})
-	if scope != nil || !errors.Is(err, execution.ErrIdentityChanged) || h.closes.Load() != 1 {
+	switch {
+	case scope != nil, !errors.Is(err, execution.ErrIdentityChanged), h.closes.Load() != 1:
 		t.Fatalf("scope/error/closes = %v/%v/%d", scope, err, h.closes.Load())
 	}
 }

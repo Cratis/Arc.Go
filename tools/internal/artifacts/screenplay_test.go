@@ -75,19 +75,13 @@ func TestScreenplayExportsPinnedDocumentAndPreservesInput(t *testing.T) {
 	if !bytes.Equal(before, screenplaySnapshot(t, graph)) {
 		t.Fatal("export changed input")
 	}
-	if len(result.Diagnostics) != 5 {
-		t.Fatalf("omission diagnostics = %v", result.Diagnostics)
-	}
-	for _, diagnostic := range result.Diagnostics {
-		if !bytes.Contains(result.Document, []byte("// "+diagnostic+"\n")) {
-			t.Fatalf("document silently omitted diagnostic %q", diagnostic)
-		}
-	}
+	assertScreenplayExportDiagnostics(t, result)
 	// Returned data is caller-owned, not shared with another export or graph.
 	result.Document[0] = '!'
 	result.Diagnostics[0] = "changed"
 	again, err := exportScreenplayMetadata(graph)
-	if err != nil || !bytes.Equal(again.Document, golden) || !bytes.Equal(before, screenplaySnapshot(t, graph)) {
+	switch {
+	case err != nil, !bytes.Equal(again.Document, golden), !bytes.Equal(before, screenplaySnapshot(t, graph)):
 		t.Fatal("caller mutation escaped its result", err)
 	}
 }
@@ -135,7 +129,8 @@ func TestScreenplayRejectsAmbiguousOrUnrepresentableInputWithoutMutation(t *test
 			tc.change(graph)
 			before := screenplaySnapshot(t, graph)
 			result, err := exportScreenplayMetadata(graph)
-			if err == nil || !strings.Contains(err.Error(), tc.want) || len(result.Document) != 0 {
+			switch {
+			case err == nil, !strings.Contains(err.Error(), tc.want), len(result.Document) != 0:
 				t.Fatalf("result = %+v, error = %v; want %q without bytes", result, err, tc.want)
 			}
 			if !bytes.Equal(before, screenplaySnapshot(t, graph)) {
@@ -147,13 +142,7 @@ func TestScreenplayRejectsAmbiguousOrUnrepresentableInputWithoutMutation(t *test
 
 func TestScreenplayReorderedPackagesProduceIdenticalBytes(t *testing.T) {
 	dir := consumer(t)
-	for _, pkg := range []string{"commands", "queries"} {
-		source, err := os.ReadFile(filepath.Join("testdata", "screenplay", pkg+".go.txt"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(t, filepath.Join(dir, pkg, "model.go"), string(source))
-	}
+	writeScreenplayReorderedFixtures(t, dir)
 	analyses := graphPackages(t, dir, "./commands", "./queries")
 	if len(analyses) != 2 {
 		t.Fatal("fixture must contribute two packages")
@@ -177,7 +166,8 @@ func TestScreenplayReorderedPackagesProduceIdenticalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(first.Document, second.Document) || !reflect.DeepEqual(first.Diagnostics, second.Diagnostics) {
+	switch {
+	case !bytes.Equal(first.Document, second.Document), !reflect.DeepEqual(first.Diagnostics, second.Diagnostics):
 		t.Fatal("package enumeration changed export")
 	}
 	if !bytes.Equal(before, screenplaySnapshot(t, firstGraph)) {
@@ -200,5 +190,28 @@ func TestScreenplayOmissionsIdentifyAffectedArtifacts(t *testing.T) {
 		if !strings.Contains(string(result.Document), want) {
 			t.Fatalf("missing omission diagnostic %q", want)
 		}
+	}
+}
+
+func assertScreenplayExportDiagnostics(t *testing.T, result screenplayMetadata) {
+	t.Helper()
+	if len(result.Diagnostics) != 5 {
+		t.Fatalf("omission diagnostics = %v", result.Diagnostics)
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if !bytes.Contains(result.Document, []byte("// "+diagnostic+"\n")) {
+			t.Fatalf("document silently omitted diagnostic %q", diagnostic)
+		}
+	}
+}
+
+func writeScreenplayReorderedFixtures(t *testing.T, dir string) {
+	t.Helper()
+	for _, pkg := range []string{"commands", "queries"} {
+		source, err := os.ReadFile(filepath.Join("testdata", "screenplay", pkg+".go.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, filepath.Join(dir, pkg, "model.go"), string(source))
 	}
 }

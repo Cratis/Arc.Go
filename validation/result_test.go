@@ -20,7 +20,10 @@ func TestNilStateOmittedAndOpenReasonsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), `"state"`) || strings.Contains(string(data), `"reasonDetail"`) || strings.Contains(string(data), `"messageArguments"`) {
+	switch {
+	case strings.Contains(string(data), `"state"`),
+		strings.Contains(string(data), `"reasonDetail"`),
+		strings.Contains(string(data), `"messageArguments"`):
 		t.Fatalf("nil properties emitted: %s", data)
 	}
 	var decoded validation.Result

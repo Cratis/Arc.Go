@@ -28,31 +28,18 @@ func TestRenderBeforeSequentialPerItemInterception(t *testing.T) {
 			return queries.RendererResult[[]Item]{Data: items, TotalItems: 22}, nil
 		}), nil
 	}))
-	for _, name := range []string{"mask", "decorate"} {
-		mustRegister(t, queries.RegisterReadModelInterceptor(&r, name, func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[Item], error) {
-			events = append(events, name+" factory")
-			return queries.InterceptorFunc[Item](func(ctx context.Context, item Item) (Item, error) {
-				c, ok := queries.ContextFrom(ctx)
-				if !ok || c.TotalItems() != 22 {
-					t.Fatal("render total not installed")
-				}
-				events = append(events, name+string(rune('0'+item.ID)))
-				if name == "mask" {
-					item.Name = "safe"
-				} else {
-					item.Name += "!"
-				}
-				return item, nil
-			}), nil
-		}))
-	}
+	registerOrderedMaskingInterceptors(t, &r, &events)
 	p := build(t, &r, queries.PipelineOptions{})
 	result, err := queries.Perform[[]Item](context.Background(), p, "Item.All", queries.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	data, _ := result.Data()
-	if data[0].Name != "safe!" || data[1].Name != "safe!" || items[0].Name != "secret" || !reflect.DeepEqual(events, []string{"perform", "renderer factory", "render", "mask factory", "decorate factory", "mask1", "decorate1", "mask2", "decorate2"}) {
+	switch {
+	case data[0].Name != "safe!",
+		data[1].Name != "safe!",
+		items[0].Name != "secret",
+		!reflect.DeepEqual(events, []string{"perform", "renderer factory", "render", "mask factory", "decorate factory", "mask1", "decorate1", "mask2", "decorate2"}):
 		t.Fatalf("data=%+v events=%v", data, events)
 	}
 }
@@ -78,7 +65,14 @@ func TestReadyNullSkipsSingleInterceptionAndPointerValueTypesAreExact(t *testing
 	p := build(t, &r, queries.PipelineOptions{})
 	result, err := queries.Perform[*Item](context.Background(), p, "Item.Null", queries.Request{})
 	data, present := result.Data()
-	if err != nil || !result.IsSuccess() || !result.IsReady() || !present || data != nil || pointerCalls != 0 || valueCalls != 0 {
+	switch {
+	case err != nil,
+		!result.IsSuccess(),
+		!result.IsReady(),
+		!present,
+		data != nil,
+		pointerCalls != 0,
+		valueCalls != 0:
 		t.Fatalf("ready-null=%+v, %v", result.Details(), err)
 	}
 	list, err := queries.Perform[[]*Item](context.Background(), p, "Item.Pointer", queries.Request{})
@@ -86,7 +80,11 @@ func TestReadyNullSkipsSingleInterceptionAndPointerValueTypesAreExact(t *testing
 		t.Fatal(err)
 	}
 	items, _ := list.Data()
-	if items[0] != nil || items[1].Name != "safe" || pointerCalls != 1 || valueCalls != 0 {
+	switch {
+	case items[0] != nil,
+		items[1].Name != "safe",
+		pointerCalls != 1,
+		valueCalls != 0:
 		t.Fatal("pointer interception not exact")
 	}
 }
@@ -109,5 +107,27 @@ func TestInterceptorFailureRetractsAllData(t *testing.T) {
 	}
 	if _, present := result.Data(); present {
 		t.Fatal("partially intercepted data published")
+	}
+}
+
+func registerOrderedMaskingInterceptors(t *testing.T, r *queries.Registry, events *[]string) {
+	t.Helper()
+	for _, name := range []string{"mask", "decorate"} {
+		mustRegister(t, queries.RegisterReadModelInterceptor(r, name, func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[Item], error) {
+			*events = append(*events, name+" factory")
+			return queries.InterceptorFunc[Item](func(ctx context.Context, item Item) (Item, error) {
+				c, ok := queries.ContextFrom(ctx)
+				if !ok || c.TotalItems() != 22 {
+					t.Fatal("render total not installed")
+				}
+				*events = append(*events, name+string(rune('0'+item.ID)))
+				if name == "mask" {
+					item.Name = "safe"
+				} else {
+					item.Name += "!"
+				}
+				return item, nil
+			}), nil
+		}))
 	}
 }

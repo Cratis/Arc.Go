@@ -27,16 +27,9 @@ func TestBuildChecksSeeExactLateRegistrationsAndRetry(t *testing.T) {
 		}
 		return nil
 	}))
-	if pipeline, err := registry.Build(commands.PipelineOptions{}); pipeline != nil || err != missing {
-		t.Fatalf("Build = %v, %v; want nil, original check error", pipeline, err)
-	}
+	assertBuildChecksInitialFailure(t, &registry, missing)
 	must(t, commands.Register[*PointerCommand](&registry))
-	if retained.ContainsCommandType(reflect.TypeFor[*PointerCommand]()) {
-		t.Fatal("retained snapshot changed after registration")
-	}
-	if !registry.ContainsCommandType(reflect.TypeFor[*PointerCommand]()) || registry.ContainsCommandType(reflect.TypeFor[PointerCommand]()) || registry.ContainsCommandType(nil) {
-		t.Fatal("registry membership is not exact")
-	}
+	assertBuildChecksLateRegistration(t, &registry, retained)
 	build(t, &registry, commands.PipelineOptions{})
 	if calls != 2 || !retained.ContainsCommandType(reflect.TypeFor[*PointerCommand]()) {
 		t.Fatalf("calls = %d, final snapshot = %v", calls, retained)
@@ -46,15 +39,26 @@ func TestBuildChecksSeeExactLateRegistrationsAndRetry(t *testing.T) {
 	}
 }
 
+func assertBuildChecksInitialFailure(t *testing.T, registry *commands.Registry, missing error) {
+	t.Helper()
+	if pipeline, err := registry.Build(commands.PipelineOptions{}); pipeline != nil || err != missing {
+		t.Fatalf("Build = %v, %v; want nil, original check error", pipeline, err)
+	}
+}
+
+func assertBuildChecksLateRegistration(t *testing.T, registry *commands.Registry, retained commands.BuildView) {
+	t.Helper()
+	if retained.ContainsCommandType(reflect.TypeFor[*PointerCommand]()) {
+		t.Fatal("retained snapshot changed after registration")
+	}
+	switch {
+	case !registry.ContainsCommandType(reflect.TypeFor[*PointerCommand]()), registry.ContainsCommandType(reflect.TypeFor[PointerCommand]()), registry.ContainsCommandType(nil):
+		t.Fatal("registry membership is not exact")
+	}
+}
+
 func TestBuildCheckOrderingAndEmptyMembership(t *testing.T) {
-	var nilRegistry *commands.Registry
-	var empty commands.BuildView
-	if nilRegistry.ContainsCommandType(reflect.TypeFor[Clear]()) || empty.ContainsCommandType(reflect.TypeFor[Clear]()) {
-		t.Fatal("empty membership returned true")
-	}
-	if err := nilRegistry.AddBuildCheck(func(commands.BuildView) error { return nil }); !errors.Is(err, commands.ErrInvalidRegistration) {
-		t.Fatal(err)
-	}
+	assertBuildChecksEmptyRegistry(t)
 	var registry commands.Registry
 	if err := registry.AddBuildCheck(nil); !errors.Is(err, commands.ErrInvalidRegistration) {
 		t.Fatal(err)
@@ -75,5 +79,17 @@ func TestBuildCheckOrderingAndEmptyMembership(t *testing.T) {
 	}
 	if !reflect.DeepEqual(order, []int{0, 1}) {
 		t.Fatalf("check order = %v", order)
+	}
+}
+
+func assertBuildChecksEmptyRegistry(t *testing.T) {
+	t.Helper()
+	var nilRegistry *commands.Registry
+	var empty commands.BuildView
+	if nilRegistry.ContainsCommandType(reflect.TypeFor[Clear]()) || empty.ContainsCommandType(reflect.TypeFor[Clear]()) {
+		t.Fatal("empty membership returned true")
+	}
+	if err := nilRegistry.AddBuildCheck(func(commands.BuildView) error { return nil }); !errors.Is(err, commands.ErrInvalidRegistration) {
+		t.Fatal(err)
 	}
 }

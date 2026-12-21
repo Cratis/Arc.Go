@@ -27,10 +27,22 @@ func TestModelMetadataDefaultsAndDeclarationTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if model.Kind != metadata.CommandModel || model.Type.Identity() != "Shop.Items.Add" || model.Path != "/items/add" || !model.ExcludeFromDiscovery || model.KeyMember != "id" || model.BlockOnValidationSeverity == nil || *model.BlockOnValidationSeverity != validation.Warning {
+	switch {
+	case model.Kind != metadata.CommandModel, model.Type.Identity() != "Shop.Items.Add", model.Path != "/items/add", !model.ExcludeFromDiscovery, model.KeyMember != "id", model.BlockOnValidationSeverity == nil, *model.BlockOnValidationSeverity != validation.Warning:
 		t.Fatalf("model = %+v", model)
 	}
-	if len(model.Authorization.Requirements) != 2 || !reflect.DeepEqual(model.Authorization.Requirements[0].Roles, []string{"Editor", "Admin"}) || model.Authorization.Requirements[0].Policy != "CanWrite" {
+	checkDeclaredCommandAuthorization(t, model)
+	plain, err := metadata.InspectModel(reflect.TypeFor[*plainReadModel](), "Shop")
+	switch {
+	case err != nil, plain.Type.Identity() != "Shop.plainReadModel", plain.IdentityMember != "id", plain.Authorization != nil:
+		t.Fatalf("plain = %+v %v", plain, err)
+	}
+}
+
+func checkDeclaredCommandAuthorization(t *testing.T, model metadata.Model) {
+	t.Helper()
+	switch {
+	case len(model.Authorization.Requirements) != 2, !reflect.DeepEqual(model.Authorization.Requirements[0].Roles, []string{"Editor", "Admin"}), model.Authorization.Requirements[0].Policy != "CanWrite":
 		t.Fatal(model.Authorization)
 	}
 	model.Authorization.Requirements[0].Roles[0] = "mutated"
@@ -40,10 +52,6 @@ func TestModelMetadataDefaultsAndDeclarationTags(t *testing.T) {
 	}
 	if fresh.Authorization.Requirements[0].Roles[0] != "Editor" {
 		t.Fatal("shared metadata")
-	}
-	plain, err := metadata.InspectModel(reflect.TypeFor[*plainReadModel](), "Shop")
-	if err != nil || plain.Type.Identity() != "Shop.plainReadModel" || plain.IdentityMember != "id" || plain.Authorization != nil {
-		t.Fatalf("plain = %+v %v", plain, err)
 	}
 }
 
@@ -92,11 +100,13 @@ func TestExplicitAndAnonymousModelDeclarations(t *testing.T) {
 		_ struct{} `json:"-" authorize:""`
 	}
 	model, err := metadata.InspectModel(reflect.TypeFor[anonymous](), "")
-	if err != nil || model.Authorization == nil || !model.Authorization.AllowAnonymous {
+	switch {
+	case err != nil, model.Authorization == nil, !model.Authorization.AllowAnonymous:
 		t.Fatal(model, err)
 	}
 	model, err = metadata.InspectModel(reflect.TypeFor[authenticated](), "")
-	if err != nil || model.Authorization == nil || model.Authorization.AllowAnonymous {
+	switch {
+	case err != nil, model.Authorization == nil, model.Authorization.AllowAnonymous:
 		t.Fatal(model, err)
 	}
 	model.Authorization = &metadata.Authorization{AllowAnonymous: true, Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"Admin"}}}}
@@ -106,18 +116,25 @@ func TestExplicitAndAnonymousModelDeclarations(t *testing.T) {
 }
 
 func TestQueryTagEscapingAndInvalidCombinations(t *testing.T) {
-	tags, err := metadata.ParseQueryTags(`default=a\,b\=c\\d`)
-	if err != nil || !tags.HasDefault || tags.Default != `a,b=c\d` {
-		t.Fatal(tags, err)
+	type queryTagCase struct {
+		text    string
+		invalid func(metadata.QueryTags) bool
 	}
-	tags, err = metadata.ParseQueryTags("required,preservePresence")
-	if err != nil || !tags.Required || !tags.PreservePresence {
-		t.Fatal(tags, err)
+	for _, tc := range []queryTagCase{
+		{`default=a\,b\=c\\d`, func(tags metadata.QueryTags) bool { return !tags.HasDefault || tags.Default != `a,b=c\d` }},
+		{"required,preservePresence", func(tags metadata.QueryTags) bool { return !tags.Required || !tags.PreservePresence }},
+		{"preservePresence,default=1", func(tags metadata.QueryTags) bool { return !tags.HasDefault || !tags.PreservePresence }},
+	} {
+		tags, err := metadata.ParseQueryTags(tc.text)
+		if err != nil || tc.invalid(tags) {
+			t.Fatal(tags, err)
+		}
 	}
-	tags, err = metadata.ParseQueryTags("preservePresence,default=1")
-	if err != nil || !tags.HasDefault || !tags.PreservePresence {
-		t.Fatal(tags, err)
-	}
+	checkInvalidQueryTagCombinations(t)
+}
+
+func checkInvalidQueryTagCombinations(t *testing.T) {
+	t.Helper()
 	for _, text := range []string{"required,default=1", "default", "required=false", "preservepresence", "default=1,default=2", `default=\z`, "required,"} {
 		if _, err := metadata.ParseQueryTags(text); !errors.Is(err, metadata.ErrInvalidModel) {
 			t.Fatalf("%q = %v", text, err)
@@ -143,6 +160,11 @@ func TestExplicitQueryMethodsRetainRouteAlgorithm(t *testing.T) {
 			t.Fatal(endpoints)
 		}
 	}
+	checkDisabledQueryMethodIsRefused(t)
+}
+
+func checkDisabledQueryMethodIsRefused(t *testing.T) {
+	t.Helper()
 	catalog := metadata.Catalog{Version: metadata.Version, Queries: []metadata.Query{{ReadModel: metadata.TypeName{Name: "Item"}, Name: "All", HTTPMethod: metadata.QueryHTTPQuery}}}
 	if _, err := metadata.Resolve(catalog, metadata.Options{}); err == nil {
 		t.Fatal("disabled QUERY silently accepted")
@@ -155,8 +177,12 @@ func FuzzQueryTags(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, input string) {
 		tags, err := metadata.ParseQueryTags(input)
-		if err == nil && tags.HasDefault && tags.Required {
+		if err == nil && queryTagsConflict(tags) {
 			t.Fatal("contradictory query tags")
 		}
 	})
+}
+
+func queryTagsConflict(tags metadata.QueryTags) bool {
+	return tags.HasDefault && tags.Required
 }

@@ -80,18 +80,20 @@ func literal(t *testing.T, text string) []byte {
 	return data
 }
 
+type independentBSONFixture struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Hex   string `json:"hex"`
+	JSON  string `json:"json"`
+	Write bool   `json:"write"`
+}
+
 func TestIndependentFixtures(t *testing.T) {
 	data, err := os.ReadFile("testdata/bson/fixtures.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fixtures []struct {
-		Name  string `json:"name"`
-		Kind  string `json:"kind"`
-		Hex   string `json:"hex"`
-		JSON  string `json:"json"`
-		Write bool   `json:"write"`
-	}
+	var fixtures []independentBSONFixture
 	if err := json.Unmarshal(data, &fixtures); err != nil {
 		t.Fatal(err)
 	}
@@ -108,46 +110,19 @@ func TestIndependentFixtures(t *testing.T) {
 	}
 	for _, f := range fixtures {
 		t.Run(f.Name, func(t *testing.T) {
-			typeOf := types[f.Kind]
-			if typeOf == nil {
-				t.Fatalf("unknown fixture kind %q", f.Kind)
-			}
-			r, err := mongodb.NewRegistry(typeOf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := reflect.New(typeOf)
-			if err := json.Unmarshal([]byte(`{"v":`+f.JSON+`}`), want.Interface()); err != nil {
-				t.Fatal(err)
-			}
-			got := reflect.New(typeOf)
-			wire := literal(t, f.Hex)
-			if err := decode(r, wire, got.Interface()); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got.Interface(), want.Interface()) {
-				t.Fatalf("got %v, want %v", got, want)
-			}
-			if f.Write {
-				written, err := encode(r, want.Elem().Interface())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(written, wire) {
-					t.Fatalf("write = %x, want %x", written, wire)
-				}
-			}
+			checkIndependentBSONFixture(t, f, types[f.Kind])
 		})
 	}
 }
 
 func TestCheckedNumbers(t *testing.T) {
-	for _, tc := range []struct {
+	type checkedBSONNumberCase struct {
 		name   string
 		input  any
 		target any
 		ok     bool
-	}{
+	}
+	for _, tc := range []checkedBSONNumberCase{
 		{"int32-to-int8", int32(127), valueBox[int8]{}, true},
 		{"int8-overflow", int32(128), valueBox[int8]{}, false},
 		{"negative-unsigned", int64(-1), valueBox[uint64]{}, false},
@@ -182,23 +157,7 @@ func TestCheckedNumbers(t *testing.T) {
 			}
 		})
 	}
-	decimal, err := bson.ParseDecimal128("18446744073709551615")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := bson.Marshal(bson.D{{Key: "v", Value: decimal}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var value valueBox[uint64]
-	r := registryFor(t, value)
-	if err := decode(r, wire, &value); err != nil || value.Value != math.MaxUint64 {
-		t.Fatalf("value %v, error %v", value, err)
-	}
-	written, err := encode(r, value)
-	if err != nil || !bytes.Equal(wire, written) {
-		t.Fatalf("Decimal128 write %x, error %v", written, err)
-	}
+	assertBSONDecimal128RoundTrip(t)
 }
 
 func TestInvalidValuesLeaveDestinationUnchanged(t *testing.T) {
@@ -218,39 +177,7 @@ func TestInvalidValuesLeaveDestinationUnchanged(t *testing.T) {
 			}
 		})
 	}
-	type model struct {
-		ID    int32   `json:"id" bson:"_id"`
-		Items []int32 `json:"items"`
-		Other *int32  `json:"other"`
-	}
-	other := int32(8)
-	value := model{ID: 7, Items: []int32{9}, Other: &other}
-	before := model{ID: 7, Items: []int32{9}, Other: &other}
-	r := registryFor(t, value)
-	wire, err := bson.Marshal(bson.D{{Key: "_id", Value: int32(1)}, {Key: "items", Value: bson.A{int32(2), "bad"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := decode(r, wire, &value); !errors.Is(err, mongodb.ErrValue) {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(value, before) || other != 8 {
-		t.Fatal("nested destination changed")
-	}
-	for _, document := range []bson.D{
-		{}, {{Key: "_id", Value: nil}}, {{Key: "_id", Value: int32(1)}, {Key: "_id", Value: int32(2)}},
-	} {
-		wire, err := bson.Marshal(document)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := decode(r, wire, &value); !errors.Is(err, mongodb.ErrValue) {
-			t.Fatalf("identity rejection = %v", err)
-		}
-		if !reflect.DeepEqual(value, before) {
-			t.Fatal("identity failure changed destination")
-		}
-	}
+	assertInvalidBSONModelIsUnchanged(t)
 }
 
 func TestLegacyConceptShapeIsStrict(t *testing.T) {
@@ -273,10 +200,11 @@ func TestLegacyConceptShapeIsStrict(t *testing.T) {
 
 func TestUUIDRepresentations(t *testing.T) {
 	r := registryFor(t, valueBox[concepts.UUID]{})
-	for _, tc := range []struct {
+	type bsonUUIDCase struct {
 		input any
 		ok    bool
-	}{
+	}
+	for _, tc := range []bsonUUIDCase{
 		{"00112233-4455-6677-8899-AABBCCDDEEFF", true},
 		{bson.Binary{Subtype: 3, Data: make([]byte, 16)}, false},
 		{bson.Binary{Subtype: 4, Data: make([]byte, 15)}, false},
@@ -311,35 +239,8 @@ func TestTemporalPrecisionAndPointers(t *testing.T) {
 	if !bytes.Equal(wire, literal(t, "10000000097600952cb3020000000000")) {
 		t.Fatalf("clock = %x", wire)
 	}
-	timestamp := time.Date(1969, 12, 31, 23, 59, 59, 999999999, time.UTC).In(time.FixedZone("offset", 3600))
-	v := valueBox[time.Time]{Value: timestamp}
-	r = registryFor(t, v)
-	wire, err = encode(r, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got valueBox[time.Time]
-	if err := decode(r, wire, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Value.Location() != time.UTC || !got.Value.Equal(time.UnixMilli(-1)) {
-		t.Fatal(got)
-	}
-	type nullable struct {
-		V *[]int32 `json:"v"`
-	}
-	r = registryFor(t, nullable{})
-	for _, text := range []string{"0500000000", "080000000a760000"} {
-		slice := []int32{7}
-		got := nullable{V: &slice}
-		if err := decode(r, literal(t, text), &got); err != nil || got.V != nil {
-			t.Fatalf("value %v, error %v", got, err)
-		}
-	}
-	var empty nullable
-	if err := decode(r, literal(t, "0d000000047600050000000000"), &empty); err != nil || empty.V == nil || *empty.V == nil {
-		t.Fatalf("value %v, error %v", empty, err)
-	}
+	assertBSONTimestampPrecision(t)
+	assertBSONNullablePointers(t)
 }
 
 func TestUnsupportedMapping(t *testing.T) {
@@ -409,13 +310,7 @@ func TestIndependentRegistriesAndJSONFallback(t *testing.T) {
 	if err := decode(second, wire, &got); err != nil || got != value {
 		t.Fatalf("got %v error %v", got, err)
 	}
-	defaults, err := bson.Marshal(valueBox[concepts.UUID]{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(defaults, defaultsBefore) {
-		t.Fatal("driver default registry was mutated")
-	}
+	assertBSONDriverDefaultsUnchanged(t, defaultsBefore)
 }
 
 type rejectingConcept struct{ value int32 }
@@ -433,7 +328,8 @@ func TestDomainCodecFailureIsAtomicAndRedacted(t *testing.T) {
 	value := valueBox[rejectingConcept]{Value: rejectingConcept{value: 7}}
 	r := registryFor(t, value) // does not execute the codec
 	err := decode(r, literal(t, "0c0000001076002a00000000"), &value)
-	if !errors.Is(err, mongodb.ErrValue) || strings.Contains(err.Error(), "secret") || value.Value.value != 7 {
+	switch {
+	case !errors.Is(err, mongodb.ErrValue), strings.Contains(err.Error(), "secret"), value.Value.value != 7:
 		t.Fatalf("value %v, error %v", value, err)
 	}
 }
@@ -454,4 +350,154 @@ func FuzzDecodeFailureAtomic(f *testing.F) {
 			t.Fatal("failed decode mutated destination")
 		}
 	})
+}
+
+func checkIndependentBSONFixture(t *testing.T, f independentBSONFixture, typeOf reflect.Type) {
+	t.Helper()
+	if typeOf == nil {
+		t.Fatalf("unknown fixture kind %q", f.Kind)
+	}
+	r, err := mongodb.NewRegistry(typeOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := reflect.New(typeOf)
+	if err := json.Unmarshal([]byte(`{"v":`+f.JSON+`}`), want.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	got := reflect.New(typeOf)
+	wire := literal(t, f.Hex)
+	if err := decode(r, wire, got.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Interface(), want.Interface()) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if f.Write {
+		assertBSONFixtureOutput(t, r, want.Elem().Interface(), wire)
+	}
+}
+
+func assertBSONFixtureOutput(t *testing.T, r *bson.Registry, value any, wire []byte) {
+	t.Helper()
+	written, err := encode(r, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(written, wire) {
+		t.Fatalf("write = %x, want %x", written, wire)
+	}
+}
+
+func assertBSONDecimal128RoundTrip(t *testing.T) {
+	t.Helper()
+	decimal, err := bson.ParseDecimal128("18446744073709551615")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := bson.Marshal(bson.D{{Key: "v", Value: decimal}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value valueBox[uint64]
+	r := registryFor(t, value)
+	if err := decode(r, wire, &value); err != nil || value.Value != math.MaxUint64 {
+		t.Fatalf("value %v, error %v", value, err)
+	}
+	written, err := encode(r, value)
+	if err != nil || !bytes.Equal(wire, written) {
+		t.Fatalf("Decimal128 write %x, error %v", written, err)
+	}
+}
+
+func assertInvalidBSONModelIsUnchanged(t *testing.T) {
+	t.Helper()
+	type model struct {
+		ID    int32   `json:"id" bson:"_id"`
+		Items []int32 `json:"items"`
+		Other *int32  `json:"other"`
+	}
+	other := int32(8)
+	value := model{ID: 7, Items: []int32{9}, Other: &other}
+	before := model{ID: 7, Items: []int32{9}, Other: &other}
+	r := registryFor(t, value)
+	wire, err := bson.Marshal(bson.D{{Key: "_id", Value: int32(1)}, {Key: "items", Value: bson.A{int32(2), "bad"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decode(r, wire, &value); !errors.Is(err, mongodb.ErrValue) {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(value, before) || other != 8 {
+		t.Fatal("nested destination changed")
+	}
+	assertBSONIdentityRejections(t, r, &value, before)
+}
+
+func assertBSONIdentityRejections[T any](t *testing.T, r *bson.Registry, value *T, before T) {
+	t.Helper()
+	for _, document := range []bson.D{
+		{}, {{Key: "_id", Value: nil}}, {{Key: "_id", Value: int32(1)}, {Key: "_id", Value: int32(2)}},
+	} {
+		wire, err := bson.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := decode(r, wire, value); !errors.Is(err, mongodb.ErrValue) {
+			t.Fatalf("identity rejection = %v", err)
+		}
+		if !reflect.DeepEqual(*value, before) {
+			t.Fatal("identity failure changed destination")
+		}
+	}
+}
+
+func assertBSONNullablePointers(t *testing.T) {
+	t.Helper()
+	type nullable struct {
+		V *[]int32 `json:"v"`
+	}
+	r := registryFor(t, nullable{})
+	for _, text := range []string{"0500000000", "080000000a760000"} {
+		slice := []int32{7}
+		got := nullable{V: &slice}
+		if err := decode(r, literal(t, text), &got); err != nil || got.V != nil {
+			t.Fatalf("value %v, error %v", got, err)
+		}
+	}
+	var empty nullable
+	err := decode(r, literal(t, "0d000000047600050000000000"), &empty)
+	switch {
+	case err != nil, empty.V == nil, *empty.V == nil:
+		t.Fatalf("value %v, error %v", empty, err)
+	}
+}
+
+func assertBSONTimestampPrecision(t *testing.T) {
+	t.Helper()
+	timestamp := time.Date(1969, 12, 31, 23, 59, 59, 999999999, time.UTC).In(time.FixedZone("offset", 3600))
+	v := valueBox[time.Time]{Value: timestamp}
+	r := registryFor(t, v)
+	wire, err := encode(r, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got valueBox[time.Time]
+	if err := decode(r, wire, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Value.Location() != time.UTC || !got.Value.Equal(time.UnixMilli(-1)) {
+		t.Fatal(got)
+	}
+}
+
+func assertBSONDriverDefaultsUnchanged(t *testing.T, defaultsBefore []byte) {
+	t.Helper()
+	defaults, err := bson.Marshal(valueBox[concepts.UUID]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(defaults, defaultsBefore) {
+		t.Fatal("driver default registry was mutated")
+	}
 }

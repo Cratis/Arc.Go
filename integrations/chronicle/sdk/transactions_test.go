@@ -54,29 +54,8 @@ func (t *transport) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc
 }
 func TestSDKStagesSnapshotsAndDispatchesOneOrderedAtomicBatch(t *testing.T) {
 	for _, lost := range []bool{false, true} {
-		definition, err := events.Define[event]()
-		if err != nil {
-			t.Fatal(err)
-		}
-		catalog, err := events.NewCatalog(definition.Descriptor())
-		if err != nil {
-			t.Fatal(err)
-		}
-		connection := &transport{}
-		cause := errors.New("lost acknowledgement")
-		if lost {
-			connection.failure = cause
-		}
-		sequence, err := eventsequences.New("store", "tenant", "event-log", catalog, connection)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, err := concepts.ParseUUID("00112233-4455-6677-8899-aabbccddeeff")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx := correlation.WithID(t.Context(), id)
-		ctx = integration.WithMetadata(ctx, integration.Metadata{Actor: integration.Actor{Subject: "verified", Name: "Name"}})
+		sequence, connection, cause := newSDKTransactionSequence(t, lost)
+		ctx := newSDKTransactionContext(t)
 		unit, owner, err := transactions.Begin(auditContext(ctx), sequence)
 		if err != nil {
 			t.Fatal(err)
@@ -90,18 +69,14 @@ func TestSDKStagesSnapshotsAndDispatchesOneOrderedAtomicBatch(t *testing.T) {
 		values[0] = "changed"
 		completion := completion{owner: owner, unit: unit}
 		result, err := completion.Commit(ctx)
-		if connection.calls != 1 || len(connection.request.Events) != 3 || connection.request.Events[0].Content != "{\"name\":\"A1\",\"values\":[\"snapshot\"]}" {
-			t.Fatal(connection.request, err)
-		}
-		if connection.request.CausedBy.Subject != "verified" || connection.request.CorrelationId.Lo != 0x6677445500112233 || connection.request.CorrelationId.Hi != 0xffeeddccbbaa9988 {
-			t.Fatal(connection.request.CorrelationId, connection.request.CausedBy)
-		}
+		assertSDKTransactionBatch(t, connection, err)
 		if lost {
-			if result.Report.Disposition != commands.OutcomeUnknown || !errors.Is(err, cause) {
+			assertSDKTransactionLostAcknowledgement(t, result, err, cause)
+		} else {
+			switch {
+			case err != nil, result.Report.Disposition != commands.Committed:
 				t.Fatal(result, err)
 			}
-		} else if err != nil || result.Report.Disposition != commands.Committed {
-			t.Fatal(result, err)
 		}
 		_, _ = completion.Commit(ctx)
 		if connection.calls != 1 {
@@ -109,6 +84,58 @@ func TestSDKStagesSnapshotsAndDispatchesOneOrderedAtomicBatch(t *testing.T) {
 		}
 	}
 }
+
+func newSDKTransactionSequence(t *testing.T, lost bool) (*eventsequences.Sequence, *transport, error) {
+	t.Helper()
+	definition, err := events.Define[event]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := events.NewCatalog(definition.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := &transport{}
+	cause := errors.New("lost acknowledgement")
+	if lost {
+		connection.failure = cause
+	}
+	sequence, err := eventsequences.New("store", "tenant", "event-log", catalog, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sequence, connection, cause
+}
+
+func newSDKTransactionContext(t *testing.T) context.Context {
+	t.Helper()
+	id, err := concepts.ParseUUID("00112233-4455-6677-8899-aabbccddeeff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := correlation.WithID(t.Context(), id)
+	return integration.WithMetadata(ctx, integration.Metadata{Actor: integration.Actor{Subject: "verified", Name: "Name"}})
+}
+
+func assertSDKTransactionBatch(t *testing.T, connection *transport, err error) {
+	t.Helper()
+	switch {
+	case connection.calls != 1, len(connection.request.Events) != 3, connection.request.Events[0].Content != "{\"name\":\"A1\",\"values\":[\"snapshot\"]}":
+		t.Fatal(connection.request, err)
+	}
+	switch {
+	case connection.request.CausedBy.Subject != "verified", connection.request.CorrelationId.Lo != 0x6677445500112233, connection.request.CorrelationId.Hi != 0xffeeddccbbaa9988:
+		t.Fatal(connection.request.CorrelationId, connection.request.CausedBy)
+	}
+}
+
+func assertSDKTransactionLostAcknowledgement(t *testing.T, result integration.CommitResult, err, cause error) {
+	t.Helper()
+	if result.Report.Disposition != commands.OutcomeUnknown || !errors.Is(err, cause) {
+		t.Fatal(result, err)
+	}
+}
+
 func TestOpaqueResolvedScopeCannotCrossCoordinates(t *testing.T) {
 	a := integration.Coordinates{Store: "store", Namespace: "A", Sequence: "event-log"}
 	token := resolvedScope{coordinates: a, scope: eventsequences.Scope{Expectation: eventsequences.Exact(0)}}

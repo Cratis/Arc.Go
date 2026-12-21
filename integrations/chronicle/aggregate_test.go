@@ -51,50 +51,61 @@ func aggregateSetup(t *testing.T, f *fakeFactory, h *historyReader) (*arc.Builde
 }
 func TestAggregateLoadedScopeCachedStateAndCallbackExpiry(t *testing.T) {
 	for _, loaded := range []bool{false, true} {
-		f := &fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}
-		history := &historyReader{}
-		if loaded {
-			history.events = []c.RecordedEvent{{Event: Changed{Name: "old"}, Type: c.EventType{ID: "changed", Generation: 1}, Position: 0}}
-		}
-		builder, factory := aggregateSetup(t, f, history)
-		var stale *c.AggregateRoot
-		must(t, commands.Register[Change](builder, commands.Prepare(func(ctx context.Context, inv *commands.Invocation, _ Change) (commands.Preparation[int], error) {
-			aggregate, err := factory.Get(ctx, inv)
-			if err != nil {
-				return commands.Preparation[int]{}, err
-			}
-			stale = aggregate.AggregateRoot
-			if aggregate.IsNew() == loaded {
-				t.Fatal("wrong IsNew")
-			}
-			if loaded && aggregate.Name != "old" {
-				t.Fatal(aggregate.Name)
-			}
-			return commands.Provided(0), nil
-		}, func(ctx context.Context, inv *commands.Invocation, _ Change, _ int) (Changed, error) {
-			if err := stale.Apply(ctx, Changed{}); !errors.Is(err, commands.ErrExecutionClosed) {
-				t.Fatal(err)
-			}
-			aggregate, err := factory.Get(ctx, inv)
-			if err != nil {
-				return Changed{}, err
-			}
-			if err := aggregate.Apply(ctx, Changed{Name: "new"}); err != nil {
-				return Changed{}, err
-			}
-			return Changed{Name: "returned"}, nil
-		}), commands.WithNoResponse[Change]()))
-		result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-		must(t, err)
-		expected := c.NoMatchingEvent
-		if loaded {
-			expected = c.UpperBound
-		}
-		if !result.IsSuccess() || history.reads != 1 || f.commits != 1 || len(f.entries) != 2 || len(f.scopes) != 1 || f.scopes[0].Expectation.Kind != expected || f.scopes[0].Expectation.Position != 0 {
-			t.Fatal(result, history, f)
-		}
+		checkAggregateLoadAndCallbackExpiry(t, loaded)
 	}
 }
+func checkAggregateLoadAndCallbackExpiry(t *testing.T, loaded bool) {
+	t.Helper()
+	f := &fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}
+	history := &historyReader{}
+	if loaded {
+		history.events = []c.RecordedEvent{{Event: Changed{Name: "old"}, Type: c.EventType{ID: "changed", Generation: 1}, Position: 0}}
+	}
+	builder, factory := aggregateSetup(t, f, history)
+	var stale *c.AggregateRoot
+	must(t, commands.Register[Change](builder, commands.Prepare(func(ctx context.Context, inv *commands.Invocation, _ Change) (commands.Preparation[int], error) {
+		aggregate, err := factory.Get(ctx, inv)
+		if err != nil {
+			return commands.Preparation[int]{}, err
+		}
+		stale = aggregate.AggregateRoot
+		checkAggregateLoadState(t, aggregate, loaded)
+		return commands.Provided(0), nil
+	}, func(ctx context.Context, inv *commands.Invocation, _ Change, _ int) (Changed, error) {
+		if err := stale.Apply(ctx, Changed{}); !errors.Is(err, commands.ErrExecutionClosed) {
+			t.Fatal(err)
+		}
+		aggregate, err := factory.Get(ctx, inv)
+		if err != nil {
+			return Changed{}, err
+		}
+		if err := aggregate.Apply(ctx, Changed{Name: "new"}); err != nil {
+			return Changed{}, err
+		}
+		return Changed{Name: "returned"}, nil
+	}), commands.WithNoResponse[Change]()))
+	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
+	must(t, err)
+	expected := c.NoMatchingEvent
+	if loaded {
+		expected = c.UpperBound
+	}
+	switch {
+	case !result.IsSuccess(), history.reads != 1, f.commits != 1, len(f.entries) != 2, len(f.scopes) != 1, f.scopes[0].Expectation.Kind != expected, f.scopes[0].Expectation.Position != 0:
+		t.Fatal(result, history, f)
+	}
+}
+
+func checkAggregateLoadState(t *testing.T, aggregate *Aggregate, loaded bool) {
+	t.Helper()
+	if aggregate.IsNew() == loaded {
+		t.Fatal("wrong IsNew")
+	}
+	if loaded && aggregate.Name != "old" {
+		t.Fatal(aggregate.Name)
+	}
+}
+
 func TestAggregateFailurePoisonsIgnoredMutationAndValidation(t *testing.T) {
 	for _, validationFailure := range []bool{false, true} {
 		f := &fakeFactory{}
@@ -112,7 +123,8 @@ func TestAggregateFailurePoisonsIgnoredMutationAndValidation(t *testing.T) {
 			return commands.NoResponse{}, nil
 		})))
 		result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-		if result.IsSuccess() || err == nil || f.commits != 0 || f.rollbacks != 1 {
+		switch {
+		case result.IsSuccess(), err == nil, f.commits != 0, f.rollbacks != 1:
 			t.Fatal(result, err, f)
 		}
 	}
@@ -131,19 +143,25 @@ func TestAggregateEarlyCommitCannotCreateSuccessor(t *testing.T) {
 		if commit.Report.Disposition != commands.Committed || f.commits != 1 {
 			t.Fatal(commit, f)
 		}
-		if _, err = aggregate.Commit(ctx); !errors.Is(err, c.ErrClosed) {
-			t.Fatal(err)
-		}
-		if err = aggregate.Apply(ctx, Changed{Name: "late"}); !errors.Is(err, c.ErrClosed) {
-			t.Fatal(err)
-		}
+		checkEarlyCommittedAggregateIsClosed(t, ctx, aggregate)
 		return commands.NoResponse{}, nil
 	})))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-	if result.IsSuccess() || !errors.Is(err, c.ErrClosed) || f.commits != 1 || len(f.entries) != 1 || result.Completion().Disposition != commands.Committed {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, c.ErrClosed), f.commits != 1, len(f.entries) != 1, result.Completion().Disposition != commands.Committed:
 		t.Fatal(result, err, f)
 	}
 }
+func checkEarlyCommittedAggregateIsClosed(t *testing.T, ctx context.Context, aggregate *Aggregate) {
+	t.Helper()
+	if _, err := aggregate.Commit(ctx); !errors.Is(err, c.ErrClosed) {
+		t.Fatal(err)
+	}
+	if err := aggregate.Apply(ctx, Changed{Name: "late"}); !errors.Is(err, c.ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
 func TestEarlyAggregateCommitCannotIgnoreNestedLookupFailure(t *testing.T) {
 	f := &fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}
 	builder, factory := aggregateSetup(t, f, &historyReader{})
@@ -160,7 +178,8 @@ func TestEarlyAggregateCommitCannotIgnoreNestedLookupFailure(t *testing.T) {
 		return commands.NoResponse{}, nil
 	})))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-	if result.IsSuccess() || err == nil || f.commits != 0 || f.rollbacks != 1 || len(f.entries) != 0 {
+	switch {
+	case result.IsSuccess(), err == nil, f.commits != 0, f.rollbacks != 1, len(f.entries) != 0:
 		t.Fatal(result, err, f)
 	}
 }

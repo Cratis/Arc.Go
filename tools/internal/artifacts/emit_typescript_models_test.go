@@ -33,6 +33,21 @@ func TestTypeScriptModelFixture(t *testing.T) {
 	// compare every byte and the exact inventory and do not require Node.
 	snapshot := filepath.Join(fixture, "Generated")
 	update := os.Getenv("ARC_UPDATE_MODEL_FIXTURE") == "1"
+	expected := requireTypeScriptModelFixtureContents(t, snapshot, outputs, update)
+	requireTypeScriptModelFixtureInventory(t, snapshot, expected)
+	reversed := *graph
+	reversed.Types = append([]TypeDescriptor(nil), graph.Types...)
+	for left, right := 0, len(reversed.Types)-1; left < right; left, right = left+1, right-1 {
+		reversed.Types[left], reversed.Types[right] = reversed.Types[right], reversed.Types[left]
+	}
+	again, err := renderTypeScriptModels(&reversed)
+	if err != nil || !reflect.DeepEqual(outputs, again) {
+		t.Fatalf("package/type order changed output: %v", err)
+	}
+}
+
+func requireTypeScriptModelFixtureContents(t *testing.T, snapshot string, outputs []typescriptOutput, update bool) []string {
+	t.Helper()
 	var expected []string
 	for _, output := range outputs {
 		expected = append(expected, filepath.FromSlash(output.path))
@@ -44,6 +59,11 @@ func TestTypeScriptModelFixture(t *testing.T) {
 			t.Fatalf("stale model fixture %s", file)
 		}
 	}
+	return expected
+}
+
+func requireTypeScriptModelFixtureInventory(t *testing.T, snapshot string, expected []string) {
+	t.Helper()
 	var actual []string
 	if err := filepath.WalkDir(snapshot, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -62,15 +82,6 @@ func TestTypeScriptModelFixture(t *testing.T) {
 	}
 	if !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("inventory: got %v want %v", actual, expected)
-	}
-	reversed := *graph
-	reversed.Types = append([]TypeDescriptor(nil), graph.Types...)
-	for left, right := 0, len(reversed.Types)-1; left < right; left, right = left+1, right-1 {
-		reversed.Types[left], reversed.Types[right] = reversed.Types[right], reversed.Types[left]
-	}
-	again, err := renderTypeScriptModels(&reversed)
-	if err != nil || !reflect.DeepEqual(outputs, again) {
-		t.Fatalf("package/type order changed output: %v", err)
 	}
 }
 
@@ -136,7 +147,8 @@ func TestModelRendererRejectsCompleteUnsupportedPlans(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			graph := modelGraph(append([]TypeDescriptor{modelNode("valid", "Shop", "Valid")}, tc.nodes...)...)
 			output, err := renderTypeScriptModels(graph)
-			if output != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
+			switch {
+			case output != nil, err == nil, !strings.Contains(err.Error(), tc.message):
 				t.Fatalf("output %v, error %v; want %q and no output", output, err, tc.message)
 			}
 		})

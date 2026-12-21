@@ -27,12 +27,12 @@ func TestDirectSSESourceFailureSendsSafeTerminalResult(t *testing.T) {
 	response := openSSE(t, server, "GET", "/observe", "")
 	reader := bufio.NewReader(response.Body)
 	result := readSSEResult(t, reader)
-	if result["hasExceptions"] != true || result["isSuccess"] != false || result["data"] != nil || strings.Contains(result["exceptionMessages"].([]any)[0].(string), "secret") {
+	switch {
+	case result["hasExceptions"] != true, result["isSuccess"] != false, result["data"] != nil,
+		strings.Contains(result["exceptionMessages"].([]any)[0].(string), "secret"):
 		t.Fatal(result)
 	}
-	if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
-		t.Fatal(string(tail), err)
-	}
+	assertDirectSSEFailureEOF(t, reader)
 }
 
 func TestDirectSSEOversizedCandidateSendsOnlySafeFailure(t *testing.T) {
@@ -52,9 +52,7 @@ func TestDirectSSEOversizedCandidateSendsOnlySafeFailure(t *testing.T) {
 	if result["hasExceptions"] != true || result["data"] != nil {
 		t.Fatal(result)
 	}
-	if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
-		t.Fatal(string(tail), err)
-	}
+	assertDirectSSEFailureEOF(t, reader)
 	if err := state.Publish(t.Context(), builderModel{Name: "still owned"}); err != nil {
 		t.Fatal(err)
 	}
@@ -85,19 +83,30 @@ func TestDirectSSEEnumerableSkipsNullButSubjectForwardsNull(t *testing.T) {
 			_, server := startSSEServer(t, b, false)
 			response := openSSE(t, server, "GET", "/observe", "")
 			reader := bufio.NewReader(response.Body)
-			if !enumerable {
-				result := readSSEResult(t, reader)
-				if result["isReady"] != true || result["isSuccess"] != true || result["data"] != nil {
-					t.Fatal(result)
-				}
-			}
-			result := readSSEResult(t, reader)
-			if result["data"].(map[string]any)["name"] != "value" {
-				t.Fatal(result)
-			}
-			if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
-				t.Fatal(string(tail), err)
-			}
+			assertDirectSSEFailureValues(t, reader, enumerable)
+			assertDirectSSEFailureEOF(t, reader)
 		})
+	}
+}
+
+func assertDirectSSEFailureValues(t *testing.T, reader *bufio.Reader, enumerable bool) {
+	t.Helper()
+	if !enumerable {
+		result := readSSEResult(t, reader)
+		switch {
+		case result["isReady"] != true, result["isSuccess"] != true, result["data"] != nil:
+			t.Fatal(result)
+		}
+	}
+	result := readSSEResult(t, reader)
+	if result["data"].(map[string]any)["name"] != "value" {
+		t.Fatal(result)
+	}
+}
+
+func assertDirectSSEFailureEOF(t *testing.T, reader *bufio.Reader) {
+	t.Helper()
+	if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
+		t.Fatal(string(tail), err)
 	}
 }

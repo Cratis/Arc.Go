@@ -26,33 +26,16 @@ func recorder(t *testing.T, options observability.Options) *observability.Record
 func TestRecorderBoundsLabelsEventsAndCumulativeMetricsConcurrently(t *testing.T) {
 	r := recorder(t, observability.Options{ArtifactLimit: 2, EventCapacity: 3})
 	r.Register([]string{"Z", "B", "A"})
-	var workers sync.WaitGroup
-	for worker := range 8 {
-		workers.Go(func() {
-			for i := range 1000 {
-				r.Register([]string{fmt.Sprintf("rejected-%d-%d", worker, i)})
-				r.Record(observability.Observation{Artifact: fmt.Sprintf("SECRET-%d-%d", worker, i), Seconds: 0.5})
-			}
-		})
-	}
-	workers.Wait()
+	recordConcurrentUnknownArtifacts(r)
 	r.Record(observability.Observation{Artifact: "A"})
 	r.Record(observability.Observation{Artifact: "B"})
 	s := r.Snapshot()
-	if len(s.Metrics) != 3 || len(s.Events) != 3 || s.Dropped != 7999 || r.Label("Z") != observability.Other {
+	switch {
+	case len(s.Metrics) != 3, len(s.Events) != 3, s.Dropped != 7999, r.Label("Z") != observability.Other:
 		t.Fatalf("unexpected bounds: %+v", s)
 	}
-	var total uint64
-	for _, metric := range s.Metrics {
-		total += metric.Count
-	}
-	if total != 8002 {
-		t.Fatal(total)
-	}
-	body, err := json.Marshal(s)
-	if err != nil || strings.Contains(string(body), "SECRET") || strings.Contains(string(body), "rejected-") {
-		t.Fatal(string(body), err)
-	}
+	assertRecorderCumulativeTotal(t, s)
+	assertUnknownLabelsAreNotExported(t, s)
 	s.Metrics[0].Artifact = "mutated"
 	s.Events[0].Artifact = "mutated"
 	if r.Snapshot().Metrics[0].Artifact == "mutated" || r.Snapshot().Events[0].Artifact == "mutated" {
@@ -84,9 +67,7 @@ func TestDrainContainsErrorsPanicsAndAllowsReentry(t *testing.T) {
 		}
 	})
 	s := r.Snapshot()
-	if report.Removed != 3 || report.Errors != 1 || report.Panics != 1 || s.ExportErrors != 1 || s.ExportPanics != 1 || len(s.Events) != 3 || s.Metrics[0].Count != 6 {
-		t.Fatal(report, s)
-	}
+	assertRecorderDrainDiagnostics(t, report, s)
 	if r.Drain(1, nil).Removed != 0 || r.Drain(0, func(observability.Observation) error { t.Fatal("called"); return nil }).Removed != 0 {
 		t.Fatal("invalid drain consumed events")
 	}
@@ -115,7 +96,8 @@ func TestRecorderNormalizesUntrustedEnumsAndDurations(t *testing.T) {
 		r.Record(observability.Observation{Artifact: "unknown", Operation: 255, Transport: 255, Phase: 255, Outcome: 255, Seconds: seconds})
 	}
 	metric := r.Snapshot().Metrics[0]
-	if metric.Count != 3 || metric.Seconds != 0 || metric.Outcome != observability.Error || metric.Artifact != observability.Other {
+	switch {
+	case metric.Count != 3, metric.Seconds != 0, metric.Outcome != observability.Error, metric.Artifact != observability.Other:
 		t.Fatal(metric)
 	}
 }
@@ -132,5 +114,46 @@ func TestRecorderRejectsUnboundedConfigurationAndZeroIsDisabled(t *testing.T) {
 		if len(r.Snapshot().Metrics) != 0 || r.Drain(1, func(observability.Observation) error { t.Fatal("called"); return nil }).Removed != 0 {
 			t.Fatal("zero recorder active")
 		}
+	}
+}
+
+func recordConcurrentUnknownArtifacts(r *observability.Recorder) {
+	var workers sync.WaitGroup
+	for worker := range 8 {
+		workers.Go(func() {
+			for i := range 1000 {
+				r.Register([]string{fmt.Sprintf("rejected-%d-%d", worker, i)})
+				r.Record(observability.Observation{Artifact: fmt.Sprintf("SECRET-%d-%d", worker, i), Seconds: 0.5})
+			}
+		})
+	}
+	workers.Wait()
+}
+
+func assertRecorderCumulativeTotal(t *testing.T, s observability.Snapshot) {
+	t.Helper()
+	var total uint64
+	for _, metric := range s.Metrics {
+		total += metric.Count
+	}
+	if total != 8002 {
+		t.Fatal(total)
+	}
+}
+
+func assertUnknownLabelsAreNotExported(t *testing.T, s observability.Snapshot) {
+	t.Helper()
+	body, err := json.Marshal(s)
+	switch {
+	case err != nil, strings.Contains(string(body), "SECRET"), strings.Contains(string(body), "rejected-"):
+		t.Fatal(string(body), err)
+	}
+}
+
+func assertRecorderDrainDiagnostics(t *testing.T, report observability.DrainReport, s observability.Snapshot) {
+	t.Helper()
+	switch {
+	case report.Removed != 3, report.Errors != 1, report.Panics != 1, s.ExportErrors != 1, s.ExportPanics != 1, len(s.Events) != 3, s.Metrics[0].Count != 6:
+		t.Fatal(report, s)
 	}
 }

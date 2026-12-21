@@ -61,17 +61,7 @@ func TestInvokeRedactsAndPreservesCancellation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := validation.Invoke(t.Context(), tc.callback, 1)
-			var invocation *validation.InvocationError
-			if !errors.As(err, &invocation) || !errors.Is(err, validation.ErrValidatorFailed) || (tc.cause != nil && !errors.Is(err, tc.cause)) || invocation.Panic != tc.panicValue {
-				t.Fatalf("error = %#v", err)
-			}
-			if strings.Contains(err.Error(), "secret") {
-				t.Fatal("leaked diagnostics")
-			}
-			want := []validation.Result{{Severity: validation.Error, Message: "The value could not be validated.", Members: []string{}, Reason: validation.ValidatorFailed}}
-			if !reflect.DeepEqual(invocation.ValidationResults(), want) {
-				t.Fatalf("findings = %#v", invocation.ValidationResults())
-			}
+			assertRedactedValidatorFailure(t, err, tc.cause, tc.panicValue)
 		})
 	}
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
@@ -89,6 +79,27 @@ func TestInvokeRedactsAndPreservesCancellation(t *testing.T) {
 	var callback validation.ValidatorFunc[int]
 	if _, err := validation.Invoke(t.Context(), callback, 0); !errors.Is(err, validation.ErrInvalidValidator) {
 		t.Fatal(err)
+	}
+}
+
+func assertRedactedValidatorFailure(t *testing.T, err, cause error, panicValue any) {
+	t.Helper()
+	var invocation *validation.InvocationError
+	if !errors.As(err, &invocation) || !errors.Is(err, validation.ErrValidatorFailed) {
+		t.Fatalf("error = %#v", err)
+	}
+	if cause != nil && !errors.Is(err, cause) {
+		t.Fatalf("error = %#v", err)
+	}
+	if invocation.Panic != panicValue {
+		t.Fatalf("error = %#v", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatal("leaked diagnostics")
+	}
+	want := []validation.Result{{Severity: validation.Error, Message: "The value could not be validated.", Members: []string{}, Reason: validation.ValidatorFailed}}
+	if !reflect.DeepEqual(invocation.ValidationResults(), want) {
+		t.Fatalf("findings = %#v", invocation.ValidationResults())
 	}
 }
 

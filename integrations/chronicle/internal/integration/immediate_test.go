@@ -15,6 +15,7 @@ import (
 	integration "github.com/cratis/arc.go/integrations/chronicle"
 	"github.com/cratis/arc.go/integrations/chronicle/sdk"
 	"github.com/cratis/arc.go/validation"
+	"github.com/cratis/chronicle.go"
 	"github.com/cratis/chronicle.go/events"
 )
 
@@ -36,7 +37,26 @@ func TestIgnoredImmediateRejectionRollsBackDeferredWorkAndPreservesCommittedFact
 	require(t, err)
 	require(t, adapter.Install(builder))
 	cause := errors.New("failure after immediate commit")
-	require(t, commands.Register[ImmediateAuthor](builder, commands.Handle(func(c ImmediateAuthor, ctx context.Context) (AuthorCreated, error) {
+	require(t, commands.Register[ImmediateAuthor](builder, commands.Handle(immediateAuthorHandler(t, store, cause)), commands.WithNoResponse[ImmediateAuthor]()))
+	app, err := builder.Build()
+	require(t, err)
+	require(t, app.Start(ctx))
+	defer func() { require(t, app.Shutdown(context.Background())) }()
+	rejected, err := app.Commands().Execute(ctx, ImmediateAuthor{ID: "deferred", Reject: true})
+	assertImmediateRejection(t, rejected, err)
+	if len(history(t, ctx, client, storeName, "Default", "deferred")) != 0 || len(history(t, ctx, client, storeName, "Default", "rejected-immediate")) != 0 {
+		t.Fatal("failed batch persisted")
+	}
+	committed, err := app.Commands().Execute(ctx, ImmediateAuthor{ID: "unused"})
+	switch {
+	case committed.IsSuccess(), !errors.Is(err, cause), committed.Completion().Disposition != commands.Committed, len(history(t, ctx, client, storeName, "Default", "committed-immediate")) != 1:
+		t.Fatal(committed.Details(), err)
+	}
+}
+
+func immediateAuthorHandler(t *testing.T, store *chronicle.EventStore, cause error) func(ImmediateAuthor, context.Context) (AuthorCreated, error) {
+	t.Helper()
+	return func(c ImmediateAuthor, ctx context.Context) (AuthorCreated, error) {
 		sequence, err := store.EventSequence(events.EventLog)
 		if err != nil {
 			return AuthorCreated{}, err
@@ -53,20 +73,13 @@ func TestIgnoredImmediateRejectionRollsBackDeferredWorkAndPreservesCommittedFact
 			return AuthorCreated{}, err
 		}
 		return AuthorCreated{}, cause
-	}), commands.WithNoResponse[ImmediateAuthor]()))
-	app, err := builder.Build()
-	require(t, err)
-	require(t, app.Start(ctx))
-	defer func() { require(t, app.Shutdown(context.Background())) }()
-	rejected, err := app.Commands().Execute(ctx, ImmediateAuthor{ID: "deferred", Reject: true})
-	if rejected.IsSuccess() || err == nil || len(rejected.Details().ValidationResults) != 1 || rejected.Details().ValidationResults[0].Reason != validation.ConstraintViolation {
+	}
+}
+
+func assertImmediateRejection(t *testing.T, rejected commands.Result[any], err error) {
+	t.Helper()
+	switch {
+	case rejected.IsSuccess(), err == nil, len(rejected.Details().ValidationResults) != 1, rejected.Details().ValidationResults[0].Reason != validation.ConstraintViolation:
 		t.Fatal(rejected.Details(), err)
-	}
-	if len(history(t, ctx, client, storeName, "Default", "deferred")) != 0 || len(history(t, ctx, client, storeName, "Default", "rejected-immediate")) != 0 {
-		t.Fatal("failed batch persisted")
-	}
-	committed, err := app.Commands().Execute(ctx, ImmediateAuthor{ID: "unused"})
-	if committed.IsSuccess() || !errors.Is(err, cause) || committed.Completion().Disposition != commands.Committed || len(history(t, ctx, client, storeName, "Default", "committed-immediate")) != 1 {
-		t.Fatal(committed.Details(), err)
 	}
 }

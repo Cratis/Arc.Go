@@ -21,23 +21,7 @@ func TestDecisionFailuresCannotBeAllowedByValidationSeverity(t *testing.T) {
 			target, source := decisionSourceForTest(&acquired, &enrolled)
 			cause := validation.Reject(validation.Result{Severity: validation.Warning, Message: "advisory"})
 			var issued bool
-			switch stage {
-			case "admission":
-				source.admit = func(context.Context) error { return cause }
-			case "acquisition":
-				source.acquire = func(context.Context) (any, error) { return nil, cause }
-			case "check":
-				source.check = func(context.Context, any) error { return cause }
-			case "enrollment":
-				source.enroll = func(context.Context, any) error { return cause }
-			case "provided":
-				source.check = func(context.Context, any) error {
-					if issued {
-						return cause
-					}
-					return nil
-				}
-			}
+			configureDecisionFailureSource(&source, stage, cause, &issued)
 			callDecisionFrame(t, f, func(ctx context.Context, inv *Invocation) error {
 				read, err := ReadDecision(ctx, inv, target, source)
 				if stage == "provided" {
@@ -49,12 +33,33 @@ func TestDecisionFailuresCannotBeAllowedByValidationSeverity(t *testing.T) {
 				} else if read != nil {
 					t.Error("refused read delivered a value")
 				}
-				if !errors.Is(err, cause) || !errors.Is(err, ErrDecisionRead) || len(boundary.Classify(err).Exceptions) == 0 {
+				switch {
+				case !errors.Is(err, cause), !errors.Is(err, ErrDecisionRead), len(boundary.Classify(err).Exceptions) == 0:
 					t.Fatalf("filterable acquisition failure: %v", err)
 				}
 				return nil
 			})
 		})
+	}
+}
+
+func configureDecisionFailureSource(source *testDecisionSource, stage string, cause error, issued *bool) {
+	switch stage {
+	case "admission":
+		source.admit = func(context.Context) error { return cause }
+	case "acquisition":
+		source.acquire = func(context.Context) (any, error) { return nil, cause }
+	case "check":
+		source.check = func(context.Context, any) error { return cause }
+	case "enrollment":
+		source.enroll = func(context.Context, any) error { return cause }
+	case "provided":
+		source.check = func(context.Context, any) error {
+			if *issued {
+				return cause
+			}
+			return nil
+		}
 	}
 }
 

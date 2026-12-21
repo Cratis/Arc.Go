@@ -40,11 +40,16 @@ func EnterRehearsal(ctx context.Context, declared *rehearsals.Set, event events.
 			return inBranch
 		}
 	}
-	if _, ok := integration.RehearsalOf(namespace); !ok && event.Rehearsal != "" && event.Branch == nil {
+	if needsRehearsalNamespace(namespace, event) {
 		// A context without its namespace still names the rehearsal it was appended in.
 		namespace = integration.RehearsalNamespace(integration.ProductionNamespaceOf(namespace), rehearsals.Name(event.Rehearsal))
 	}
 	return integration.EnterRehearsalOf(ctx, declared, namespace)
+}
+
+func needsRehearsalNamespace(namespace integration.Namespace, event events.Context) bool {
+	_, hasRehearsal := integration.RehearsalOf(namespace)
+	return !hasRehearsal && event.Rehearsal != "" && event.Branch == nil
 }
 
 type registrationKey struct {
@@ -113,11 +118,11 @@ func (r *registrations) ensure(ctx context.Context, production chronicle.Namespa
 	r.pending[key] = registering
 	r.mu.Unlock()
 
-	name, allowMerge := rehearsal, false
+	registration := Rehearsal{Name: rehearsals.Name(rehearsal)}
 	if configured, ok := r.configured[physical]; ok {
-		name, allowMerge = string(configured.Name), configured.AllowMerge
+		registration = configured
 	}
-	err := r.register(ctx, production, branches.RehearsalName(name), allowMerge)
+	err := r.register(ctx, production, branches.RehearsalName(registration.Name), registration.AllowMerge)
 
 	r.mu.Lock()
 	delete(r.pending, key)
@@ -126,14 +131,18 @@ func (r *registrations) ensure(ctx context.Context, production chronicle.Namespa
 	}
 	r.mu.Unlock()
 	close(registering)
+	r.logRegistration(ctx, production, registration, err)
+}
+
+func (r *registrations) logRegistration(ctx context.Context, production chronicle.Namespace, registration Rehearsal, err error) {
 	if r.logger == nil {
 		return
 	}
 	if err != nil {
-		r.logger.WarnContext(ctx, "The rehearsal could not be registered with Chronicle; it is tried again on its next use", "rehearsal", name, "namespace", string(production), "error", err)
+		r.logger.WarnContext(ctx, "The rehearsal could not be registered with Chronicle; it is tried again on its next use", "rehearsal", string(registration.Name), "namespace", string(production), "error", err)
 		return
 	}
-	r.logger.InfoContext(ctx, "The rehearsal is registered with Chronicle", "rehearsal", name, "namespace", string(production), "allowMerge", allowMerge)
+	r.logger.InfoContext(ctx, "The rehearsal is registered with Chronicle", "rehearsal", string(registration.Name), "namespace", string(production), "allowMerge", registration.AllowMerge)
 }
 
 // eventStore opens the event store of a namespace and, for a rehearsal's namespace, first

@@ -49,30 +49,45 @@ func TestLiveManualHTTPExampleUsesRealListenerProviderAndBorrowedResources(t *te
 	server := httptest.NewServer(app)
 	t.Cleanup(server.Close)
 	client := &http.Client{Timeout: 3 * time.Second}
-	perform := func(authenticated bool) (int, []byte) {
-		t.Helper()
-		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/authors?page=1&pageSize=1&sortby=Name&sortDirection=asc", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if authenticated {
-			request.Header.Set("Authorization", "Bearer provider-fixture-reader")
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(response.Body)
-		if closeErr := response.Body.Close(); closeErr != nil {
-			t.Fatal(closeErr)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return response.StatusCode, body
-	}
 	f.record.reset()
-	status, body := perform(true)
+	status, body := performLiveProviderExampleRequest(t, client, server.URL, true)
+	assertLiveProviderExamplePage(t, status, body)
+	assertLivePushdown(t, f.record.snapshot(), database, "Authors", 1, 1)
+	f.record.reset()
+	status, body = performLiveProviderExampleRequest(t, client, server.URL, false)
+	if status != 403 || len(f.record.snapshot()) != 0 {
+		t.Fatal("denied manual example performed I/O", status, string(body))
+	}
+	if err := f.client.Ping(context.WithoutCancel(t.Context()), nil); err != nil {
+		t.Fatal("manual example closed borrowed client", err)
+	}
+}
+
+func performLiveProviderExampleRequest(t *testing.T, client *http.Client, url string, authenticated bool) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url+"/authors?page=1&pageSize=1&sortby=Name&sortDirection=asc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authenticated {
+		request.Header.Set("Authorization", "Bearer provider-fixture-reader")
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	if closeErr := response.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, body
+}
+
+func assertLiveProviderExamplePage(t *testing.T, status int, body []byte) {
+	t.Helper()
 	var envelope struct {
 		Data   []snapshot.Author `json:"data"`
 		Paging struct {
@@ -82,16 +97,8 @@ func TestLiveManualHTTPExampleUsesRealListenerProviderAndBorrowedResources(t *te
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		t.Fatal(err)
 	}
-	if status != 200 || len(envelope.Data) != 1 || envelope.Data[0].ID != 2 || envelope.Paging.Total != 2 {
+	switch {
+	case status != 200, len(envelope.Data) != 1, envelope.Data[0].ID != 2, envelope.Paging.Total != 2:
 		t.Fatal("manual HTTP example", status, string(body))
-	}
-	assertLivePushdown(t, f.record.snapshot(), database, "Authors", 1, 1)
-	f.record.reset()
-	status, body = perform(false)
-	if status != 403 || len(f.record.snapshot()) != 0 {
-		t.Fatal("denied manual example performed I/O", status, string(body))
-	}
-	if err := f.client.Ping(context.WithoutCancel(t.Context()), nil); err != nil {
-		t.Fatal("manual example closed borrowed client", err)
 	}
 }

@@ -57,7 +57,10 @@ func TestReadModelOwnsMultipleQueriesAndFrozenSnapshots(t *testing.T) {
 	catalog.Queries[0].ReadModelAuthorization.AllowAnonymous = false
 	p := build(t, r, queries.PipelineOptions{})
 	q, ok := p.Lookup("Shop.Product.All")
-	if !ok || q.ReadModelType() != reflect.TypeFor[Item]() || q.DataType() != reflect.TypeFor[[]Item]() {
+	if !ok {
+		t.Fatalf("registration = %+v, %v", q, ok)
+	}
+	if q.ReadModelType() != reflect.TypeFor[Item]() || q.DataType() != reflect.TypeFor[[]Item]() {
 		t.Fatalf("registration = %+v, %v", q, ok)
 	}
 	descriptor := q.Descriptor()
@@ -75,16 +78,27 @@ func TestReadModelOwnsMultipleQueriesAndFrozenSnapshots(t *testing.T) {
 func TestModelTagsAndExplicitMethodAuthorizationReplacement(t *testing.T) {
 	var r queries.Registry
 	mustRegister(t, queries.Register[taggedModel](&r, "Current", queries.Function(func(context.Context, queries.NoArguments) (*taggedModel, error) { return nil, nil }), queries.WithAuthorization[queries.NoArguments](metadata.Authorization{})))
-	q := r.Catalog().Queries[0]
-	if q.Identity() != "Shop.Stable.Current" || q.ReadModelAuthorization == nil || !q.ReadModelAuthorization.AllowAnonymous || q.Authorization == nil || q.Authorization.AllowAnonymous {
-		t.Fatalf("descriptor = %+v", q)
-	}
+	assertTaggedQueryDescriptor(t, r.Catalog().Queries[0])
 	p := build(t, &r, queries.PipelineOptions{})
 	result, err := p.Perform(context.Background(), "Shop.Stable.Current", queries.Request{})
 	if err != nil || result.IsAuthorized() {
 		t.Fatalf("result = %+v, %v", result.Details(), err)
 	}
 }
+
+func assertTaggedQueryDescriptor(t *testing.T, q metadata.Query) {
+	t.Helper()
+	if q.Identity() != "Shop.Stable.Current" {
+		t.Fatalf("descriptor = %+v", q)
+	}
+	if q.ReadModelAuthorization == nil || !q.ReadModelAuthorization.AllowAnonymous {
+		t.Fatalf("descriptor = %+v", q)
+	}
+	if q.Authorization == nil || q.Authorization.AllowAnonymous {
+		t.Fatalf("descriptor = %+v", q)
+	}
+}
+
 func TestExactOutputEligibility(t *testing.T) {
 	tests := []struct {
 		name     string

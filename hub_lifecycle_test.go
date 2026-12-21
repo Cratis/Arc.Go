@@ -51,25 +51,34 @@ func TestSSEHubRetainsFailedOpeningAndCapacityUntilShutdownJoin(t *testing.T) {
 	}
 	// Failed Open returned nil, but its timed-out stream cleanup is still owned.
 	c.control(t, "/subscribe", "q2", 1, hubQueryRequest(a), nil, 429)
-	if closes.Load() != 0 || stops.Load() != 0 {
-		t.Fatal("disposed before joining")
-	}
-	budget, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	err = a.Shutdown(budget)
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) || closes.Load() != 0 || stops.Load() != 0 {
-		t.Fatal(err, closes.Load(), stops.Load())
-	}
+	assertHubLifecycleShutdownWaitsForJoin(t, a, &closes, &stops)
 	close(joined)
-	budget, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+	budget, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := a.Shutdown(budget); err != nil {
 		t.Fatal(err)
 	}
-	if closes.Load() != 1 || stops.Load() != 1 {
+	switch {
+	case closes.Load() != 1, stops.Load() != 1:
 		t.Fatal(closes.Load(), stops.Load())
 	}
 }
+
+func assertHubLifecycleShutdownWaitsForJoin(t *testing.T, a *arc.Application, closes, stops *atomic.Int32) {
+	t.Helper()
+	switch {
+	case closes.Load() != 0, stops.Load() != 0:
+		t.Fatal("disposed before joining")
+	}
+	budget, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	err := a.Shutdown(budget)
+	cancel()
+	switch {
+	case !errors.Is(err, context.DeadlineExceeded), closes.Load() != 0, stops.Load() != 0:
+		t.Fatal(err, closes.Load(), stops.Load())
+	}
+}
+
 func TestSSEHubPostScopeIsIndependentAndShutdownClosesTransport(t *testing.T) {
 	type borrowedKey struct{}
 	opened := make(chan context.Context, 1)
@@ -98,7 +107,8 @@ func TestSSEHubPostScopeIsIndependentAndShutdownClosesTransport(t *testing.T) {
 	c := openTestHub(t, server, nil)
 	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), nil, 200)
 	ctx := <-opened
-	if ctx.Value(borrowedKey{}) != nil || ctx.Err() != nil {
+	switch {
+	case ctx.Value(borrowedKey{}) != nil, ctx.Err() != nil:
 		t.Fatal("borrowed POST context or canceled source", ctx.Err())
 	}
 	if err := state.Publish(t.Context(), builderModel{Name: "after POST returned"}); err != nil {
@@ -107,6 +117,11 @@ func TestSSEHubPostScopeIsIndependentAndShutdownClosesTransport(t *testing.T) {
 	if message := readSSEResult(t, c.reader); message["type"] != "QueryResult" {
 		t.Fatal(message)
 	}
+	assertHubLifecyclePostScopeShutdown(t, a, c, state)
+}
+
+func assertHubLifecyclePostScopeShutdown(t *testing.T, a *arc.Application, c *hubTestClient, state *observable.State[builderModel]) {
+	t.Helper()
 	budget, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := a.Shutdown(budget); err != nil {
@@ -119,6 +134,7 @@ func TestSSEHubPostScopeIsIndependentAndShutdownClosesTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestSSEHubPhysicalConnectionAndIDLimitsRejectWithoutEviction(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{Observable: arc.ObservableOptions{MaxConnections: 1, MaxQueryIDs: 1}})
 	if err != nil {

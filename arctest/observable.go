@@ -50,18 +50,13 @@ var errCaptureComplete = errors.New("arctest observable capture complete")
 // Results are subscriber-local snapshots; callers own them after Capture returns.
 // ctx supplies trusted identity, tenant and correlation metadata.
 func (s *ObservableQueryScenario[R]) Capture(ctx context.Context, request queries.Request, options CaptureOptions) ([]queries.Result[R], error) {
-	if s == nil || s.scenario == nil || ctx == nil || options.MaxResults < 0 || options.MaxBytes < 0 || options.Timeout < 0 {
+	if s == nil || s.scenario == nil {
 		return nil, queries.ErrInvalidRegistration
 	}
-	if options.MaxResults == 0 {
-		options.MaxResults = 16
+	if ctx == nil || !options.valid() {
+		return nil, queries.ErrInvalidRegistration
 	}
-	if options.MaxBytes == 0 {
-		options.MaxBytes = 1 << 20
-	}
-	if options.Timeout == 0 {
-		options.Timeout = 5 * time.Second
-	}
+	options = options.withDefaults()
 	work, cancel := context.WithTimeout(ctx, options.Timeout)
 	defer cancel()
 	results := []queries.Result[R]{}
@@ -82,6 +77,23 @@ func (s *ObservableQueryScenario[R]) Capture(ctx context.Context, request querie
 		return nil
 	})
 	return results, withoutCaptureComplete(err)
+}
+
+func (o CaptureOptions) valid() bool {
+	return o.MaxResults >= 0 && o.MaxBytes >= 0 && o.Timeout >= 0
+}
+
+func (o CaptureOptions) withDefaults() CaptureOptions {
+	if o.MaxResults == 0 {
+		o.MaxResults = 16
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 1 << 20
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 5 * time.Second
+	}
+	return o
 }
 
 // Only remove our explicit stop marker, never an accompanying provider/cleanup

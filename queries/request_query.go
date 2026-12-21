@@ -15,80 +15,131 @@ import (
 // names reject case-insensitive duplicates; unknown envelope members are permissive.
 // Paging integer tokens must fit int32; only positive size enables paging.
 func ReadQUERY(body []byte) (Request, error) {
-	fail := func(err error) (Request, error) { return Request{}, &ReadError{Malformed: true, Cause: err} }
 	envelope, err := readObject(body, "arguments", "paging", "sorting")
 	if err != nil {
-		return fail(err)
+		return Request{}, malformedQuery(err)
 	}
-	raw := map[string]any{}
-	var p Parameters
-	if arguments, ok := envelope["arguments"]; ok && !bytes.Equal(bytes.TrimSpace(arguments), []byte("null")) {
-		entries, err := readNamedObject(arguments, nil)
-		if err != nil {
-			return fail(err)
-		}
-		for k, v := range entries {
-			raw[k] = v
-		}
+	raw, err := readQueryArguments(envelope["arguments"])
+	if err != nil {
+		return Request{}, malformedQuery(err)
 	}
-	if paging, ok := envelope["paging"]; ok && !bytes.Equal(bytes.TrimSpace(paging), []byte("null")) {
-		fields, err := readObject(paging, "page", "pagesize")
-		if err != nil {
-			return fail(err)
-		}
-		var page, size int32
-		if node, ok := fields["page"]; ok {
-			if err := json.Unmarshal(node, &page); err != nil {
-				return fail(err)
-			}
-			if bytes.Equal(bytes.TrimSpace(node), []byte("null")) {
-				return fail(ErrMalformedRequest)
-			}
-		}
-		if node, ok := fields["pagesize"]; ok {
-			if err := json.Unmarshal(node, &size); err != nil {
-				return fail(err)
-			}
-			if bytes.Equal(bytes.TrimSpace(node), []byte("null")) {
-				return fail(ErrMalformedRequest)
-			}
-		}
-		if size > 0 {
-			p.Paging = Paging{Page: PageNumber(page), Size: PageSize(size), IsPaged: true}
-		}
+	paging, err := readQueryPaging(envelope["paging"])
+	if err != nil {
+		return Request{}, malformedQuery(err)
 	}
-	if sorting, ok := envelope["sorting"]; ok && !bytes.Equal(bytes.TrimSpace(sorting), []byte("null")) {
-		fields, err := readObject(sorting, "field", "direction")
-		if err != nil {
-			return fail(err)
-		}
-		var field string
-		if node, ok := fields["field"]; ok {
-			if err := json.Unmarshal(node, &field); err != nil {
-				return fail(err)
-			}
-		}
-		if field != "" {
-			direction := "ascending"
-			if node, ok := fields["direction"]; ok && !bytes.Equal(bytes.TrimSpace(node), []byte("null")) {
-				if err := json.Unmarshal(node, &direction); err != nil {
-					return fail(err)
-				}
-			}
-			d, err := ParseSortDirection(direction)
-			if err != nil {
-				return Request{}, &ReadError{Cause: &SortingError{Field: "sorting.direction", Cause: err}}
-			}
-			p.Sorting = Sorting{Field: SortField(field), Direction: d}
-		}
+	sorting, err := readQuerySorting(envelope["sorting"])
+	if err != nil {
+		return Request{}, err
 	}
 	a, err := NewArguments(raw)
 	if err != nil {
-		return fail(err)
+		return Request{}, malformedQuery(err)
 	}
 	a.source = queryInput
-	return NewRequest(a, p), nil
+	return NewRequest(a, Parameters{Paging: paging, Sorting: sorting}), nil
 }
+
+func malformedQuery(cause error) *ReadError {
+	return &ReadError{Malformed: true, Cause: cause}
+}
+
+func readQueryArguments(body json.RawMessage) (map[string]any, error) {
+	raw := map[string]any{}
+	if !hasQueryValue(body) {
+		return raw, nil
+	}
+	entries, err := readNamedObject(body, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range entries {
+		raw[k] = v
+	}
+	return raw, nil
+}
+
+func readQueryPaging(body json.RawMessage) (Paging, error) {
+	if !hasQueryValue(body) {
+		return Paging{}, nil
+	}
+	fields, err := readObject(body, "page", "pagesize")
+	if err != nil {
+		return Paging{}, err
+	}
+	page, err := readPagingInteger(fields["page"])
+	if err != nil {
+		return Paging{}, err
+	}
+	size, err := readPagingInteger(fields["pagesize"])
+	if err != nil {
+		return Paging{}, err
+	}
+	if size <= 0 {
+		return Paging{}, nil
+	}
+	return Paging{Page: PageNumber(page), Size: PageSize(size), IsPaged: true}, nil
+}
+
+func readPagingInteger(node json.RawMessage) (int32, error) {
+	var value int32
+	if node == nil {
+		return value, nil
+	}
+	if err := json.Unmarshal(node, &value); err != nil {
+		return 0, err
+	}
+	if isQueryNull(node) {
+		return 0, ErrMalformedRequest
+	}
+	return value, nil
+}
+
+func readQuerySorting(body json.RawMessage) (Sorting, error) {
+	if !hasQueryValue(body) {
+		return Sorting{}, nil
+	}
+	fields, err := readObject(body, "field", "direction")
+	if err != nil {
+		return Sorting{}, malformedQuery(err)
+	}
+	var field string
+	if node := fields["field"]; node != nil {
+		if err := json.Unmarshal(node, &field); err != nil {
+			return Sorting{}, malformedQuery(err)
+		}
+	}
+	if field == "" {
+		return Sorting{}, nil
+	}
+	direction, err := readQuerySortDirection(fields["direction"])
+	if err != nil {
+		return Sorting{}, err
+	}
+	return Sorting{Field: SortField(field), Direction: direction}, nil
+}
+
+func readQuerySortDirection(node json.RawMessage) (SortDirection, error) {
+	direction := "ascending"
+	if hasQueryValue(node) {
+		if err := json.Unmarshal(node, &direction); err != nil {
+			return 0, malformedQuery(err)
+		}
+	}
+	d, err := ParseSortDirection(direction)
+	if err != nil {
+		return 0, &ReadError{Cause: &SortingError{Field: "sorting.direction", Cause: err}}
+	}
+	return d, nil
+}
+
+func hasQueryValue(node json.RawMessage) bool {
+	return node != nil && !isQueryNull(node)
+}
+
+func isQueryNull(node json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(node), []byte("null"))
+}
+
 func readObject(body []byte, names ...string) (map[string]json.RawMessage, error) {
 	declared := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -113,6 +164,20 @@ func readNamedObject(body []byte, declared map[string]bool) (map[string]json.Raw
 	if token != json.Delim('{') {
 		return nil, ErrMalformedRequest
 	}
+	entries, err := readNamedEntries(decoder, declared)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.Join(ErrMalformedRequest, err)
+	}
+	return entries, nil
+}
+
+func readNamedEntries(decoder *json.Decoder, declared map[string]bool) (map[string]json.RawMessage, error) {
 	entries := map[string]json.RawMessage{}
 	seen := map[string]bool{}
 	for decoder.More() {
@@ -125,7 +190,7 @@ func readNamedObject(body []byte, declared map[string]bool) (map[string]json.Raw
 			return nil, ErrMalformedRequest
 		}
 		key := strings.ToLower(name)
-		if seen[key] && (declared == nil || declared[key]) {
+		if seen[key] && requiresUniqueName(declared, key) {
 			return nil, ErrMalformedRequest
 		}
 		seen[key] = true
@@ -135,11 +200,9 @@ func readNamedObject(body []byte, declared map[string]bool) (map[string]json.Raw
 		}
 		entries[name] = raw
 	}
-	if _, err := decoder.Token(); err != nil {
-		return nil, err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return nil, errors.Join(ErrMalformedRequest, err)
-	}
 	return entries, nil
+}
+
+func requiresUniqueName(declared map[string]bool, key string) bool {
+	return declared == nil || declared[key]
 }

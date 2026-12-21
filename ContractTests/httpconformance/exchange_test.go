@@ -56,26 +56,21 @@ func disposition(c requestCase, a, b exchange) ([]allowance, []string) {
 	differences := compare(a, b)
 	get := requestCase{"plain-paging-control", "page/GET", "GET", "/api/plain?page=1&pageSize=2", ""}
 	query := requestCase{"plain-paging-control", "page/QUERY", "QUERY", "/api/plain", `{"paging":{"page":1,"pageSize":2}}`}
-	if c != get && c != query || len(differences) != 2 || a.Status != http.StatusOK || b.Status != http.StatusOK {
+	switch {
+	case c != get && c != query, len(differences) != 2, a.Status != http.StatusOK, b.Status != http.StatusOK:
 		return nil, differences
 	}
 	// Headers and every other JSON path still use the unchanged strict comparator.
 	want := []string{`$.paging.page: C# "1"; Go "0"`, `$.paging.size: C# "2"; Go "0"`}
-	if !reflect.DeepEqual(differences, want) || !plainControlEnvelope(a, c.Method, "1", "2") || !plainControlEnvelope(b, c.Method, "0", "0") {
+	switch {
+	case !reflect.DeepEqual(differences, want), !plainControlEnvelope(a, c.Method, "1", "2"), !plainControlEnvelope(b, c.Method, "0", "0"):
 		return nil, differences
 	}
 	return []allowance{{"ordinary-list-unpaged", "$.paging.page"}, {"ordinary-list-unpaged", "$.paging.size"}}, nil
 }
 
 func plainControlEnvelope(e exchange, method, page, size string) bool {
-	if checkEnvelope(e) != nil || e.Header.Get("Content-Type") != "application/json; charset=utf-8" {
-		return false
-	}
-	cache := ""
-	if method == "QUERY" {
-		cache = "no-store"
-	}
-	if e.Header.Get("Cache-Control") != cache {
+	if !plainControlHeaders(e, method) {
 		return false
 	}
 	v, err := decode(e.Body)
@@ -83,14 +78,8 @@ func plainControlEnvelope(e exchange, method, page, size string) bool {
 		return false
 	}
 	m, ok := v.(map[string]any)
-	if !ok || len(m) != 11 || m["isSuccess"] != true || m["isReady"] != true || m["isAuthorized"] != true || m["isValid"] != true || m["hasExceptions"] != false || m["exceptionStackTrace"] != "" {
+	if !ok || !plainControlSuccessMetadata(m) {
 		return false
-	}
-	for _, field := range []string{"validationResults", "exceptionMessages"} {
-		values, ok := m[field].([]any)
-		if !ok || len(values) != 0 {
-			return false
-		}
 	}
 	paging := map[string]any{"page": json.Number(page), "size": json.Number(size), "totalItems": json.Number("0"), "totalPages": json.Number("0")}
 	data, err := json.Marshal(rows())
@@ -98,7 +87,7 @@ func plainControlEnvelope(e exchange, method, page, size string) bool {
 		return false
 	}
 	membership, err := decode(data)
-	return err == nil && reflect.DeepEqual(m["paging"], paging) && reflect.DeepEqual(m["data"], membership)
+	return err == nil && matchesPlainControlPayload(m, paging, membership)
 }
 
 func diffJSON(path string, a, b any) []string {
@@ -108,40 +97,22 @@ func diffJSON(path string, a, b any) []string {
 	am, aok := a.(map[string]any)
 	bm, bok := b.(map[string]any)
 	if aok && bok {
-		keys := map[string]bool{}
-		for k := range am {
-			keys[k] = true
-		}
-		for k := range bm {
-			keys[k] = true
-		}
-		ordered := make([]string, 0, len(keys))
-		for k := range keys {
-			ordered = append(ordered, k)
-		}
-		sort.Strings(ordered)
-		var result []string
-		for _, k := range ordered {
-			av, ap := am[k]
-			bv, bp := bm[k]
-			if !ap || !bp {
-				result = append(result, fmt.Sprintf("%s.%s: presence C# %t; Go %t", path, k, ap, bp))
-				continue
-			}
-			result = append(result, diffJSON(path+"."+k, av, bv)...)
-		}
-		return result
+		return diffExchangeJSONObject(path, am, bm)
 	}
 	aa, aok := a.([]any)
 	ba, bok := b.([]any)
-	if aok && bok && len(aa) == len(ba) {
-		var result []string
-		for i := range aa {
-			result = append(result, diffJSON(fmt.Sprintf("%s[%d]", path, i), aa[i], ba[i])...)
-		}
-		return result
+	if exchangeArraysAlign(aok, bok, aa, ba) {
+		return diffExchangeJSONArray(path, aa, ba)
 	}
 	return []string{fmt.Sprintf("%s: C# %#v; Go %#v", path, a, b)}
+}
+
+func diffExchangeJSONArray(path string, a, b []any) []string {
+	var result []string
+	for i := range a {
+		result = append(result, diffJSON(fmt.Sprintf("%s[%d]", path, i), a[i], b[i])...)
+	}
+	return result
 }
 
 // decode preserves integer width, null/presence, and array order. Only object
@@ -164,46 +135,11 @@ func value(d *json.Decoder) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if t == json.Delim('{') {
-		m := map[string]any{}
-		for d.More() {
-			key, err := d.Token()
-			if err != nil {
-				return nil, err
-			}
-			name, ok := key.(string)
-			if !ok {
-				return nil, fmt.Errorf("invalid object key")
-			}
-			if _, exists := m[name]; exists {
-				return nil, fmt.Errorf("duplicate object member %q", name)
-			}
-			v, err := value(d)
-			if err != nil {
-				return nil, err
-			}
-			m[name] = v
-		}
-		end, err := d.Token()
-		if err != nil || end != json.Delim('}') {
-			return nil, fmt.Errorf("invalid object terminator: %v", err)
-		}
-		return m, nil
-	}
-	if t == json.Delim('[') {
-		a := []any{}
-		for d.More() {
-			v, err := value(d)
-			if err != nil {
-				return nil, err
-			}
-			a = append(a, v)
-		}
-		end, err := d.Token()
-		if err != nil || end != json.Delim(']') {
-			return nil, fmt.Errorf("invalid array terminator: %v", err)
-		}
-		return a, nil
+	switch t {
+	case json.Delim('{'):
+		return decodeExchangeObject(d)
+	case json.Delim('['):
+		return decodeExchangeArray(d)
 	}
 	if _, ok := t.(json.Delim); ok {
 		return nil, fmt.Errorf("unexpected delimiter %v", t)
@@ -232,4 +168,106 @@ func checkEnvelope(e exchange) error {
 		}
 	}
 	return nil
+}
+
+func plainControlSuccessMetadata(m map[string]any) bool {
+	switch {
+	case len(m) != 11, m["isSuccess"] != true, m["isReady"] != true, m["isAuthorized"] != true, m["isValid"] != true, m["hasExceptions"] != false, m["exceptionStackTrace"] != "":
+		return false
+	}
+	for _, field := range []string{"validationResults", "exceptionMessages"} {
+		values, ok := m[field].([]any)
+		if !ok || len(values) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesPlainControlPayload(envelope map[string]any, paging map[string]any, membership any) bool {
+	return reflect.DeepEqual(envelope["paging"], paging) && reflect.DeepEqual(envelope["data"], membership)
+}
+
+func decodeExchangeObject(d *json.Decoder) (any, error) {
+	m := map[string]any{}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, ok := key.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid object key")
+		}
+		if _, exists := m[name]; exists {
+			return nil, fmt.Errorf("duplicate object member %q", name)
+		}
+		v, err := value(d)
+		if err != nil {
+			return nil, err
+		}
+		m[name] = v
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') {
+		return nil, fmt.Errorf("invalid object terminator: %v", err)
+	}
+	return m, nil
+}
+
+func decodeExchangeArray(d *json.Decoder) (any, error) {
+	a := []any{}
+	for d.More() {
+		v, err := value(d)
+		if err != nil {
+			return nil, err
+		}
+		a = append(a, v)
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim(']') {
+		return nil, fmt.Errorf("invalid array terminator: %v", err)
+	}
+	return a, nil
+}
+
+func diffExchangeJSONObject(path string, am, bm map[string]any) []string {
+	keys := map[string]bool{}
+	for k := range am {
+		keys[k] = true
+	}
+	for k := range bm {
+		keys[k] = true
+	}
+	ordered := make([]string, 0, len(keys))
+	for k := range keys {
+		ordered = append(ordered, k)
+	}
+	sort.Strings(ordered)
+	var result []string
+	for _, k := range ordered {
+		av, ap := am[k]
+		bv, bp := bm[k]
+		if !ap || !bp {
+			result = append(result, fmt.Sprintf("%s.%s: presence C# %t; Go %t", path, k, ap, bp))
+			continue
+		}
+		result = append(result, diffJSON(path+"."+k, av, bv)...)
+	}
+	return result
+}
+
+func plainControlHeaders(e exchange, method string) bool {
+	if checkEnvelope(e) != nil || e.Header.Get("Content-Type") != "application/json; charset=utf-8" {
+		return false
+	}
+	cache := ""
+	if method == "QUERY" {
+		cache = "no-store"
+	}
+	return e.Header.Get("Cache-Control") == cache
+}
+
+func exchangeArraysAlign(aok, bok bool, a, b []any) bool {
+	return aok && bok && len(a) == len(b)
 }

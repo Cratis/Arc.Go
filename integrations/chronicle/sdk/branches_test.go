@@ -113,12 +113,17 @@ func TestBranchesStartFromTheRehearsalTheWorkRunsIn(t *testing.T) {
 		"Default register Staging allowing merge", "Default start Simulation/s-2 from Staging",
 		"acme get Simulation/s-1", "acme open Simulation", "Default merge Staging",
 	}
-	if len(*calls) != len(want) {
-		t.Fatal(*calls)
+	assertBranchCatalogCalls(t, *calls, want)
+}
+
+func assertBranchCatalogCalls(t *testing.T, calls, want []string) {
+	t.Helper()
+	if len(calls) != len(want) {
+		t.Fatal(calls)
 	}
 	for i := range want {
-		if (*calls)[i] != want[i] {
-			t.Fatal("branches work on the catalog of the tenant's production namespace", *calls)
+		if calls[i] != want[i] {
+			t.Fatal("branches work on the catalog of the tenant's production namespace", calls)
 		}
 	}
 }

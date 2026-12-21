@@ -28,28 +28,55 @@ func transportOrigin(text string) (string, error) {
 		return text, nil
 	}
 	u, err := url.Parse(text)
-	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || !validTransportOriginURL(u) {
 		return "", ErrInvalidOptions
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
 		return "", ErrInvalidOptions
 	}
-	port := u.Port()
-	if port == "80" && u.Scheme == "http" || port == "443" && u.Scheme == "https" {
-		port = ""
-	}
+	port := transportOriginPort(u)
 	if strings.Contains(host, "*") || strings.ContainsAny(host, " \t\r\n") {
 		return "", ErrInvalidOptions
 	}
+	return u.Scheme + "://" + formatTransportOriginHost(host, port), nil
+}
+
+func validTransportOriginURL(u *url.URL) bool {
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Host == "" || u.User != nil {
+		return false
+	}
+	return !hasTransportOriginSuffix(u)
+}
+
+func hasTransportOriginSuffix(u *url.URL) bool {
+	return u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != ""
+}
+
+func transportOriginPort(u *url.URL) string {
+	port := u.Port()
+	if port == "80" && u.Scheme == "http" {
+		return ""
+	}
+	if port == "443" && u.Scheme == "https" {
+		return ""
+	}
+	return port
+}
+
+func formatTransportOriginHost(host, port string) string {
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 	if port != "" {
 		host += ":" + port
 	}
-	return u.Scheme + "://" + host, nil
+	return host
 }
+
 func (a *Application) hubOriginAllowed(r *http.Request) bool {
 	values := headerValues(r.Header, "Origin")
 	if len(values) == 0 {
@@ -68,6 +95,10 @@ func (a *Application) hubOriginAllowed(r *http.Request) bool {
 	if origin == "null" {
 		return false
 	}
+	return matchesHubRequestOrigin(r, origin)
+}
+
+func matchesHubRequestOrigin(r *http.Request, origin string) bool {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
@@ -102,26 +133,40 @@ func (a *Application) hubOwner(r *http.Request, id string, opening bool) (stream
 			if err != nil || evidence == "" {
 				return streaming.ConnectionOwner{}, "", errors.Join(errHubOwner, err)
 			}
-		} else if opening {
-			var err error
-			evidence, err = opaqueHubID()
-			if err != nil {
+		} else {
+			fallback, ok, err := fallbackHubOwnerEvidence(r, id, opening)
+			if !ok {
 				return streaming.ConnectionOwner{}, "", err
 			}
-		} else {
-			for _, cookie := range r.Cookies() {
-				if cookie.Name == hubCookiePrefix+id {
-					if evidence != "" {
-						return streaming.ConnectionOwner{}, "", streaming.ErrControl
-					}
-					evidence = cookie.Value
-				}
-			}
+			evidence = fallback
 		}
 	}
 	owner, err := streaming.NewConnectionOwner(r.Context(), evidence)
 	return owner, evidence, err
 }
+
+func fallbackHubOwnerEvidence(r *http.Request, id string, opening bool) (string, bool, error) {
+	if opening {
+		evidence, err := opaqueHubID()
+		return evidence, err == nil, err
+	}
+	return hubOwnerCookieEvidence(r, id)
+}
+
+func hubOwnerCookieEvidence(r *http.Request, id string) (string, bool, error) {
+	evidence := ""
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != hubCookiePrefix+id {
+			continue
+		}
+		if evidence != "" {
+			return "", false, streaming.ErrControl
+		}
+		evidence = cookie.Value
+	}
+	return evidence, true, nil
+}
+
 func (a *Application) setHubCookie(w http.ResponseWriter, r *http.Request, id, evidence string) {
 	principal, _ := identity.PrincipalFrom(r.Context())
 	if principal.IsAuthenticated() || a.options.Observable.AnonymousOwner != nil {

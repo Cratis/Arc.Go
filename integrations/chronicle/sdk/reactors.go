@@ -18,7 +18,7 @@ import (
 // produce an invalid delivery that ReactorCommands refuses before command execution.
 // CausedBy is deliberately not translated to a principal or roles.
 func DeliveryFrom(event events.Context, delivery reactors.Delivery) integration.Delivery {
-	if event.Store != delivery.Store || event.Namespace != delivery.Namespace || event.Sequence != delivery.Sequence || event.SourceID != delivery.Partition || event.SequenceNumber != delivery.SequenceNumber {
+	if !matchesDelivery(event, delivery) {
 		return integration.Delivery{}
 	}
 	value := integration.Delivery{ID: delivery.ID(), Coordinates: integration.Coordinates{Store: integration.StoreName(delivery.Store), Namespace: integration.Namespace(delivery.Namespace), Sequence: integration.SequenceID(delivery.Sequence)}, Correlation: correlation.ID([16]byte(event.CorrelationID)), Replay: event.ObservationState&events.ObservationReplay != 0}
@@ -26,6 +26,14 @@ func DeliveryFrom(event events.Context, delivery reactors.Delivery) integration.
 		value.Causes = append(value.Causes, integration.Cause{Occurred: cause.Occurred, Type: cause.Type, Properties: maps.Clone(cause.Properties)})
 	}
 	return value
+}
+
+func matchesDelivery(event events.Context, delivery reactors.Delivery) bool {
+	return event.Store == delivery.Store &&
+		event.Namespace == delivery.Namespace &&
+		event.Sequence == delivery.Sequence &&
+		event.SourceID == delivery.Partition &&
+		event.SequenceNumber == delivery.SequenceNumber
 }
 
 type commandEffects struct {
@@ -43,13 +51,18 @@ func CommandEffects(bridge *integration.ReactorCommands, types ...reflect.Type) 
 	}
 	result := &commandEffects{bridge: bridge, types: map[reflect.Type]bool{}}
 	for _, typ := range types {
-		if typ == nil || typ.Kind() == reflect.Interface || result.types[typ] {
+		if !result.canClaim(typ) {
 			return nil, integration.ErrInvalid
 		}
 		result.types[typ] = true
 	}
 	return result, nil
 }
+
+func (h *commandEffects) canClaim(typ reflect.Type) bool {
+	return typ != nil && typ.Kind() != reflect.Interface && !h.types[typ]
+}
+
 func (h *commandEffects) CanHandleReturnType(typ reflect.Type) bool { return h.types[typ] }
 func (h *commandEffects) CanHandle(_ reactors.SideEffectContext, value any) bool {
 	return h.types[reflect.TypeOf(value)]

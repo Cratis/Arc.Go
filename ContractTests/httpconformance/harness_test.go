@@ -93,31 +93,7 @@ func (h *processHost) originWithActivation(ctx context.Context, requireActivatio
 	defer timer.Stop()
 	select {
 	case line := <-h.output.ready:
-		var ready struct {
-			Kind       string             `json:"kind"`
-			BaseURL    string             `json:"baseUrl"`
-			Activation *fixtureActivation `json:"activation,omitempty"`
-		}
-		d := json.NewDecoder(bytes.NewBufferString(line))
-		d.DisallowUnknownFields()
-		if err := d.Decode(&ready); err != nil {
-			return "", fmt.Errorf("readiness: %w: %s", err, line)
-		}
-		if _, err := d.Token(); err != io.EOF {
-			return "", fmt.Errorf("trailing readiness JSON")
-		}
-		if ready.Kind != "httpconformance-ready" {
-			return "", fmt.Errorf("unexpected readiness %q", ready.Kind)
-		}
-		if requireActivation || ready.Activation != nil {
-			if err := validateActivation(ready.Activation); err != nil {
-				return "", err
-			}
-		}
-		if err := validateOrigin(ready.BaseURL); err != nil {
-			return "", err
-		}
-		return ready.BaseURL, nil
+		return decodeHostOrigin(hostReadinessLine{text: line, requireActivation: requireActivation})
 	case <-h.done:
 		return "", fmt.Errorf("host exited before readiness: %w\n%s", h.waitErr, h.output.String())
 	case <-ctx.Done():
@@ -194,22 +170,7 @@ func retainHost(t *testing.T, h *processHost, cleanup error) {
 		t.Error(err)
 		return
 	}
-	name := strings.ReplaceAll(t.Name(), "/", "-") + "-" + filepath.Base(h.cmd.Path)
-	data, err := json.MarshalIndent(struct {
-		PID     int
-		Joined  bool
-		Exit    int
-		Cleanup string
-	}{h.cmd.Process.Pid, joined, exitCode, fmt.Sprint(cleanup)}, "", "  ")
-	if err == nil {
-		err = os.WriteFile(filepath.Join(output, name+"-join.json"), append(data, '\n'), 0600)
-	}
-	if err != nil {
-		t.Error(err)
-	}
-	if err := os.WriteFile(filepath.Join(output, name+".log"), []byte(h.output.String()), 0600); err != nil {
-		t.Error(err)
-	}
+	writeHostEvidence(t, h, hostEvidenceLocation{output: output, joined: joined, exitCode: exitCode, cleanup: cleanup})
 }
 func validateOrigin(origin string) error {
 	u, err := url.Parse(origin)
@@ -217,7 +178,13 @@ func validateOrigin(origin string) error {
 		return err
 	}
 	port, err := strconv.Atoi(u.Port())
-	if err != nil || port < 1 || port > 65535 || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	switch {
+	case err != nil,
+		port < 1,
+		port > 65535,
+		u.Scheme != "http",
+		u.Hostname() != "127.0.0.1",
+		hasHostOriginExtras(u):
 		return fmt.Errorf("unsafe host origin %q", origin)
 	}
 	return nil
@@ -378,5 +345,74 @@ func TestRejectUnsafeOrigins(t *testing.T) {
 		if validateOrigin(origin) == nil {
 			t.Errorf("accepted %q", origin)
 		}
+	}
+}
+
+type hostReadinessLine struct {
+	text              string
+	requireActivation bool
+}
+
+func decodeHostOrigin(line hostReadinessLine) (string, error) {
+	var ready struct {
+		Kind       string             `json:"kind"`
+		BaseURL    string             `json:"baseUrl"`
+		Activation *fixtureActivation `json:"activation,omitempty"`
+	}
+	d := json.NewDecoder(bytes.NewBufferString(line.text))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&ready); err != nil {
+		return "", fmt.Errorf("readiness: %w: %s", err, line.text)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return "", fmt.Errorf("trailing readiness JSON")
+	}
+	if ready.Kind != "httpconformance-ready" {
+		return "", fmt.Errorf("unexpected readiness %q", ready.Kind)
+	}
+	if line.requireActivation || ready.Activation != nil {
+		if err := validateActivation(ready.Activation); err != nil {
+			return "", err
+		}
+	}
+	if err := validateOrigin(ready.BaseURL); err != nil {
+		return "", err
+	}
+	return ready.BaseURL, nil
+}
+
+func writeHostEvidence(t *testing.T, h *processHost, evidence hostEvidenceLocation) {
+	t.Helper()
+	name := strings.ReplaceAll(t.Name(), "/", "-") + "-" + filepath.Base(h.cmd.Path)
+	data, err := json.MarshalIndent(struct {
+		PID     int
+		Joined  bool
+		Exit    int
+		Cleanup string
+	}{h.cmd.Process.Pid, evidence.joined, evidence.exitCode, fmt.Sprint(evidence.cleanup)}, "", "  ")
+	if err == nil {
+		err = os.WriteFile(filepath.Join(evidence.output, name+"-join.json"), append(data, '\n'), 0600)
+	}
+	if err != nil {
+		t.Error(err)
+	}
+	if err := os.WriteFile(filepath.Join(evidence.output, name+".log"), []byte(h.output.String()), 0600); err != nil {
+		t.Error(err)
+	}
+}
+
+type hostEvidenceLocation struct {
+	output   string
+	joined   bool
+	exitCode int
+	cleanup  error
+}
+
+func hasHostOriginExtras(u *url.URL) bool {
+	switch {
+	case u.User != nil, u.Path != "", u.RawQuery != "", u.ForceQuery, u.Fragment != "":
+		return true
+	default:
+		return false
 	}
 }

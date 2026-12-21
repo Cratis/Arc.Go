@@ -27,13 +27,15 @@ import (
 	"github.com/cratis/arc.go/tenancy"
 )
 
+type initialSSEOriginCase struct {
+	name, authority, fetchSite string
+	origins                    []string
+	wildcard                   bool
+	want                       int
+}
+
 func TestSSEInitialSubscriptionOriginPrecedesInputAndAuthentication(t *testing.T) {
-	for _, tc := range []struct {
-		name, authority, fetchSite string
-		origins                    []string
-		wildcard                   bool
-		want                       int
-	}{
+	for _, tc := range []initialSSEOriginCase{
 		{name: "same origin with default port", origins: []string{"http://APP.Example:80"}, want: 414},
 		{name: "TLS with default port", authority: "https://app.example", origins: []string{"https://APP.EXAMPLE:443"}, want: 414},
 		{name: "nondefault port", authority: "https://APP.example:8443", origins: []string{"https://app.example:08443"}, want: 414},
@@ -62,35 +64,7 @@ func TestSSEInitialSubscriptionOriginPrecedesInputAndAuthentication(t *testing.T
 		{name: "wildcard rejects origin lists", origins: []string{"http://app.example https://other.example"}, wildcard: true, want: 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var authCalls atomic.Int32
-			origins := []string{"https://allowed.example:443", "null"}
-			if tc.wildcard {
-				origins = append(origins, "  * ")
-			}
-			a := initialSSETestApp(t, arc.Options{
-				Observable: arc.ObservableOptions{SingleRequestSubscribe: true, AllowedOrigins: origins},
-				Authentication: []authentication.Handler{authentication.HandlerFunc(func(context.Context, *http.Request) (authentication.Result, error) {
-					authCalls.Add(1)
-					return authentication.Anonymous(), nil
-				})},
-			})
-			authority := tc.authority
-			if authority == "" {
-				authority = "http://app.example"
-			}
-			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, authority+sseHub+"?subscribe="+strings.Repeat("!", 4097), nil)
-			for _, origin := range tc.origins {
-				r.Header.Add("Origin", origin)
-			}
-			r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
-			r.Header.Set("X-Forwarded-Host", "forwarded.example")
-			r.Header.Set("X-Forwarded-Proto", "https")
-			r.Header.Set("Forwarded", "host=forwarded.example;proto=https")
-			w := httptest.NewRecorder()
-			a.ServeHTTP(w, r)
-			if w.Code != tc.want || w.Body.Len() != 0 || authCalls.Load() != 0 {
-				t.Fatalf("status/body/authentication calls = %d/%q/%d; want %d/empty/0", w.Code, w.Body.String(), authCalls.Load(), tc.want)
-			}
+			assertInitialSSEOriginPrecedence(t, tc)
 		})
 	}
 }
@@ -108,14 +82,16 @@ func initialSSETestApp(t *testing.T, options arc.Options) *arc.Application {
 	return a
 }
 
+type initialSSEInputCase struct {
+	name, query, origin string
+	disabled            bool
+	want                int
+}
+
 func TestSSEInitialSubscriptionRejectsDisabledAndMalformedInput(t *testing.T) {
 	encode := base64.RawURLEncoding.EncodeToString
 	valid := encode([]byte(`{"queryId":"q","request":{"queryName":"Observe"}}`))
-	for _, tc := range []struct {
-		name, query, origin string
-		disabled            bool
-		want                int
-	}{
+	for _, tc := range []initialSSEInputCase{
 		{name: "off by default", query: "subscribe=" + valid, disabled: true, want: 400},
 		{name: "origin also checked when disabled", query: "subscribe=" + valid, origin: "https://other.example", disabled: true, want: 403},
 		{name: "bare parameter", query: "subscribe", want: 400},
@@ -157,7 +133,10 @@ func TestSSEInitialSubscriptionAdvertisesCapabilityOnlyWhenEnabled(t *testing.T)
 			response := openSSE(t, server, http.MethodGet, sseHub, "")
 			frame := readSSEResult(t, bufio.NewReader(response.Body))
 			flag, present := frame["supportsSingleRequestSubscribe"]
-			if frame["type"] != "Connected" || present != enabled || enabled && flag != true {
+			switch {
+			case frame["type"] != "Connected",
+				present != enabled,
+				enabled && flag != true:
 				t.Fatal(frame)
 			}
 		})
@@ -181,7 +160,12 @@ func TestSSEInitialSubscriptionUsesQueryAuthorization(t *testing.T) {
 	reader := bufio.NewReader(response.Body)
 	assertInitialSSEConnected(t, response, reader)
 	frame := readSSEResult(t, reader)
-	if frame["type"] != "Unauthorized" || frame["queryId"] != "q" || frame["revision"] != float64(2) || frame["payload"] != nil || calls.Load() != 0 {
+	switch {
+	case frame["type"] != "Unauthorized",
+		frame["queryId"] != "q",
+		frame["revision"] != float64(2),
+		frame["payload"] != nil,
+		calls.Load() != 0:
 		t.Fatal(frame, calls.Load())
 	}
 }
@@ -292,10 +276,19 @@ func assertInitialSSEConnected(t *testing.T, response *http.Response, reader *bu
 	}
 	frame := readSSEResult(t, reader)
 	id, ok := frame["payload"].(string)
-	if frame["type"] != "Connected" || frame["supportsSingleRequestSubscribe"] != true || !ok || id == "" {
+	switch {
+	case frame["type"] != "Connected",
+		frame["supportsSingleRequestSubscribe"] != true,
+		!ok,
+		id == "":
 		t.Fatal(frame)
 	}
 	return id
+}
+
+type initialSSEReplicaCase struct {
+	name string
+	done <-chan struct{}
 }
 
 func TestSSEInitialSubscriptionWorksAcrossReplicasAndJoinsOnCancellation(t *testing.T) {
@@ -310,40 +303,9 @@ func TestSSEInitialSubscriptionWorksAcrossReplicasAndJoinsOnCancellation(t *test
 		[]*arc.Application{first, second}[(count.Add(1)-1)%2].ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	for _, replica := range []struct {
-		name string
-		done <-chan struct{}
-	}{{"first", firstDone}, {"second", secondDone}} {
+	for _, replica := range []initialSSEReplicaCase{{"first", firstDone}, {"second", secondDone}} {
 		t.Run(replica.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			r, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+initialSSEPath(t, first), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.Header.Set("Origin", server.URL)
-			setInitialSSEHeaders(r)
-			response, err := server.Client().Do(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := response.Body.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-			reader := bufio.NewReader(response.Body)
-			assertInitialSSEConnected(t, response, reader)
-			frame := readSSEResult(t, reader)
-			if frame["type"] != "QueryResult" || frame["queryId"] != "q" || frame["revision"] != float64(2) || frame["payload"].(map[string]any)["data"].(map[string]any)["name"] != replica.name+"/ada/tenantA/Staging" {
-				t.Fatal(frame)
-			}
-			cancel()
-			select {
-			case <-replica.done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("subscription source did not exit after request cancellation")
-			}
+			exerciseInitialSSEReplica(t, first, server, replica)
 		})
 	}
 }
@@ -407,6 +369,105 @@ func initialSSEReplica(t *testing.T, name string) (*arc.Application, <-chan stru
 	if err := b.WithRehearsal(rehearsals.Definition{Name: "Staging"}); err != nil {
 		t.Fatal(err)
 	}
+	registerInitialSSEReplicaQuery(t, b, name, done)
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, done
+}
+
+func assertInitialSSEOriginPrecedence(t *testing.T, tc initialSSEOriginCase) {
+	t.Helper()
+	var authCalls atomic.Int32
+	origins := []string{"https://allowed.example:443", "null"}
+	if tc.wildcard {
+		origins = append(origins, "  * ")
+	}
+	a := initialSSETestApp(t, arc.Options{
+		Observable: arc.ObservableOptions{SingleRequestSubscribe: true, AllowedOrigins: origins},
+		Authentication: []authentication.Handler{authentication.HandlerFunc(func(context.Context, *http.Request) (authentication.Result, error) {
+			authCalls.Add(1)
+			return authentication.Anonymous(), nil
+		})},
+	})
+	r := initialSSEOriginRequest(t.Context(), tc)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	switch {
+	case w.Code != tc.want,
+		w.Body.Len() != 0,
+		authCalls.Load() != 0:
+		t.Fatalf("status/body/authentication calls = %d/%q/%d; want %d/empty/0", w.Code, w.Body.String(), authCalls.Load(), tc.want)
+	}
+}
+
+func initialSSEOriginRequest(ctx context.Context, tc initialSSEOriginCase) *http.Request {
+	authority := tc.authority
+	if authority == "" {
+		authority = "http://app.example"
+	}
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, authority+sseHub+"?subscribe="+strings.Repeat("!", 4097), nil)
+	for _, origin := range tc.origins {
+		r.Header.Add("Origin", origin)
+	}
+	r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+	r.Header.Set("X-Forwarded-Host", "forwarded.example")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("Forwarded", "host=forwarded.example;proto=https")
+	return r
+}
+
+func exerciseInitialSSEReplica(t *testing.T, first *arc.Application, server *httptest.Server, replica initialSSEReplicaCase) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	response := openInitialSSEReplica(t, ctx, first, server)
+	reader := bufio.NewReader(response.Body)
+	assertInitialSSEConnected(t, response, reader)
+	assertInitialSSEReplicaResult(t, reader, replica.name)
+	cancel()
+	select {
+	case <-replica.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription source did not exit after request cancellation")
+	}
+}
+
+func assertInitialSSEReplicaResult(t *testing.T, reader *bufio.Reader, name string) {
+	t.Helper()
+	frame := readSSEResult(t, reader)
+	switch {
+	case frame["type"] != "QueryResult",
+		frame["queryId"] != "q",
+		frame["revision"] != float64(2),
+		frame["payload"].(map[string]any)["data"].(map[string]any)["name"] != name+"/ada/tenantA/Staging":
+		t.Fatal(frame)
+	}
+}
+
+func openInitialSSEReplica(t *testing.T, ctx context.Context, first *arc.Application, server *httptest.Server) *http.Response {
+	t.Helper()
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+initialSSEPath(t, first), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Origin", server.URL)
+	setInitialSSEHeaders(r)
+	response, err := server.Client().Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := response.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return response
+}
+
+func registerInitialSSEReplicaQuery(t *testing.T, b *arc.Builder, name string, done chan struct{}) {
+	t.Helper()
 	if err := queries.RegisterObservable[builderModel](b, "Observe", queries.Function(func(ctx context.Context, _ queries.NoArguments) (observable.Source[builderModel], error) {
 		principal, _ := identity.PrincipalFrom(ctx)
 		tenant, _ := tenancy.TenantFrom(ctx)
@@ -423,9 +484,4 @@ func initialSSEReplica(t *testing.T, name string) (*arc.Application, <-chan stru
 	}), queries.WithAuthorization[queries.NoArguments](metadata.Authorization{})); err != nil {
 		t.Fatal(err)
 	}
-	a, err := buildStarted(t, b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a, done
 }

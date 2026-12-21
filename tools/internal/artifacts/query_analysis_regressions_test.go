@@ -19,7 +19,8 @@ func TestAnalyzedQueryRejectsPinnedRouteHelperMetacharacters(t *testing.T) {
 				t.Fatal(err)
 			}
 			output, err := renderTypeScriptQueries(graph)
-			if err == nil || !strings.Contains(err.Error(), "22.48.2 route parameter helper") || output != nil {
+			switch {
+			case err == nil, !strings.Contains(err.Error(), "22.48.2 route parameter helper"), output != nil:
 				t.Fatal("unsafe parameter accepted", err)
 			}
 		})
@@ -66,7 +67,8 @@ func TestAnalyzedSnapshotRejectsNullableCollectionElements(t *testing.T) {
 				t.Fatal("actual nullable element contract erased")
 			}
 			output, err := renderTypeScriptQueries(graph)
-			if err == nil || !strings.Contains(err.Error(), "unsupported snapshot collection") || output != nil {
+			switch {
+			case err == nil, !strings.Contains(err.Error(), "unsupported snapshot collection"), output != nil:
 				t.Fatal("nullable element proxy accepted", err)
 			}
 		})

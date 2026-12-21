@@ -49,9 +49,7 @@ func TestRunWithResourcesExplicitMetadataFreshScopesAndNoRetention(t *testing.T)
 			}
 			previous = s
 			retained = s
-			if metadata := execution.Capture(ctx); metadata.Principal.IsAuthenticated() || metadata.Tenant.IsSet() || metadata.CorrelationID.IsZero() || metadata.ReceivedAt.IsZero() {
-				t.Error("metadata")
-			}
+			assertIsolatedJobMetadata(t, ctx)
 			_, err := execution.Resolve[*jobResource](ctx, s)
 			return err
 		})
@@ -65,9 +63,7 @@ func TestRunWithResourcesExplicitMetadataFreshScopesAndNoRetention(t *testing.T)
 	if calls != 2 {
 		t.Fatal(calls)
 	}
-	if _, err := execution.Resolve[*jobResource](context.Background(), retained); !errors.Is(err, execution.ErrScopeExpired) {
-		t.Fatal("scope retained", err)
-	}
+	assertJobScopeReleased(t, retained)
 	if err := p.Close(parent); err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +71,23 @@ func TestRunWithResourcesExplicitMetadataFreshScopesAndNoRetention(t *testing.T)
 		t.Fatal("scope retained in provider", closed)
 	}
 }
+
+func assertJobScopeReleased(t *testing.T, retained *execution.Scope) {
+	t.Helper()
+	if _, err := execution.Resolve[*jobResource](context.Background(), retained); !errors.Is(err, execution.ErrScopeExpired) {
+		t.Fatal("scope retained", err)
+	}
+}
+
+func assertIsolatedJobMetadata(t *testing.T, ctx context.Context) {
+	t.Helper()
+	metadata := execution.Capture(ctx)
+	switch {
+	case metadata.Principal.IsAuthenticated(), metadata.Tenant.IsSet(), metadata.CorrelationID.IsZero(), metadata.ReceivedAt.IsZero():
+		t.Error("metadata")
+	}
+}
+
 func TestRunWithResourcesJoinsCallbackAndCleanupErrors(t *testing.T) {
 	callback := errors.New("callback")
 	cleanup := errors.New("cleanup")
@@ -101,25 +114,14 @@ func TestRunWithResourcesCancellationAndBoundedCleanup(t *testing.T) {
 		closed := false
 		p := jobProvider(t, func(context.Context, di.Resolver) (*jobResource, error) {
 			return &jobResource{close: func(ctx context.Context) error {
-				if ctx.Err() != nil {
-					t.Error("cleanup inherited cancellation")
-				}
-				deadline, ok := ctx.Deadline()
-				if !ok || time.Until(deadline) != 2*time.Second {
-					t.Error("budget", deadline)
-				}
+				assertJobCleanupBudget(t, ctx)
 				<-ctx.Done()
 				closed = true
 				return ctx.Err()
 			}}, nil
 		})
 		err := execution.RunWithResources(ctx, execution.ResourcesFrom(p), execution.Metadata{Principal: identity.System("jobs"), Tenant: tenancy.Default()}, 2*time.Second, func(ctx context.Context, s *execution.Scope) error {
-			if p, ok := identity.PrincipalFrom(ctx); !ok || !p.HasRole("jobs") {
-				t.Error("system metadata")
-			}
-			if id, _ := tenancy.TenantFrom(ctx); id != tenancy.Default() {
-				t.Error("tenant")
-			}
+			assertJobIdentityMetadata(t, ctx)
 			if _, err := execution.Resolve[*jobResource](ctx, s); err != nil {
 				return err
 			}
@@ -129,14 +131,41 @@ func TestRunWithResourcesCancellationAndBoundedCleanup(t *testing.T) {
 			}
 			return nil
 		})
-		if !closed || !errors.Is(err, context.Canceled) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(closed, err)
-		}
+		assertCanceledJobCleanup(t, closed, err)
 		if err := p.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	})
 }
+func assertJobCleanupBudget(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if ctx.Err() != nil {
+		t.Error("cleanup inherited cancellation")
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) != 2*time.Second {
+		t.Error("budget", deadline)
+	}
+}
+
+func assertJobIdentityMetadata(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if p, ok := identity.PrincipalFrom(ctx); !ok || !p.HasRole("jobs") {
+		t.Error("system metadata")
+	}
+	if id, _ := tenancy.TenantFrom(ctx); id != tenancy.Default() {
+		t.Error("tenant")
+	}
+}
+
+func assertCanceledJobCleanup(t *testing.T, closed bool, err error) {
+	t.Helper()
+	switch {
+	case !closed, !errors.Is(err, context.Canceled), !errors.Is(err, context.DeadlineExceeded):
+		t.Fatal(closed, err)
+	}
+}
+
 func TestRunWithResourcesDefaultCleanupTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := jobProvider(t, func(context.Context, di.Resolver) (*jobResource, error) {
@@ -173,7 +202,8 @@ func TestRunWithResourcesCleansUpPanicAndJoinsDiagnostics(t *testing.T) {
 		panic(payload)
 	})
 	var diagnostic *execution.PanicError
-	if !closed || !errors.As(err, &diagnostic) || diagnostic.Value != payload || !errors.Is(err, cleanup) {
+	switch {
+	case !closed, !errors.As(err, &diagnostic), diagnostic.Value != payload, !errors.Is(err, cleanup):
 		t.Fatal("panic identity or cleanup", err, closed)
 	}
 	if err := p.Close(context.Background()); err != nil {
@@ -183,11 +213,12 @@ func TestRunWithResourcesCleansUpPanicAndJoinsDiagnostics(t *testing.T) {
 func TestRunWithResourcesInvalidArgumentsAndAlreadyCanceledContext(t *testing.T) {
 	calls := 0
 	call := func(context.Context, *execution.Scope) error { calls++; return nil }
-	for _, tc := range []struct {
+	type invalidJobCase struct {
 		ctx     context.Context
 		call    func(context.Context, *execution.Scope) error
 		timeout time.Duration
-	}{{nil, call, 0}, {context.Background(), nil, 0}, {context.Background(), call, -1}} {
+	}
+	for _, tc := range []invalidJobCase{{nil, call, 0}, {context.Background(), nil, 0}, {context.Background(), call, -1}} {
 		if err := execution.RunWithResources(tc.ctx, nil, execution.Metadata{}, tc.timeout, tc.call); !errors.Is(err, execution.ErrInvalidArgument) {
 			t.Fatal(err)
 		}
