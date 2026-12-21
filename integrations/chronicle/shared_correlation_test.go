@@ -57,7 +57,10 @@ func (f *notifyingFactory) notify(origin eventsequences.Origin, result c.CommitR
 	f.mu.Lock()
 	var callbacks []*observationSubscription
 	for subscription := range f.subscriptions {
-		if subscription.active && origin != (eventsequences.Origin{}) && subscription.origin == origin {
+		switch {
+		case !subscription.active, origin == (eventsequences.Origin{}), subscription.origin != origin:
+			continue
+		default:
 			subscription.calls.Add(1)
 			callbacks = append(callbacks, subscription)
 		}
@@ -103,38 +106,7 @@ type SharedCorrelationCommand struct {
 func TestSameCorrelationOwnerCommitCannotPoisonAnotherCommand(t *testing.T) {
 	for _, firstRejects := range []bool{true, false} {
 		t.Run(map[bool]string{true: "rejected first", false: "committed first"}[firstRejects], func(t *testing.T) {
-			factory := &notifyingFactory{}
-			builder, err := arc.NewBuilder(arc.Options{})
-			must(t, err)
-			integration, err := c.New(c.Options{StoreResolver: func(context.Context, commands.CommandContext) (c.Coordinates, error) {
-				return c.Coordinates{Store: "store", Namespace: "tenant", Sequence: "event-log"}, nil
-			}, Transactions: factory, Events: catalog{}, Appends: factory})
-			must(t, err)
-			must(t, integration.Install(builder))
-			secondEntered := make(chan struct{})
-			firstFinished := make(chan struct{})
-			must(t, commands.Register[SharedCorrelationCommand](builder, commands.Handle(func(command SharedCorrelationCommand, ctx context.Context) (Changed, error) {
-				if command.First {
-					select {
-					case <-secondEntered:
-					case <-ctx.Done():
-						return Changed{}, ctx.Err()
-					}
-				} else {
-					close(secondEntered)
-					select {
-					case <-firstFinished:
-					case <-ctx.Done():
-						return Changed{}, ctx.Err()
-					}
-				}
-				name := "accept"
-				if command.Reject {
-					name = "reject"
-				}
-				return Changed{Name: name}, nil
-			}), commands.WithNoResponse[SharedCorrelationCommand]()))
-			app := start(t, builder)
+			app, firstFinished := newSharedCorrelationApp(t)
 			ctx := correlation.WithID(t.Context(), correlation.ID{1})
 			type execution struct {
 				result commands.Result[any]
@@ -153,14 +125,59 @@ func TestSameCorrelationOwnerCommitCannotPoisonAnotherCommand(t *testing.T) {
 			}()
 			for range 2 {
 				got := <-results
-				if got.reject {
-					if got.result.IsSuccess() || !errors.Is(got.err, c.ErrInvalid) || got.result.Completion().Disposition != commands.NotCommitted {
-						t.Errorf("rejected execution = %+v, %v; completion = %+v", got.result.Details(), got.err, got.result.Completion())
-					}
-				} else if !got.result.IsSuccess() || got.err != nil || got.result.Completion().Disposition != commands.Committed {
-					t.Errorf("accepted execution = %+v, %v; completion = %+v", got.result.Details(), got.err, got.result.Completion())
-				}
+				assertSharedCorrelationExecution(t, got.result, got.err, got.reject)
 			}
 		})
+	}
+}
+
+func newSharedCorrelationApp(t *testing.T) (*arc.Application, chan struct{}) {
+	t.Helper()
+	factory := &notifyingFactory{}
+	builder, err := arc.NewBuilder(arc.Options{})
+	must(t, err)
+	integration, err := c.New(c.Options{StoreResolver: func(context.Context, commands.CommandContext) (c.Coordinates, error) {
+		return c.Coordinates{Store: "store", Namespace: "tenant", Sequence: "event-log"}, nil
+	}, Transactions: factory, Events: catalog{}, Appends: factory})
+	must(t, err)
+	must(t, integration.Install(builder))
+	secondEntered := make(chan struct{})
+	firstFinished := make(chan struct{})
+	must(t, commands.Register[SharedCorrelationCommand](builder, commands.Handle(func(command SharedCorrelationCommand, ctx context.Context) (Changed, error) {
+		if command.First {
+			select {
+			case <-secondEntered:
+			case <-ctx.Done():
+				return Changed{}, ctx.Err()
+			}
+		} else {
+			close(secondEntered)
+			select {
+			case <-firstFinished:
+			case <-ctx.Done():
+				return Changed{}, ctx.Err()
+			}
+		}
+		name := "accept"
+		if command.Reject {
+			name = "reject"
+		}
+		return Changed{Name: name}, nil
+	}), commands.WithNoResponse[SharedCorrelationCommand]()))
+	return start(t, builder), firstFinished
+}
+
+func assertSharedCorrelationExecution(t *testing.T, result commands.Result[any], err error, reject bool) {
+	t.Helper()
+	if reject {
+		switch {
+		case result.IsSuccess(), !errors.Is(err, c.ErrInvalid), result.Completion().Disposition != commands.NotCommitted:
+			t.Errorf("rejected execution = %+v, %v; completion = %+v", result.Details(), err, result.Completion())
+		}
+		return
+	}
+	switch {
+	case !result.IsSuccess(), err != nil, result.Completion().Disposition != commands.Committed:
+		t.Errorf("accepted execution = %+v, %v; completion = %+v", result.Details(), err, result.Completion())
 	}
 }
