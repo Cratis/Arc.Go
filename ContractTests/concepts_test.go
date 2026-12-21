@@ -117,7 +117,11 @@ func TestConceptFieldsKeepTheirOwnCodecs(t *testing.T) {
 	if !reflect.DeepEqual(got, model) {
 		t.Fatalf("round trip = %#v, want %#v", got, model)
 	}
+	assertContractConceptFieldRepresentations(t, data)
+}
 
+func assertContractConceptFieldRepresentations(t *testing.T, data []byte) {
+	t.Helper()
 	// Check actual encoded fields only in contract tests, never on Arc's hot path.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -165,7 +169,8 @@ func TestInvalidConceptsFailDuringPlanning(t *testing.T) {
 			assertInvalid := func(err error) {
 				t.Helper()
 				var typeErr *fconcepts.TypeError
-				if !errors.Is(err, fconcepts.ErrInvalidConcept) || !errors.As(err, &typeErr) || typeErr.Reason != tc.reason {
+				switch {
+				case !errors.Is(err, fconcepts.ErrInvalidConcept), !errors.As(err, &typeErr), typeErr.Reason != tc.reason:
 					t.Fatalf("error = %v, want inspectable %s", err, tc.reason)
 				}
 			}
