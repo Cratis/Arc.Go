@@ -40,33 +40,7 @@ func TestProductionCLIObservableMixedFamilyPublication(t *testing.T) {
 		t.Fatalf("regeneration: %v\n%s", err, output)
 	}
 	assertOutputInventory(t, dir, before)
-	count := 0
-	if err := filepath.WalkDir(filepath.Join(dir, "web"), func(file string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(filepath.Join(dir, "web"), file)
-		if err != nil {
-			return err
-		}
-		expected := filepath.Join(fixture, "Generated", rel)
-		if os.Getenv("ARC_UPDATE_OBSERVABLE_FIXTURE") == "1" {
-			put(t, expected, string(get(t, file)))
-		}
-		if !bytes.Equal(get(t, expected), get(t, file)) {
-			t.Fatalf("stale production fixture: %s", rel)
-		}
-		count++
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if count != 17 {
-		t.Fatalf("incomplete fixture: %d files", count)
-	}
+	assertObservablePublicationFixture(t, dir, fixture)
 	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, "testdata/observable_consumer_test.go")))
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
@@ -93,6 +67,37 @@ func TestProductionCLIObservableMixedFamilyPublication(t *testing.T) {
 	}
 	if bytes.Contains(get(t, filepath.Join(dir, "web", "Shop", "Tasks", "Single.ts")), []byte("ObservableQueryFor")) {
 		t.Fatal("stale observable proxy after snapshot transition")
+	}
+}
+
+func assertObservablePublicationFixture(t *testing.T, dir, fixture string) {
+	t.Helper()
+	count := 0
+	if err := filepath.WalkDir(filepath.Join(dir, "web"), func(file string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(filepath.Join(dir, "web"), file)
+		if err != nil {
+			return err
+		}
+		expected := filepath.Join(fixture, "Generated", rel)
+		if os.Getenv("ARC_UPDATE_OBSERVABLE_FIXTURE") == "1" {
+			put(t, expected, string(get(t, file)))
+		}
+		if !bytes.Equal(get(t, expected), get(t, file)) {
+			t.Fatalf("stale production fixture: %s", rel)
+		}
+		count++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != 17 {
+		t.Fatalf("incomplete fixture: %d files", count)
 	}
 }
 
@@ -186,7 +191,9 @@ func TestObservableCollectionsRejectUnsupportedClientIdentityBeforePublication(t
 		t.Run(field, func(t *testing.T) {
 			dir := consumer(t)
 			put(t, filepath.Join(dir, "input.go"), "//arc:namespace Shop\npackage consumer\nimport \"github.com/cratis/arc.go/observable\"\ntype Embedded struct { ID string `json:\"id\"` }\n//arc:readmodel\ntype Task struct { "+field+" }\nfunc (Task) Watch() (observable.Source[[]Task],error) { return nil,nil }\n")
-			if err := Generate(t.Context(), Config{Dir: dir, TypeScriptOut: "web"}); err == nil || !strings.Contains(err.Error(), "identity") && !strings.Contains(err.Error(), "ID/Id") {
+			err := Generate(t.Context(), Config{Dir: dir, TypeScriptOut: "web"})
+			switch {
+			case err == nil, !strings.Contains(err.Error(), "identity") && !strings.Contains(err.Error(), "ID/Id"):
 				t.Fatalf("unsupported identity accepted: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, Filename)); !os.IsNotExist(err) {
