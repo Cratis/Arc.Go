@@ -20,17 +20,14 @@ func TestGETControlsCaseFoldingNonpositivePagingAndWaitExclusion(t *testing.T) {
 	request, err := queries.ReadGET(url.Values{"PAGESIZE": {"0"}, "PAGE": {"bad"}, "SORTBY": {"name"}, "SORTDIRECTION": {"DeSc"}, "waitForFirstResult": {"true"}, "WAITFORFIRSTRESULTTIMEOUT": {"30"}, "name": {"Ada"}})
 	mustRegister(t, err)
 	p := request.Parameters()
-	if !p.Paging.IsPaged || p.Paging.Size != 0 || p.Paging.Page != 0 || p.Sorting.Direction != queries.Descending || p.Sorting.Field != "name" {
+	switch {
+	case !p.Paging.IsPaged, p.Paging.Size != 0, p.Paging.Page != 0, p.Sorting.Direction != queries.Descending, p.Sorting.Field != "name":
 		t.Fatalf("parameters = %+v", p)
 	}
 	if len(request.Arguments().Entries()) != 1 {
 		t.Fatalf("arguments = %+v", request.Arguments().Entries())
 	}
-	for _, values := range []url.Values{{"page": {"0"}, "PAGE": {"1"}}, {"pageSize": {"1", "2"}}, {"waitForFirstResult": {"1"}, "WAITFORFIRSTRESULT": {"2"}}} {
-		if _, err := queries.ReadGET(values); !errors.Is(err, queries.ErrMalformedRequest) {
-			t.Fatal(err)
-		}
-	}
+	assertDuplicateGETControls(t)
 	for _, size := range []string{"bad", "2147483648", ""} {
 		request, err := queries.ReadGET(url.Values{"pageSize": {size}, "page": {"9"}})
 		mustRegister(t, err)
@@ -44,15 +41,18 @@ func TestGETControlsCaseFoldingNonpositivePagingAndWaitExclusion(t *testing.T) {
 		t.Fatal("invalid page or incomplete sorting")
 	}
 }
+
+type queryEnvelopeCase struct {
+	name      string
+	body      string
+	malformed bool
+	semantic  bool
+	paged     bool
+	direction queries.SortDirection
+}
+
 func TestQUERYEnvelopeIntegerGrammarAndDirectionDefaults(t *testing.T) {
-	tests := []struct {
-		name      string
-		body      string
-		malformed bool
-		semantic  bool
-		paged     bool
-		direction queries.SortDirection
-	}{
+	tests := []queryEnvelopeCase{
 		{name: "unknown fields", body: `{"extension":{"anything":[]},"arguments":{"unknown":{"x":1}}}`},
 		{name: "positive size", body: `{"paging":{"page":2,"pageSize":10}}`, paged: true},
 		{name: "zero size", body: `{"paging":{"page":2,"pageSize":0}}`},
@@ -72,22 +72,7 @@ func TestQUERYEnvelopeIntegerGrammarAndDirectionDefaults(t *testing.T) {
 		{name: "unknown direction", body: `{"sorting":{"field":"name","direction":"random"}}`, semantic: true},
 	}
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			r, err := queries.ReadQUERY([]byte(tc.body))
-			if tc.malformed || tc.semantic {
-				var read *queries.ReadError
-				if !errors.As(err, &read) || read.Malformed != tc.malformed {
-					t.Fatalf("error = %v", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r.Parameters().Paging.IsPaged != tc.paged || r.Parameters().Sorting.Direction != tc.direction {
-				t.Fatalf("parameters = %+v", r.Parameters())
-			}
-		})
+		t.Run(tc.name, func(t *testing.T) { checkQueryEnvelope(t, tc) })
 	}
 	reader := queries.BodyRequestReader{}
 	if reader.Method() != "QUERY" || reader.ResponseCacheControl() != "no-store" {
@@ -102,16 +87,13 @@ func TestQUERYEnvelopeIntegerGrammarAndDirectionDefaults(t *testing.T) {
 func TestMalformedQUERYIntegerRetainsOneActualDecoderCause(t *testing.T) {
 	for _, body := range []string{`{"paging":{"page":"no","pageSize":2}}`, `{"paging":{"page":1,"pageSize":"no"}}`} {
 		_, err := queries.ReadQUERY([]byte(body))
-		var read *queries.ReadError
-		var decoder *json.UnmarshalTypeError
-		if !errors.Is(err, queries.ErrMalformedRequest) || !errors.As(err, &read) || !read.Malformed || !errors.As(err, &decoder) || errors.Unwrap(read) != decoder {
-			t.Fatalf("decoder identity lost for %s: %#v", body, err)
-		}
+		assertQUERYIntegerDecoderCause(t, body, err)
 	}
 	first, second := errors.New("first cause"), errors.New("second cause")
 	joined := errors.Join(first, second)
 	read := &queries.ReadError{Malformed: true, Cause: joined}
-	if errors.Unwrap(read) != joined || !errors.Is(read, first) || !errors.Is(read, second) || !errors.Is(read, queries.ErrMalformedRequest) {
+	switch {
+	case errors.Unwrap(read) != joined, !errors.Is(read, first), !errors.Is(read, second), !errors.Is(read, queries.ErrMalformedRequest):
 		t.Fatal("genuine joined causes were changed")
 	}
 	if errors.Is(&queries.ReadError{Cause: first}, queries.ErrMalformedRequest) {
@@ -129,15 +111,7 @@ func TestReaderDirectionFindingsAndGenericSortingRejections(t *testing.T) {
 			member = "sorting.direction"
 			_, err = queries.ReadQUERY([]byte(`{"sorting":{"field":"name","direction":"no"}}`))
 		}
-		var sorting *queries.SortingError
-		var read *queries.ReadError
-		if !errors.Is(err, queries.ErrInvalidSorting) || !errors.As(err, &sorting) || !errors.As(err, &read) || read.Malformed {
-			t.Fatalf("%s sorting identities: %v", method, err)
-		}
-		want := []validation.Result{{Severity: validation.Error, Message: "The sort direction is not a recognized value.", Members: []string{member}, Reason: validation.MalformedRequest}}
-		if !reflect.DeepEqual(sorting.ValidationResults(), want) {
-			t.Fatalf("%s: %+v", method, sorting.ValidationResults())
-		}
+		assertReaderDirectionFindings(t, method, member, err)
 	}
 	for _, sorting := range []*queries.SortingError{{Field: "sortby"}, {Field: "sorting.field", Cause: queries.ErrInvalidSorting}, {Field: "sortDirection"}} {
 		if got := sorting.ValidationResults(); len(got) != 1 || got[0].Message != "The query sorting is invalid." {
@@ -173,8 +147,63 @@ func FuzzQUERYEnvelope(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, s string) {
 		r, err := queries.ReadQUERY([]byte(s))
-		if err == nil && r.Parameters().Paging.IsPaged && r.Parameters().Paging.Size <= 0 {
+		if err == nil && hasNonpositiveQUERYPaging(r) {
 			t.Fatal("QUERY enabled nonpositive paging")
 		}
 	})
+}
+
+func assertDuplicateGETControls(t *testing.T) {
+	t.Helper()
+	for _, values := range []url.Values{{"page": {"0"}, "PAGE": {"1"}}, {"pageSize": {"1", "2"}}, {"waitForFirstResult": {"1"}, "WAITFORFIRSTRESULT": {"2"}}} {
+		if _, err := queries.ReadGET(values); !errors.Is(err, queries.ErrMalformedRequest) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func checkQueryEnvelope(t *testing.T, tc queryEnvelopeCase) {
+	t.Helper()
+	r, err := queries.ReadQUERY([]byte(tc.body))
+	if tc.malformed || tc.semantic {
+		var read *queries.ReadError
+		if !errors.As(err, &read) || read.Malformed != tc.malformed {
+			t.Fatalf("error = %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Parameters().Paging.IsPaged != tc.paged || r.Parameters().Sorting.Direction != tc.direction {
+		t.Fatalf("parameters = %+v", r.Parameters())
+	}
+}
+
+func assertQUERYIntegerDecoderCause(t *testing.T, body string, err error) {
+	t.Helper()
+	var read *queries.ReadError
+	var decoder *json.UnmarshalTypeError
+	switch {
+	case !errors.Is(err, queries.ErrMalformedRequest), !errors.As(err, &read), !read.Malformed, !errors.As(err, &decoder), errors.Unwrap(read) != decoder:
+		t.Fatalf("decoder identity lost for %s: %#v", body, err)
+	}
+}
+
+func assertReaderDirectionFindings(t *testing.T, method, member string, err error) {
+	t.Helper()
+	var sorting *queries.SortingError
+	var read *queries.ReadError
+	switch {
+	case !errors.Is(err, queries.ErrInvalidSorting), !errors.As(err, &sorting), !errors.As(err, &read), read.Malformed:
+		t.Fatalf("%s sorting identities: %v", method, err)
+	}
+	want := []validation.Result{{Severity: validation.Error, Message: "The sort direction is not a recognized value.", Members: []string{member}, Reason: validation.MalformedRequest}}
+	if !reflect.DeepEqual(sorting.ValidationResults(), want) {
+		t.Fatalf("%s: %+v", method, sorting.ValidationResults())
+	}
+}
+
+func hasNonpositiveQUERYPaging(r queries.Request) bool {
+	return r.Parameters().Paging.IsPaged && r.Parameters().Paging.Size <= 0
 }
