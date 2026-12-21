@@ -53,7 +53,8 @@ func TestProductionCLIRejectsLegacyAdapterWithoutManifestOwnership(t *testing.T)
 		t.Fatal("adapter-only invocation did not emit an adapter")
 	}
 	before := outputInventory(t, dir)
-	if output, err := cli("-config", filepath.Join(dir, "profile.json")); err == nil || !bytes.Contains(output, []byte("no manifest ownership")) || !bytes.Contains(output, []byte("preserve and move")) {
+	switch output, err := cli("-config", filepath.Join(dir, "profile.json")); {
+	case err == nil, !bytes.Contains(output, []byte("no manifest ownership")), !bytes.Contains(output, []byte("preserve and move")):
 		t.Fatalf("legacy adapter silently adopted or missing remedy: %v\n%s", err, output)
 	}
 	assertOutputInventory(t, dir, before)
@@ -86,6 +87,26 @@ func TestProductionCLIPlansPublishesAndChecksActualRuntimeContract(t *testing.T)
 	if output, err := cli("-check"); err != nil {
 		t.Fatalf("production CLI check failed: %v\n%s", err, output)
 	}
+	assertProductionCLIWebFixtures(t, dir, fixture)
+	adapter := get(t, filepath.Join(dir, Filename))
+	switch {
+	case !bytes.Contains(adapter, []byte("ExpectGeneratedEndpoints")), !bytes.Contains(adapter, []byte("NewPortable[Echo]")), !bytes.Contains(adapter, []byte("WithResponseType[Echo, Listing]")):
+		t.Fatal("generated server/proxy agreement or rule registration absent")
+	}
+	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, filepath.Join(fixture, "contract_test.go.txt"))))
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
+	command.Dir = dir
+	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("generated runtime contract failed at fetchable tools pin: %v\n%s", err, output)
+	}
+	assertProductionCLIPreflightRefuses(t, dir, adapter, cli)
+}
+
+func assertProductionCLIWebFixtures(t *testing.T, dir, fixture string) {
+	t.Helper()
 	var inventory []string
 	if err := filepath.WalkDir(filepath.Join(dir, "web"), func(path string, item os.DirEntry, err error) error {
 		if err != nil {
@@ -116,19 +137,10 @@ func TestProductionCLIPlansPublishesAndChecksActualRuntimeContract(t *testing.T)
 	if strings.Join(expected, "\n") != strings.Join(inventory, "\n") {
 		t.Fatalf("incomplete production inventory: %v", inventory)
 	}
-	adapter := get(t, filepath.Join(dir, Filename))
-	if !bytes.Contains(adapter, []byte("ExpectGeneratedEndpoints")) || !bytes.Contains(adapter, []byte("NewPortable[Echo]")) || !bytes.Contains(adapter, []byte("WithResponseType[Echo, Listing]")) {
-		t.Fatal("generated server/proxy agreement or rule registration absent")
-	}
-	put(t, filepath.Join(dir, "contract_test.go"), string(get(t, filepath.Join(fixture, "contract_test.go.txt"))))
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	command := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
-	command.Dir = dir
-	command.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("generated runtime contract failed at fetchable tools pin: %v\n%s", err, output)
-	}
+}
+
+func assertProductionCLIPreflightRefuses(t *testing.T, dir string, adapter []byte, cli func(...string) ([]byte, error)) {
+	t.Helper()
 	// An unsupported source anywhere in the selected profile must not publish a
 	// changed adapter, proxy, manifest, or journal.
 	original := get(t, filepath.Join(dir, "web", manifestName))
