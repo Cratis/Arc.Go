@@ -39,11 +39,11 @@ func TestTheLoggingAuditWritesAStableEventAndASpanEvent(t *testing.T) {
 	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
 		t.Fatal(err)
 	}
-	if entry["level"] != "INFO" || entry["category"] != "audit" || entry["eventId"] != float64(9100) || entry["action"] != "RehearsalSelectionConfirmed" ||
-		entry["subject"] != "ada" || entry["tenant"] != "acme" || entry["rehearsal"] != "Staging" || entry["detail"] != "narrow" {
-		t.Fatal(entry)
-	}
-	if span.name != auditing.SpanEvent || span.attributes[auditing.AttributeAction] != "RehearsalSelectionConfirmed" || span.attributes[auditing.AttributeRehearsal] != "Staging" {
+	assertConfirmedRehearsalAuditEntry(t, entry)
+	switch {
+	case span.name != auditing.SpanEvent,
+		span.attributes[auditing.AttributeAction] != "RehearsalSelectionConfirmed",
+		span.attributes[auditing.AttributeRehearsal] != "Staging":
 		t.Fatal(span)
 	}
 }
@@ -56,7 +56,9 @@ func TestTheLoggingAuditCarriesTheRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	var entry map[string]any
-	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || entry["refusal"] != "not-available" || span.attributes[auditing.AttributeRefusal] != "not-available" {
+	err := json.Unmarshal(logs.Bytes(), &entry)
+	switch {
+	case err != nil, entry["refusal"] != "not-available", span.attributes[auditing.AttributeRefusal] != "not-available":
 		t.Fatal(entry, span, err)
 	}
 }
@@ -69,6 +71,29 @@ func TestActionsKeepTheirSharedEventIds(t *testing.T) {
 	} {
 		if int(action) != id {
 			t.Fatal(action, id)
+		}
+	}
+}
+
+type rehearsalAuditField struct {
+	key   string
+	value any
+}
+
+func assertConfirmedRehearsalAuditEntry(t *testing.T, entry map[string]any) {
+	t.Helper()
+	for _, field := range []rehearsalAuditField{
+		{"level", "INFO"},
+		{"category", "audit"},
+		{"eventId", float64(9100)},
+		{"action", "RehearsalSelectionConfirmed"},
+		{"subject", "ada"},
+		{"tenant", "acme"},
+		{"rehearsal", "Staging"},
+		{"detail", "narrow"},
+	} {
+		if entry[field.key] != field.value {
+			t.Fatal(entry)
 		}
 	}
 }
