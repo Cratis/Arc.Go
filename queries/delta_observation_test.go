@@ -72,16 +72,27 @@ func TestDeltaObservationSuppressionAndKnownHintsUseDeliveredMaskedBaseline(t *t
 		frames = append(frames, string(body))
 		return nil
 	})
-	if err != nil || len(frames) != 2 || retained != 0 {
+	switch {
+	case err != nil, len(frames) != 2, retained != 0:
 		t.Fatalf("run = %v, frames %d, bytes %d", err, len(frames), retained)
 	}
 	if strings.Contains(frames[0], `"changeSet"`) || !strings.Contains(frames[0], `"id":"a"`) {
 		t.Fatal(frames[0])
 	}
-	if strings.Contains(frames[1], `"data":`) || !strings.Contains(frames[1], `"added":[{"id":"c","name":"last","private":"masked"}]`) || !strings.Contains(frames[1], `"removed":[{"id":"a","name":"first","private":"masked"}]`) || strings.Contains(frames[1], "secret") || strings.Contains(frames[1], "suppressed") {
-		t.Fatal(frames[1])
-	}
+	assertMaskedDeltaFrame(t, frames[1])
 	mustRegister(t, o.Close(context.Background()))
+}
+
+func assertMaskedDeltaFrame(t *testing.T, frame string) {
+	t.Helper()
+	switch {
+	case strings.Contains(frame, `"data":`),
+		!strings.Contains(frame, `"added":[{"id":"c","name":"last","private":"masked"}]`),
+		!strings.Contains(frame, `"removed":[{"id":"a","name":"first","private":"masked"}]`),
+		strings.Contains(frame, "secret"),
+		strings.Contains(frame, "suppressed"):
+		t.Fatal(frame)
+	}
 }
 func TestDeltaObservationFailedDeliveryReleasesBaselineAndStopsSource(t *testing.T) {
 	p := observationPipeline(t, deltaRegistry(t), queries.PipelineOptions{})
@@ -93,7 +104,8 @@ func TestDeltaObservationFailedDeliveryReleasesBaselineAndStopsSource(t *testing
 	calls := 0
 	failure := errors.New("write failed")
 	err = o.Run(context.Background(), queries.ObservationOptions{TransferMode: queries.Delta, ReserveBaseline: func(n int64) (func(), error) { retained += n; return func() { retained -= n }, nil }}, func(queries.Result[any]) error { calls++; return failure })
-	if !errors.Is(err, failure) || calls != 1 || retained != 0 {
+	switch {
+	case !errors.Is(err, failure), calls != 1, retained != 0:
 		t.Fatalf("failure = %v, calls %d, bytes %d", err, calls, retained)
 	}
 	mustRegister(t, o.Close(context.Background()))
