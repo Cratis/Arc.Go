@@ -124,6 +124,10 @@ type rehearsalRequests struct {
 	app *arc.Application
 }
 
+func send(a *arc.Application, method, path string, principal *identity.Principal, headers ...string) *httptest.ResponseRecorder {
+	return rehearsalRequests{app: a}.send(method, path, principal, headers...)
+}
+
 func (host rehearsalRequests) send(method, path string, principal *identity.Principal, headers ...string) *httptest.ResponseRecorder {
 	var body *strings.Reader
 	if method == "POST" {
