@@ -63,7 +63,11 @@ func TestQueryIdentityAndPathPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(routes) != 2 || routes[0].Identity != "Acme.Tasks.Listing.Task.All" || routes[0].Path != tc.path || routes[1].Method != "QUERY" {
+			switch {
+			case len(routes) != 2,
+				routes[0].Identity != "Acme.Tasks.Listing.Task.All",
+				routes[0].Path != tc.path,
+				routes[1].Method != "QUERY":
 				t.Fatalf("routes = %#v", routes)
 			}
 		})
@@ -94,17 +98,7 @@ func TestNamespaceConflictsRestoreNames(t *testing.T) {
 	if routes[0].Path != "/api/tasks/create" {
 		t.Fatalf("route = %s", routes[0].Path)
 	}
-	catalog = metadata.Catalog{Version: 1, Queries: []metadata.Query{
-		{ReadModel: metadata.TypeName{Namespace: "Acme.Tasks", Name: "Task"}, Name: "All"},
-		{ReadModel: metadata.TypeName{Namespace: "Acme.Tasks", Name: "Task"}, Name: "Active"},
-	}}
-	routes, err = metadata.Resolve(catalog, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(routes) != 2 || routes[0].Path != "/api/tasks/active" || routes[1].Path != "/api/tasks/all" {
-		t.Fatalf("routes = %#v", routes)
-	}
+	assertQueryNamespaceConflictsRestoreNames(t, options)
 }
 
 func TestCollisionsAreDeterministicAndInspectable(t *testing.T) {
@@ -113,7 +107,11 @@ func TestCollisionsAreDeterministicAndInspectable(t *testing.T) {
 	catalog := metadata.Catalog{Version: 1, Commands: []metadata.Command{second, first}}
 	_, err := metadata.Resolve(catalog, metadata.DefaultOptions())
 	var collision *metadata.CollisionError
-	if !errors.As(err, &collision) || collision.Key != "POST /route/validate" || collision.First != "First" || collision.Second != "Second" {
+	switch {
+	case !errors.As(err, &collision),
+		collision.Key != "POST /route/validate",
+		collision.First != "First",
+		collision.Second != "Second":
 		t.Fatalf("error = %v", err)
 	}
 	catalog.Commands = []metadata.Command{first, second}
@@ -156,9 +154,7 @@ func TestDerivedCommandPathsAreValidated(t *testing.T) {
 			if (err != nil) != tc.rejects {
 				t.Fatalf("routes = %#v, error = %v; rejects = %v", routes, err, tc.rejects)
 			}
-			if err == nil && (len(routes) != 2 || routes[1].Path != "/create/validate") {
-				t.Fatalf("routes = %#v", routes)
-			}
+			assertDerivedCommandValidationRoute(t, routes, err)
 		})
 	}
 }
@@ -187,5 +183,33 @@ func TestInvalidMetadataFailsExplicitly(t *testing.T) {
 				t.Fatal("expected unsupported path error")
 			}
 		})
+	}
+}
+
+func assertQueryNamespaceConflictsRestoreNames(t *testing.T, options metadata.Options) {
+	t.Helper()
+	catalog := metadata.Catalog{Version: 1, Queries: []metadata.Query{
+		{ReadModel: metadata.TypeName{Namespace: "Acme.Tasks", Name: "Task"}, Name: "All"},
+		{ReadModel: metadata.TypeName{Namespace: "Acme.Tasks", Name: "Task"}, Name: "Active"},
+	}}
+	routes, err := metadata.Resolve(catalog, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case len(routes) != 2,
+		routes[0].Path != "/api/tasks/active",
+		routes[1].Path != "/api/tasks/all":
+		t.Fatalf("routes = %#v", routes)
+	}
+}
+
+func assertDerivedCommandValidationRoute(t *testing.T, routes []metadata.Endpoint, err error) {
+	t.Helper()
+	if err != nil {
+		return
+	}
+	if len(routes) != 2 || routes[1].Path != "/create/validate" {
+		t.Fatalf("routes = %#v", routes)
 	}
 }
