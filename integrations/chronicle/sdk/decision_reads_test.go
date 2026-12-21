@@ -80,10 +80,11 @@ func decisionProviderForTest(t *testing.T, connection *decisionNoRPC, options ..
 // never as a protected model. Successful classified acquisition and enrollment
 // need an issuing kernel; the tagged kernel contract covers them.
 func TestDecisionSDKAdmitsClassifiedModelsAndRefusesUnsupportedProvidersWithoutRPC(t *testing.T) {
-	for _, tc := range []struct {
+	type classificationCase struct {
 		name   string
 		option readmodels.ModelOption
-	}{
+	}
+	for _, tc := range []classificationCase{
 		{name: "low-level-provider"},
 		{name: "pii", option: readmodels.WithProtection(compliance.Property("name", compliance.Classification{PII: true}))},
 		{name: "subject", option: readmodels.WithProtection(compliance.Property("name", compliance.Classification{Encrypted: true}))},
@@ -91,33 +92,43 @@ func TestDecisionSDKAdmitsClassifiedModelsAndRefusesUnsupportedProvidersWithoutR
 		{name: "global", option: readmodels.WithProtection(compliance.Property("name", compliance.Classification{Encrypted: true, Scope: compliance.Global}))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			connection := &decisionNoRPC{}
-			var options []readmodels.ModelOption
-			if tc.option != nil {
-				options = append(options, tc.option)
-			}
-			provider := decisionProviderForTest(t, connection, options...)
-			participant, owner := decisionParticipantForTest(t, connection)
-			for _, detached := range []bool{false, true} {
-				var read *decisionRead[decisionModel]
-				var err error
-				if detached {
-					read, err = provider.detached(t.Context(), "source")
-				} else {
-					read, err = provider.acquire(t.Context(), "source", participant)
-				}
-				var refused *readmodels.DecisionReadRefused
-				if read != nil || !errors.As(err, &refused) || refused.Reason != readmodels.DecisionUnavailable {
-					t.Fatalf("read = %v, error = %v; want %s", read, err, readmodels.DecisionUnavailable)
-				}
-			}
-			if err := owner.Rollback(); err != nil {
-				t.Fatal(err)
-			}
-			if connection.calls != 0 || len(participant.unit.GetEvents()) != 0 {
-				t.Fatal("refusal acquired, appended or released", connection.calls)
-			}
+			checkUnsupportedDecisionProvider(t, tc.option)
 		})
+	}
+}
+
+func checkUnsupportedDecisionProvider(t *testing.T, option readmodels.ModelOption) {
+	connection := &decisionNoRPC{}
+	var options []readmodels.ModelOption
+	if option != nil {
+		options = append(options, option)
+	}
+	provider := decisionProviderForTest(t, connection, options...)
+	participant, owner := decisionParticipantForTest(t, connection)
+	for _, detached := range []bool{false, true} {
+		var read *decisionRead[decisionModel]
+		var err error
+		if detached {
+			read, err = provider.detached(t.Context(), "source")
+		} else {
+			read, err = provider.acquire(t.Context(), "source", participant)
+		}
+		assertUnavailableDecisionRead(t, read, err)
+	}
+	if err := owner.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if connection.calls != 0 || len(participant.unit.GetEvents()) != 0 {
+		t.Fatal("refusal acquired, appended or released", connection.calls)
+	}
+}
+
+func assertUnavailableDecisionRead(t *testing.T, read *decisionRead[decisionModel], err error) {
+	t.Helper()
+	var refused *readmodels.DecisionReadRefused
+	switch {
+	case read != nil, !errors.As(err, &refused), refused.Reason != readmodels.DecisionUnavailable:
+		t.Fatalf("read = %v, error = %v; want %s", read, err, readmodels.DecisionUnavailable)
 	}
 }
 
@@ -127,26 +138,32 @@ func TestDecisionSDKRequiresOpenParticipantBeforeAcquisition(t *testing.T) {
 			connection := &decisionNoRPC{}
 			provider := decisionProviderForTest(t, connection)
 			p, owner := decisionParticipantForTest(t, connection)
-			want := integration.ErrUnsupported
-			switch kind {
-			case "nil":
-				p = nil
-			case "zero":
-				p.unit = &transactions.UnitOfWork{}
-			case "wrong-sequence":
-				p.coordinates.Sequence = "other"
-			case "completed":
-				want = transactions.ErrCompleted
-			}
+			p, want := decisionParticipantForAcquisitionCase(p, kind)
 			if err := owner.Rollback(); err != nil {
 				t.Fatal(err)
 			}
 			read, err := provider.acquire(t.Context(), "source", p)
-			if read != nil || !errors.Is(err, want) || connection.calls != 0 {
+			switch {
+			case read != nil, !errors.Is(err, want), connection.calls != 0:
 				t.Fatalf("read = %v, err = %v, RPCs = %d", read, err, connection.calls)
 			}
 		})
 	}
+}
+
+func decisionParticipantForAcquisitionCase(p *participant, kind string) (*participant, error) {
+	want := integration.ErrUnsupported
+	switch kind {
+	case "nil":
+		p = nil
+	case "zero":
+		p.unit = &transactions.UnitOfWork{}
+	case "wrong-sequence":
+		p.coordinates.Sequence = "other"
+	case "completed":
+		want = transactions.ErrCompleted
+	}
+	return p, want
 }
 
 func TestDecisionSDKProgressAndModelPresenceCannotManufactureEvidence(t *testing.T) {
@@ -174,15 +191,13 @@ func TestDecisionSDKCancellationDoesNotAcquireOrEnroll(t *testing.T) {
 	participant, owner := decisionParticipantForTest(t, connection)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if read, err := provider.acquire(ctx, "source", participant); read != nil || !errors.Is(err, context.Canceled) {
-		t.Fatal(read, err)
-	}
+	read, err := provider.acquire(ctx, "source", participant)
+	assertDecisionReadError(t, read, err, context.Canceled)
 	if err := enrollDecision(ctx, participant, &decisionRead[decisionModel]{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if read, err := provider.detached(nil, "source"); read != nil || !errors.Is(err, integration.ErrInvalid) { //nolint:staticcheck // Deliberately exercise invalid context admission (SA1012).
-		t.Fatal(read, err)
-	}
+	read, err = provider.detached(nil, "source") //nolint:staticcheck // Deliberately exercise invalid context admission (SA1012).
+	assertDecisionReadError(t, read, err, integration.ErrInvalid)
 	if err := enrollDecision[decisionModel](nil, participant, nil); !errors.Is(err, integration.ErrInvalid) { //nolint:staticcheck // Deliberately exercise invalid context admission (SA1012).
 		t.Fatal(err)
 	}
@@ -191,6 +206,13 @@ func TestDecisionSDKCancellationDoesNotAcquireOrEnroll(t *testing.T) {
 	}
 	if connection.calls != 0 {
 		t.Fatal("cancellation used RPC")
+	}
+}
+
+func assertDecisionReadError(t *testing.T, read *decisionRead[decisionModel], err, want error) {
+	t.Helper()
+	if read != nil || !errors.Is(err, want) {
+		t.Fatal(read, err)
 	}
 }
 
@@ -276,11 +298,13 @@ func TestDecisionSourceChecksOnlyItsOwnTypedReads(t *testing.T) {
 
 func TestDecisionWithoutIssuedReadCarriesNoEvidence(t *testing.T) {
 	var missing *Decision[decisionModel]
-	if missing.IsProtected() || missing.DecisionReads() != nil || missing.Instance().Exists {
+	switch {
+	case missing.IsProtected(), missing.DecisionReads() != nil, missing.Instance().Exists:
 		t.Fatal("nil decision carried evidence")
 	}
 	advisory := &Decision[decisionModel]{advisory: readmodels.Instance[decisionModel]{Value: decisionModel{ID: "a"}, Exists: true}}
-	if advisory.IsProtected() || advisory.DecisionReads() != nil || advisory.Instance().Value.ID != "a" {
+	switch {
+	case advisory.IsProtected(), advisory.DecisionReads() != nil, advisory.Instance().Value.ID != "a":
 		t.Fatal("advisory decision", advisory.Instance())
 	}
 }
