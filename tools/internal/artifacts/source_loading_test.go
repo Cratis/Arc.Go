@@ -48,6 +48,20 @@ func (b *Box[T]) Value() T { return b.value }
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertSourceLoadingBodies(t, file)
+	assertSourceLoadingImports(t, file)
+
+	outside, err := standardLibrarySourceParser(goroot)(token.NewFileSet(), filepath.Join(t.TempDir(), "example.go"), []byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outside.Imports) != 6 || outside.Decls[1].(*ast.FuncDecl).Body == nil {
+		t.Fatal("a file outside GOROOT was trimmed")
+	}
+}
+
+func assertSourceLoadingBodies(t *testing.T, file *ast.File) {
+	t.Helper()
 	bodies := map[string]bool{}
 	for _, declaration := range file.Decls {
 		if function, ok := declaration.(*ast.FuncDecl); ok {
@@ -60,20 +74,16 @@ func (b *Box[T]) Value() T { return b.value }
 			t.Errorf("%s body kept = %v, want %v", name, bodies[name], kept)
 		}
 	}
+}
+
+func assertSourceLoadingImports(t *testing.T, file *ast.File) {
+	t.Helper()
 	var imports []string
 	for _, spec := range file.Imports {
 		imports = append(imports, spec.Path.Value)
 	}
 	if got := strings.Join(imports, " "); got != `"embed" "fmt" "io"` {
 		t.Fatalf("imports = %s, want the blank import, fmt for init and io for a signature", got)
-	}
-
-	outside, err := standardLibrarySourceParser(goroot)(token.NewFileSet(), filepath.Join(t.TempDir(), "example.go"), []byte(source))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outside.Imports) != 6 || outside.Decls[1].(*ast.FuncDecl).Body == nil {
-		t.Fatal("a file outside GOROOT was trimmed")
 	}
 }
 
@@ -96,20 +106,9 @@ var _ queries.Page[Rename]
 	}
 	trimmed, kept := map[string]int{}, map[string]int{}
 	packages.Visit(loaded, nil, func(pkg *packages.Package) {
-		if len(pkg.Errors) != 0 {
-			t.Errorf("%s: %v", pkg.PkgPath, pkg.Errors)
-		}
-		for _, file := range pkg.Syntax {
-			for _, declaration := range file.Decls {
-				if function, ok := declaration.(*ast.FuncDecl); ok && !requiresBody(function) {
-					if function.Body == nil {
-						trimmed[pkg.PkgPath]++
-					} else {
-						kept[pkg.PkgPath]++
-					}
-				}
-			}
-		}
+		trimmedCount, keptCount := countSourceLoadingPackageBodies(t, pkg)
+		trimmed[pkg.PkgPath] += trimmedCount
+		kept[pkg.PkgPath] += keptCount
 	})
 	if trimmed["net/http"] == 0 || kept["net/http"] != 0 {
 		t.Errorf("net/http bodies trimmed %d, kept %d", trimmed["net/http"], kept["net/http"])
@@ -122,4 +121,25 @@ var _ queries.Page[Rename]
 	if !slices.ContainsFunc(loaded, func(pkg *packages.Package) bool { return pkg.PkgPath == "example.test/consumer" }) {
 		t.Fatal("consumer package missing")
 	}
+}
+
+func countSourceLoadingPackageBodies(t *testing.T, pkg *packages.Package) (trimmed, kept int) {
+	t.Helper()
+	if len(pkg.Errors) != 0 {
+		t.Errorf("%s: %v", pkg.PkgPath, pkg.Errors)
+	}
+	for _, file := range pkg.Syntax {
+		for _, declaration := range file.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok || requiresBody(function) {
+				continue
+			}
+			if function.Body == nil {
+				trimmed++
+			} else {
+				kept++
+			}
+		}
+	}
+	return trimmed, kept
 }
