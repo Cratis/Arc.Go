@@ -86,9 +86,9 @@ Tag a `string` field of the query arguments with `query:"callerIdentity=id"` or 
 
 ```go
 type MyBooks struct {
-	Genre string `json:"genre"`
-	Owner string `json:"owner" query:"callerIdentity=id"`
-	Who   string `json:"who" query:"callerIdentity=userName"`
+    Genre string `json:"genre"`
+    Owner string `json:"owner" query:"callerIdentity=id"`
+    Who   string `json:"who" query:"callerIdentity=userName"`
 }
 ```
 
