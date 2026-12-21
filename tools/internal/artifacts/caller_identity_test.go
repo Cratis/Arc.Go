@@ -68,10 +68,14 @@ func TestMisspelledOrMistypedCallerIdentityFailsGenerationInsteadOfBecomingOrdin
 
 func TestGenerationRejectsRepeatedQueryTags(t *testing.T) {
 	for name, field := range map[string]string{
-		"caller identity in the second tag": "Owner string `json:\"owner\" query:\"\" query:\"callerIdentity=id\"`",
-		"caller identity in the first tag":  "Owner string `query:\"callerIdentity=id\" query:\"\"`",
-		"no caller identity":                "Owner string `query:\"\" query:\"default=x\"`",
-		"hidden nested field":               "Hidden struct{ Owner string `query:\"\" query:\"callerIdentity=id\"` } `json:\"-\"`",
+		"caller identity in the second tag":   "Owner string `json:\"owner\" query:\"\" query:\"callerIdentity=id\"`",
+		"caller identity in the first tag":    "Owner string `query:\"callerIdentity=id\" query:\"\"`",
+		"no caller identity":                  "Owner string `query:\"\" query:\"default=x\"`",
+		"hidden nested field":                 "Hidden struct{ Owner string `query:\"\" query:\"callerIdentity=id\"` } `json:\"-\"`",
+		"unquoted value before the query tag": "Owner string `json:owner query:\"callerIdentity=id\"`",
+		"comma-joined query key":              "Owner string `json:\"owner\",query:\"callerIdentity=id\"`",
+		"capitalised query key":               "Owner string `json:\"owner\" Query:\"callerIdentity=id\"`",
+		"unterminated query value":            "Owner string `json:\"owner\" query:\"callerIdentity=id`",
 	} {
 		t.Run(name, func(t *testing.T) {
 			source := strings.Replace(callerIdentitySource, "\tOwner string `query:\"callerIdentity=id\"`", "\t"+field, 1)
