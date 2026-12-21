@@ -46,6 +46,9 @@ type PipelineOptions struct {
 	RequireTenant     bool
 	Clock             func() time.Time
 	CleanupTimeout    time.Duration
+	// ReservedRequestKeys are additional request keys the host reads, such as the configured
+	// tenant query parameter. A caller-identity parameter may not use them, in any casing.
+	ReservedRequestKeys []string
 	// MaximumWait bounds observable waits; zero means five minutes.
 	MaximumWait time.Duration
 	// MaxObservations includes active and unjoined observations; zero means 1024.
@@ -184,7 +187,7 @@ func (p *queryPipeline) compile(r *Registry) error {
 
 func (p *queryPipeline) compileRegistrations(r *Registry, keys dependencyKeys) error {
 	for _, q := range r.registrations {
-		q, err := compileRegistration(r, q, keys)
+		q, err := p.compileRegistration(r, q, keys)
 		if err != nil {
 			return err
 		}
@@ -197,8 +200,11 @@ func (p *queryPipeline) compileRegistrations(r *Registry, keys dependencyKeys) e
 	return nil
 }
 
-func compileRegistration(r *Registry, q Registration, keys dependencyKeys) (Registration, error) {
+func (p *queryPipeline) compileRegistration(r *Registry, q Registration, keys dependencyKeys) (Registration, error) {
 	q = withRegisteredRenderer(r, r.materialize(q))
+	if err := q.checkHostKeys(p.options.ReservedRequestKeys); err != nil {
+		return q, err
+	}
 	if !validModelShape(q.modelType, q.dataType) {
 		return q, &RegistrationError{q.descriptor.Identity(), ErrResponseType}
 	}
@@ -476,20 +482,30 @@ func (r *performRun) ensureCorrelation() error {
 
 func (r *performRun) execute(q Registration, receipt time.Time, source scopeSource, request Request) error {
 	p := r.pipeline
+	// Refuse before reading request input, then strip spoofed caller-identity keys.
+	if !q.CallerIdentityAvailable(r.ctx) {
+		r.result = Merge(r.result, Unauthorized[any](r.id, "caller identity required"))
+		return nil
+	}
+	request = q.stripCallerIdentity(request)
 	localized := localization.DescriptorsEnabled(r.ctx)
 	if findings := request.parameters.Paging.validate(localized); len(findings) > 0 {
 		r.result = Merge(r.result, WithValidationResults[any](r.id, findings...))
 		return nil
 	}
+	principal, _ := identity.PrincipalFrom(r.ctx)
 	var arguments any
-	if err := boundary.Call(r.ctx, func(context.Context) error { var err error; arguments, err = q.bind(request, localized); return err }); err != nil {
+	if err := boundary.Call(r.ctx, func(context.Context) error {
+		var err error
+		arguments, err = q.bind(request, localized, principal)
+		return err
+	}); err != nil {
 		return err
 	}
 	prepared, err := p.options.Authorization.Prepare(r.ctx, authorization.Target{Kind: authorization.Query, Identity: string(r.name)})
 	if err != nil {
 		return err
 	}
-	principal, _ := identity.PrincipalFrom(r.ctx)
 	tenant, _ := tenancy.TenantFrom(r.ctx)
 	if err := r.requireTenant(tenant); err != nil {
 		return err

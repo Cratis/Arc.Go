@@ -22,9 +22,10 @@ import (
 // Claims are the token claims this recipe maps onto an Arc principal.
 type Claims struct {
 	jwt.RegisteredClaims
-	Name     string   `json:"name,omitempty"`
-	Roles    []string `json:"roles,omitempty"`
-	TokenUse string   `json:"token_use"`
+	Name              string   `json:"name,omitempty"`
+	PreferredUsername string   `json:"preferred_username,omitempty"`
+	Roles             []string `json:"roles,omitempty"`
+	TokenUse          string   `json:"token_use"`
 }
 
 // Validate requires this issuer's access-token marker; ID tokens are not API
@@ -75,12 +76,18 @@ func Bearer(key jwt.Keyfunc, options ...jwt.ParserOption) authentication.Handler
 		if claims.Subject == "" {
 			return authentication.Failed("bearer token has no subject"), nil
 		}
+		// The verified subject is also the "sub" claim: query parameters marked
+		// callerIdentity=id read that claim, never the principal ID.
+		principalClaims := []identity.Claim{{Type: "iss", Value: claims.Issuer}, {Type: "sub", Value: claims.Subject}}
+		if claims.PreferredUsername != "" {
+			principalClaims = append(principalClaims, identity.Claim{Type: "preferred_username", Value: claims.PreferredUsername})
+		}
 		return authentication.Authenticated(identity.NewPrincipal(identity.PrincipalData{
 			ID:                 claims.Subject,
 			Name:               claims.Name,
 			AuthenticationType: "Bearer",
 			Roles:              claims.Roles,
-			Claims:             []identity.Claim{{Type: "iss", Value: claims.Issuer}},
+			Claims:             principalClaims,
 		}))
 	})
 }

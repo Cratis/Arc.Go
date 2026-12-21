@@ -13,33 +13,60 @@ import (
 	"unicode/utf8"
 
 	"github.com/cratis/arc.go/internal/streaming"
+	"github.com/cratis/arc.go/queries"
 )
 
 const maxInitialSSESubscriptionBytes = 4 * 1024
 
 type initialSSESubscriptionKey struct{}
 
-func (a *Application) admitInitialSSESubscription(r *http.Request) (*http.Request, int) {
+// initialSSECallerIdentity defers strict parsing of an identity-bound request until after authentication.
+// The origin, encoded size and unambiguous query name have already been checked.
+type initialSSECallerIdentity struct {
+	body         []byte
+	registration queries.Registration
+}
+
+func (a *Application) admitInitialSSESubscription(r *http.Request) (*http.Request, *initialSSECallerIdentity, int) {
 	if r.URL.Path != hubSSEPath || r.Method != http.MethodGet {
-		return r, 0
+		return r, nil, 0
 	}
 	raw, count := initialSSEParameter(r.URL.RawQuery)
 	if count == 0 {
-		return r, 0
+		return r, nil, 0
 	}
 	// Credentialed GETs are not preflighted. Check the origin before reading
 	// the value or letting authentication and tenant/rehearsal admission run.
 	if !a.initialSSEOriginAllowed(r) {
-		return r, http.StatusForbidden
+		return r, nil, http.StatusForbidden
 	}
 	if !a.options.Observable.SingleRequestSubscribe || count != 1 {
-		return r, http.StatusBadRequest
+		return r, nil, http.StatusBadRequest
 	}
-	control, status := decodeInitialSSESubscription(raw)
+	body, status := decodeInitialSSESubscription(raw)
 	if status != 0 {
-		return r, status
+		return r, nil, status
 	}
-	return r.WithContext(context.WithValue(r.Context(), initialSSESubscriptionKey{}, &control)), 0
+	return a.prepareInitialSSEPayload(r, body)
+}
+
+func (a *Application) prepareInitialSSEPayload(r *http.Request, body []byte) (*http.Request, *initialSSECallerIdentity, int) {
+	if registration, requires := a.hubCallerIdentityQuery(body, "request"); requires {
+		return r, &initialSSECallerIdentity{body: body, registration: registration}, 0
+	}
+	r, status := parseInitialSSEPayload(r, body)
+	return r, nil, status
+}
+
+func (initial *initialSSECallerIdentity) admit(r *http.Request) (*http.Request, int) {
+	if initial == nil {
+		return r, 0
+	}
+	if !initial.registration.CallerIdentityAvailable(r.Context()) {
+		// No connection exists yet, so refuse via HTTP rather than a hub frame.
+		return r, http.StatusForbidden
+	}
+	return parseInitialSSEPayload(r, initial.registration.StripCallerIdentityJSON(initial.body, "request", "arguments"))
 }
 
 func initialSSEParameter(query string) (raw string, count int) {
@@ -59,31 +86,31 @@ func initialSSEParameter(query string) (raw string, count int) {
 	return raw, count
 }
 
-func decodeInitialSSESubscription(raw string) (streaming.SSEControl, int) {
+func decodeInitialSSESubscription(raw string) ([]byte, int) {
 	// Even when every byte is percent-escaped, it occupies only three characters.
 	if len(raw) > 3*maxInitialSSESubscriptionBytes {
-		return streaming.SSEControl{}, http.StatusRequestURITooLong
+		return nil, http.StatusRequestURITooLong
 	}
 	encoded, err := url.QueryUnescape(raw)
 	if err != nil {
-		return streaming.SSEControl{}, http.StatusBadRequest
+		return nil, http.StatusBadRequest
 	}
 	if len(encoded) > maxInitialSSESubscriptionBytes {
-		return streaming.SSEControl{}, http.StatusRequestURITooLong
+		return nil, http.StatusRequestURITooLong
 	}
-	return parseInitialSSEPayload(encoded)
-}
-
-func parseInitialSSEPayload(encoded string) (streaming.SSEControl, int) {
 	body, err := decodeSSEBase64URL(encoded)
 	if err != nil || !utf8.Valid(body) {
-		return streaming.SSEControl{}, http.StatusBadRequest
+		return nil, http.StatusBadRequest
 	}
+	return body, 0
+}
+
+func parseInitialSSEPayload(r *http.Request, body []byte) (*http.Request, int) {
 	control, err := streaming.ParseInitialSSESubscription(body)
 	if err != nil {
-		return streaming.SSEControl{}, http.StatusBadRequest
+		return r, http.StatusBadRequest
 	}
-	return control, 0
+	return r.WithContext(context.WithValue(r.Context(), initialSSESubscriptionKey{}, &control)), 0
 }
 
 func decodeSSEBase64URL(encoded string) ([]byte, error) {

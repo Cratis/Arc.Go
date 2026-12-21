@@ -136,9 +136,13 @@ needs to reach the instance that owns the stream.
 
 SSE controls must match the GET's verified subject, authentication state and tenant
 (including tenant presence). Wrong ownership returns 404 without exposing the
-connection. WebSocket subscriptions use the handshake identity/tenant; arbitrary
-socket data cannot refresh credentials. Subscription metadata/resources have their
-own lifetime and do not borrow the short-lived POST request scope.
+connection. WebSocket subscriptions use the handshake identity and tenant; arbitrary
+socket data cannot refresh credentials. On the shared WebSocket hub, connection-level
+tenant selection and rehearsal admission run during the handshake, before any query
+is known. Once the query is known, a subscription to a caller-identity query is
+refused with an `Unauthorized` frame if the caller cannot supply the required identity,
+before the per-query gates run. Subscription metadata and resources have their own
+lifetime and do not borrow the short-lived POST request scope.
 
 Anonymous SSE uses a different random HttpOnly cookie for each connection,
 SameSite=Strict, Secure on TLS, no Domain. It covers the hub and its controls and

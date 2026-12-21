@@ -59,14 +59,21 @@ func (a *Application) queryEndpoint(w http.ResponseWriter, r *http.Request, e me
 		return
 	}
 	id := correlation.FromContext(r.Context())
-	values, ok := a.queryParameters(w, r, id)
+	name := queries.FullyQualifiedQueryName(e.Identity)
+	// Refuse an unidentified caller before any query string, body or argument is read, on every
+	// direct transport (HTTP, wait-for-first, SSE and WebSocket share this path).
+	registration, known := a.queries.Lookup(name)
+	if known && !registration.CallerIdentityAvailable(r.Context()) {
+		a.publish(w, r, http.StatusForbidden, queries.Unauthorized[any](id, "caller identity required"))
+		return
+	}
+	values, ok := a.queryParameters(w, r, id, registration, known)
 	if !ok {
 		return
 	}
-	name := queries.FullyQualifiedQueryName(e.Identity)
 	transport := a.selectDirectQueryTransport(r, name)
 	a.removeQueryLocalizationHint(r, transport, values)
-	input, ok := a.readQueryInput(w, r, method, id, values)
+	input, ok := a.readQueryInput(w, r, method, id, values, registration, known)
 	if !ok {
 		return
 	}
@@ -109,12 +116,16 @@ func healthQueryReader(method string) compiledReader {
 	return compiledReader{reader: queries.QueryStringRequestReader{}}
 }
 
-func (a *Application) queryParameters(w http.ResponseWriter, r *http.Request, id correlation.ID) (url.Values, bool) {
+func (a *Application) queryParameters(w http.ResponseWriter, r *http.Request, id correlation.ID, registration queries.Registration, known bool) (url.Values, bool) {
 	if len(r.URL.RawQuery) > a.options.HTTP.MaxQueryBytes {
 		a.publish(w, r, 413, queries.FromError[any](id, &queries.ReadError{Malformed: true}))
 		return nil, false
 	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
+	rawQuery := r.URL.RawQuery
+	if known {
+		rawQuery = registration.StripCallerIdentityRawQuery(rawQuery)
+	}
+	values, err := url.ParseQuery(rawQuery)
 	if err != nil {
 		a.publish(w, r, 400, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 		return nil, false
@@ -136,7 +147,7 @@ func (a *Application) removeQueryLocalizationHint(r *http.Request, transport dir
 	}
 }
 
-func (a *Application) readQueryInput(w http.ResponseWriter, r *http.Request, method string, id correlation.ID, values url.Values) (queries.ReaderInput, bool) {
+func (a *Application) readQueryInput(w http.ResponseWriter, r *http.Request, method string, id correlation.ID, values url.Values, registration queries.Registration, known bool) (queries.ReaderInput, bool) {
 	input := queries.ReaderInput{Query: values}
 	if method == "GET" {
 		return input, true
@@ -145,6 +156,9 @@ func (a *Application) readQueryInput(w http.ResponseWriter, r *http.Request, met
 	if err != nil {
 		a.publish(w, r, status, queries.FromError[any](id, &queries.ReadError{Malformed: true, Cause: err}))
 		return queries.ReaderInput{}, false
+	}
+	if known {
+		body = registration.StripCallerIdentityJSON(body, "arguments")
 	}
 	input.Body = body
 	return input, true

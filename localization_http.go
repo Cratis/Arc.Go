@@ -18,8 +18,10 @@ import (
 const uiLanguageHint = "_cratisUiCulture"
 const cultureCookie = ".AspNetCore.Culture"
 
-func (l *requestLocalization) selectLanguage(r *http.Request, maxQueryBytes int, stream bool) string {
-	query := l.localizationQuery(r, maxQueryBytes, stream)
+func (a *Application) selectLanguage(r *http.Request) string {
+	stream := a.localizationHandshake(r)
+	query := a.localizationQuery(r, stream)
+	l := a.localization
 	if stream {
 		if match := l.policy.Match(singleQueryValue(query, uiLanguageHint)); match != "" {
 			return match
@@ -28,18 +30,29 @@ func (l *requestLocalization) selectLanguage(r *http.Request, maxQueryBytes int,
 	return l.selectProviderLanguage(r, query)
 }
 
-func (l *requestLocalization) localizationQuery(r *http.Request, maxQueryBytes int, stream bool) url.Values {
-	if !stream && !slices.Contains(l.providers, QueryString) {
+func (a *Application) localizationQuery(r *http.Request, stream bool) url.Values {
+	if !stream && !slices.Contains(a.localization.providers, QueryString) {
 		return nil
 	}
-	if len(r.URL.RawQuery) > maxQueryBytes {
+	if len(r.URL.RawQuery) > a.options.HTTP.MaxQueryBytes {
 		return nil
 	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
+	values, err := url.ParseQuery(a.localizationRawQuery(r))
 	if err != nil {
 		return nil
 	}
 	return values
+}
+
+func (a *Application) localizationRawQuery(r *http.Request) string {
+	// Only direct query routes know the query at language selection time.
+	endpoint, matched := a.routeTable[r.URL.Path][r.Method]
+	switch {
+	case !matched, endpoint.Method == http.MethodPost, strings.HasPrefix(endpoint.Identity, "/.cratis/"):
+		return r.URL.RawQuery
+	}
+	registration, _ := a.queries.Lookup(queries.FullyQualifiedQueryName(endpoint.Identity))
+	return registration.StripCallerIdentityRawQuery(r.URL.RawQuery)
 }
 
 func (l *requestLocalization) selectProviderLanguage(r *http.Request, query url.Values) string {

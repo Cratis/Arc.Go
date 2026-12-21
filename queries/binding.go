@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cratis/arc.go/identity"
 	"github.com/cratis/arc.go/internal/modelshape"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/serialization"
@@ -117,18 +118,31 @@ func decodeArgumentText[T any](raw any, decode func(string) (T, error)) (reflect
 	return reflect.ValueOf(&v).Elem(), true, err
 }
 
-func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter, error) {
-	fields, err := argumentModelFields(reflect.TypeFor[A]())
+func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter, []callerIdentityField, error) {
+	t := reflect.TypeFor[A]()
+	fields, err := argumentModelFields(t)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	explicitNames := make([]string, len(explicit))
+	for i, a := range explicit {
+		explicitNames[i] = a.parameter.Name
+	}
+	callers, err := compileCallerIdentity(t, fields, explicitNames)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	callerKeys := map[string]bool{}
+	for _, f := range callers {
+		callerKeys[strings.ToLower(f.wire)] = true
 	}
 	overrides, err := argumentOverrides(explicit)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	bindings, err := compileFieldArguments(fields, overrides)
+	bindings, err := compileFieldArguments(fields, overrides, callerKeys)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// Preserve explicit declaration order for additional setter-only arguments.
 	for _, a := range explicit {
@@ -140,7 +154,7 @@ func compileArguments[A any](explicit []Argument[A]) ([]Argument[A], []Parameter
 	for i, a := range bindings {
 		parameters[i] = a.parameter
 	}
-	return bindings, parameters, nil
+	return bindings, parameters, callers, nil
 }
 
 func argumentModelFields(t reflect.Type) ([]modelshape.Field, error) {
@@ -171,7 +185,7 @@ func argumentOverrides[A any](explicit []Argument[A]) (map[string]Argument[A], e
 	return overrides, nil
 }
 
-func compileFieldArguments[A any](fields []modelshape.Field, overrides map[string]Argument[A]) ([]Argument[A], error) {
+func compileFieldArguments[A any](fields []modelshape.Field, overrides map[string]Argument[A], callerKeys map[string]bool) ([]Argument[A], error) {
 	var bindings []Argument[A]
 	seen := map[string]bool{}
 	for _, field := range fields {
@@ -179,6 +193,9 @@ func compileFieldArguments[A any](fields []modelshape.Field, overrides map[strin
 			return nil, err
 		}
 		key := strings.ToLower(field.Name)
+		if callerKeys[key] {
+			continue
+		}
 		if seen[key] || reserved(key) {
 			return nil, ErrInvalidArguments
 		}
@@ -235,9 +252,9 @@ func setArgumentField(target reflect.Value, index []int, value reflect.Value) {
 	target.Set(value)
 }
 
-func bindArguments[A any](request Request, bindings []Argument[A], localized bool) (any, error) {
+func bindArguments[A any](request Request, bindings []Argument[A], callers []callerIdentityField, principal identity.Principal, localized bool) (any, error) {
 	if request.hasTyped {
-		return typedArguments[A](request)
+		return typedArguments[A](request, callers, principal)
 	}
 	var target A
 	var failures []error
@@ -249,15 +266,20 @@ func bindArguments[A any](request Request, bindings []Argument[A], localized boo
 	if len(failures) > 0 {
 		return nil, errors.Join(failures...)
 	}
+	// The claim is injected after every setter, so no alias or custom binding can override it.
+	if err := fillCallerIdentity(&target, callers, principal); err != nil {
+		return nil, err
+	}
 	return target, nil
 }
 
-func typedArguments[A any](request Request) (any, error) {
+func typedArguments[A any](request Request, callers []callerIdentityField, principal identity.Principal) (any, error) {
 	value, ok := request.typed.(A)
 	if !ok {
 		return nil, ErrInvalidArguments
 	}
-	return value, nil
+	err := fillCallerIdentity(&value, callers, principal)
+	return value, err
 }
 
 func (a Argument[A]) bind(target *A, inputs Arguments) *ArgumentError {

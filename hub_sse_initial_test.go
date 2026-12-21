@@ -170,6 +170,66 @@ func TestSSEInitialSubscriptionUsesQueryAuthorization(t *testing.T) {
 	}
 }
 
+func TestSSEInitialSubscriptionRefusesMissingCallerIdentityBeforeArgumentsAndTenantSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+	}{
+		{name: "anonymous"},
+		{name: "missing subject claim", headers: callerHeaders("\x00", "ada", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tenantCalls atomic.Int32
+			h := newCallerHarnessWith(t, arc.Options{
+				Observable: arc.ObservableOptions{SingleRequestSubscribe: true},
+				TenantResolver: tenancy.ResolverFunc(func(context.Context, *http.Request) (tenancy.ID, error) {
+					tenantCalls.Add(1)
+					return tenancy.ParseID(invalidTenant)
+				}),
+			})
+			path := initialCallerIdentityPath(t, h, map[string]any{"search": false})
+			status, body := h.do(t, http.MethodGet, path, "", tc.headers)
+			if status != http.StatusForbidden || body != "" || tenantCalls.Load() != 0 || h.calls.Load() != 0 {
+				t.Fatal(status, body, tenantCalls.Load(), h.calls.Load())
+			}
+		})
+	}
+}
+
+func TestSSEInitialSubscriptionUsesCallerClaimsAndIgnoresSpoofedArguments(t *testing.T) {
+	h := newCallerHarnessWith(t, arc.Options{Observable: arc.ObservableOptions{SingleRequestSubscribe: true}})
+	path := initialCallerIdentityPath(t, h, map[string]any{"Owner": false, "WHO_NAME": []string{"spoof"}, "search": "keep"})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, h.server.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header = callerHeaders("u1", "ada", "")
+	response, err := h.server.Client().Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	reader := bufio.NewReader(response.Body)
+	assertInitialSSEConnected(t, response, reader)
+	frame := readSSEResult(t, reader)
+	if frame["type"] != "QueryResult" || frame["queryId"] != "q" || frame["revision"] != float64(2) || dataName(t, toJSON(t, frame["payload"])) != "u1|ada" {
+		t.Fatal(frame)
+	}
+	seen := h.seen.Load()
+	if seen == nil || seen.arguments.Search != "keep" || len(seen.names) != 1 || seen.names[0] != "search" {
+		t.Fatal(seen)
+	}
+}
+
+func initialCallerIdentityPath(t *testing.T, h *callerHarness, arguments map[string]any) string {
+	t.Helper()
+	request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": arguments}
+	body := toJSON(t, map[string]any{"queryId": "q", "revision": 2, "request": request})
+	return sseHub + "?subscribe=" + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
 func TestSSEInitialSubscriptionIgnoresPayloadConnectionID(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{Observable: arc.ObservableOptions{SingleRequestSubscribe: true}})
 	if err != nil {
