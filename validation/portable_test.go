@@ -34,16 +34,22 @@ func TestPortableRuleFoundation(t *testing.T) {
 		if err != nil || len(results) != test.count {
 			t.Fatalf("%+v: %v, %v", test.value, results, err)
 		}
-		for _, result := range results {
-			if result.Severity != validation.Error || result.Reason != validation.Rule || len(result.Members) != 1 {
-				t.Fatal(result)
-			}
-		}
+		assertPortableResultShape(t, results)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := validator.Validate(ctx, portableRegister{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func assertPortableResultShape(t *testing.T, results []validation.Result) {
+	t.Helper()
+	for _, result := range results {
+		switch {
+		case result.Severity != validation.Error, result.Reason != validation.Rule, len(result.Members) != 1:
+			t.Fatal(result)
+		}
 	}
 }
 
