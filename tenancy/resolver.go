@@ -142,11 +142,11 @@ func (s *selector) Resolve(ctx context.Context, request *http.Request) (ID, erro
 		if request.URL == nil {
 			return ID{}, nil
 		}
-		values, err := url.ParseQuery(request.URL.RawQuery)
+		values, err := queryValues(request.URL.RawQuery, s.options.QueryParameter)
 		if err != nil {
 			return ID{}, ErrInvalidID
 		}
-		return selectValues(values[s.options.QueryParameter])
+		return selectValues(values)
 	case Subdomain:
 		host, err := normalizeHost(request.Host)
 		if err != nil {
@@ -172,6 +172,29 @@ func selectHeader(request *http.Request, name string) (ID, error) {
 	}
 	return selectValues(values)
 }
+
+// queryValues decodes only the entries for name, so a malformed entry under another key (for
+// example a caller-identity key that the query endpoint discards) does not fail tenant resolution.
+// Entries for name follow url.ParseQuery: a semicolon or an invalid escape is an error.
+func queryValues(raw, name string) ([]string, error) {
+	var values []string
+	for entry := range strings.SplitSeq(raw, "&") {
+		key, value, _ := strings.Cut(entry, "=")
+		if decoded, err := url.QueryUnescape(key); err != nil || decoded != name {
+			continue
+		}
+		if strings.Contains(entry, ";") {
+			return nil, ErrInvalidID
+		}
+		decoded, err := url.QueryUnescape(value)
+		if err != nil {
+			return nil, ErrInvalidID
+		}
+		values = append(values, decoded)
+	}
+	return values, nil
+}
+
 func selectValues(values []string) (ID, error) {
 	if len(values) > 1 {
 		return ID{}, ErrAmbiguousSelection

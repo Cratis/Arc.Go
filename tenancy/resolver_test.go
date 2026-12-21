@@ -61,6 +61,15 @@ func TestSelectorDefaultsAndInputs(t *testing.T) {
 	if _, err := resolver(t, tenancy.Options{Strategy: tenancy.Query}).Resolve(t.Context(), request); !errors.Is(err, tenancy.ErrInvalidID) {
 		t.Fatal(err)
 	}
+	request.URL.RawQuery = "tenantId=one;two"
+	if _, err := resolver(t, tenancy.Options{Strategy: tenancy.Query}).Resolve(t.Context(), request); !errors.Is(err, tenancy.ErrInvalidID) {
+		t.Fatal(err)
+	}
+	// Malformed entries under other keys are left to the endpoint that owns them.
+	request.URL.RawQuery = "owner=bad;value&other=%zz&tenantId=one"
+	if got, err := resolver(t, tenancy.Options{Strategy: tenancy.Query}).Resolve(t.Context(), request); err != nil || got.String() != "one" {
+		t.Fatal(got, err)
+	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := resolver(t, tenancy.Options{Strategy: tenancy.Fixed}).Resolve(canceled, nil); err != context.Canceled {
