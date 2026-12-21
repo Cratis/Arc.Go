@@ -41,14 +41,7 @@ func TestFindDetachmentPreservesBSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(Find[author]{Filter: filter})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var detached Find[author]
-	if err := json.Unmarshal(data, &detached); err != nil {
-		t.Fatal(err)
-	}
+	detached := roundTripFindSnapshotFilter(t, filter)
 	after, err := freezeFilter(registry, detached.Filter)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("BSON changed: %x -> %x (%v)", before, after, err)
@@ -59,6 +52,19 @@ func TestFindDetachmentPreservesBSON(t *testing.T) {
 	if err != nil || !bytes.Equal(before, again) {
 		t.Fatal("detached filter aliases authored graph")
 	}
+}
+
+func roundTripFindSnapshotFilter(t *testing.T, filter bson.D) Find[author] {
+	t.Helper()
+	data, err := json.Marshal(Find[author]{Filter: filter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detached Find[author]
+	if err := json.Unmarshal(data, &detached); err != nil {
+		t.Fatal(err)
+	}
+	return detached
 }
 
 func TestFindDecodeFailureIsAtomic(t *testing.T) {
@@ -73,12 +79,19 @@ func TestFindDecodeFailureIsAtomic(t *testing.T) {
 	if !errors.Is(nilFind.UnmarshalJSON([]byte(`{}`)), ErrValue) {
 		t.Fatal("nil receiver")
 	}
+	assertFindSnapshotEmpty(t)
+}
+
+func assertFindSnapshotEmpty(t *testing.T) {
+	t.Helper()
 	data, err := json.Marshal(Find[author]{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var q Find[author]
-	if err := json.Unmarshal(data, &q); err != nil || q.Filter == nil || len(q.Filter) != 0 {
+	err = json.Unmarshal(data, &q)
+	switch {
+	case err != nil, q.Filter == nil, len(q.Filter) != 0:
 		t.Fatalf("empty predicate: %+v %v", q, err)
 	}
 }
