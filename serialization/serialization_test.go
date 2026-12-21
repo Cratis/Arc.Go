@@ -19,43 +19,18 @@ type input struct {
 	Active serialization.Optional[bool]
 }
 
+type presenceBindingCase struct {
+	name, json    string
+	present, null bool
+	value         string
+}
+
 func TestPresenceAwareBinding(t *testing.T) {
-	for _, tc := range []struct {
-		name, json    string
-		present, null bool
-		value         string
-	}{
+	for _, tc := range []presenceBindingCase{
 		{"missing", `{}`, false, false, ""}, {"null", `{"name":null}`, true, true, ""}, {"empty", `{"name":""}`, true, false, ""}, {"value", `{"name":"Ada","unknown":17}`, true, false, "Ada"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			value := input{Name: serialization.Some("stale")}
-			if err := serialization.Unmarshal([]byte(tc.json), &value); err != nil {
-				t.Fatal(err)
-			}
-			got, ok := value.Name.Value()
-			if value.Name.IsPresent() != tc.present || value.Name.IsNull() != tc.null || ok != (tc.present && !tc.null) || got != tc.value {
-				t.Fatalf("presence = %#v (%s, %v)", value.Name, got, ok)
-			}
-			if value.Name.IsZero() == tc.present {
-				t.Fatal("IsZero disagrees with presence")
-			}
-			encoded, err := serialization.Marshal(value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			expected := `{}`
-			if tc.null {
-				expected = `{"name":null}`
-			} else if tc.present {
-				b, err := json.Marshal(tc.value)
-				if err != nil {
-					t.Fatal(err)
-				}
-				expected = `{"name":` + string(b) + `}`
-			}
-			if string(encoded) != expected {
-				t.Fatalf("JSON = %s, want %s", encoded, expected)
-			}
+			checkPresenceAwareBinding(t, tc)
 		})
 	}
 	var value input
@@ -84,24 +59,12 @@ func TestDuplicateDeclaredKeysAndAtomicFailure(t *testing.T) {
 	if err = serialization.Unmarshal([]byte(`{"unknown":1,"UNKNOWN":2}`), &value); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{`[]`, `null`, `{} {}`, `{"name":4}`, `{"name":`, `{"count":1.1}`} {
-		if err = serialization.Unmarshal([]byte(bad), &value); err == nil {
-			t.Errorf("accepted %s", bad)
-		}
-	}
-	for _, target := range []any{nil, input{}, (*input)(nil)} {
-		if err = serialization.Unmarshal([]byte(`{}`), target); err == nil {
-			t.Errorf("accepted target %T", target)
-		}
-	}
+	assertInvalidBindingInputs(t, &value)
+	assertInvalidBindingTargets(t)
 }
 
 func TestArcNamingNullsAndNumericLiterals(t *testing.T) {
-	for name, want := range map[string]string{"": "", "Name": "name", "ID": "ID", "URLValue": "URLValue", "MyURL": "myURL", "already": "already"} {
-		if got := serialization.CamelCase(name); got != want {
-			t.Errorf("%s -> %s, want %s", name, got, want)
-		}
-	}
+	assertArcCamelCase(t)
 	var nilString *string
 	value := struct {
 		URLValue     string
@@ -122,19 +85,7 @@ func TestArcNamingNullsAndNumericLiterals(t *testing.T) {
 	if string(data) != `{"URLValue":"abc","empty":[],"explicitNull":null,"id":0,"zero":0}` {
 		t.Fatalf("JSON = %s", data)
 	}
-	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
-		encoded, err := serialization.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var decoded float64
-		if err = serialization.Unmarshal(encoded, &decoded); err != nil {
-			t.Fatal(err)
-		}
-		if !(math.IsNaN(v) && math.IsNaN(decoded)) && v != decoded {
-			t.Fatalf("float round trip: %s", encoded)
-		}
-	}
+	assertNonFiniteNumericLiterals(t)
 }
 
 func TestNestedBindingAndCollections(t *testing.T) {
@@ -150,7 +101,8 @@ func TestNestedBindingAndCollections(t *testing.T) {
 	if err := serialization.Unmarshal(data, &value); err != nil {
 		t.Fatal(err)
 	}
-	if value.Items[0].Name != "Ada" || value.Lookup["one"].Name != "Grace" || value.Lookup["absent"] != nil || value.Optional.Name != "Linus" {
+	switch {
+	case value.Items[0].Name != "Ada", value.Lookup["one"].Name != "Grace", value.Lookup["absent"] != nil, value.Optional.Name != "Linus":
 		t.Fatalf("bound = %#v", value)
 	}
 	encoded, err := serialization.Marshal(value)
@@ -213,4 +165,99 @@ func FuzzPresenceBinding(f *testing.F) {
 			t.Fatal("presence round trip changed value")
 		}
 	})
+}
+
+func checkPresenceAwareBinding(t *testing.T, tc presenceBindingCase) {
+	t.Helper()
+	value := input{Name: serialization.Some("stale")}
+	if err := serialization.Unmarshal([]byte(tc.json), &value); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := value.Name.Value()
+	switch {
+	case value.Name.IsPresent() != tc.present, value.Name.IsNull() != tc.null, ok != (tc.present && !tc.null), got != tc.value:
+		t.Fatalf("presence = %#v (%s, %v)", value.Name, got, ok)
+	}
+	if value.Name.IsZero() == tc.present {
+		t.Fatal("IsZero disagrees with presence")
+	}
+	encoded, err := serialization.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := expectedOptionalNameJSON(t, tc)
+	if string(encoded) != expected {
+		t.Fatalf("JSON = %s, want %s", encoded, expected)
+	}
+}
+
+func expectedOptionalNameJSON(t *testing.T, tc presenceBindingCase) string {
+	t.Helper()
+	expected := `{}`
+	if tc.null {
+		expected = `{"name":null}`
+	} else if tc.present {
+		b, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = `{"name":` + string(b) + `}`
+	}
+	return expected
+}
+
+func assertInvalidBindingTargets(t *testing.T) {
+	t.Helper()
+	for _, target := range []any{nil, input{}, (*input)(nil)} {
+		if err := serialization.Unmarshal([]byte(`{}`), target); err == nil {
+			t.Errorf("accepted target %T", target)
+		}
+	}
+}
+
+func assertNonFiniteNumericLiterals(t *testing.T) {
+	t.Helper()
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		assertNonFiniteRoundTrip(t, v)
+	}
+}
+
+func nonFiniteRoundTripChanged(want, got float64) bool {
+	if math.IsNaN(want) && math.IsNaN(got) {
+		return false
+	}
+	return want != got
+}
+
+func assertArcCamelCase(t *testing.T) {
+	t.Helper()
+	for name, want := range map[string]string{"": "", "Name": "name", "ID": "ID", "URLValue": "URLValue", "MyURL": "myURL", "already": "already"} {
+		if got := serialization.CamelCase(name); got != want {
+			t.Errorf("%s -> %s, want %s", name, got, want)
+		}
+	}
+}
+
+func assertInvalidBindingInputs(t *testing.T, value *input) {
+	t.Helper()
+	for _, bad := range []string{`[]`, `null`, `{} {}`, `{"name":4}`, `{"name":`, `{"count":1.1}`} {
+		if err := serialization.Unmarshal([]byte(bad), value); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func assertNonFiniteRoundTrip(t *testing.T, v float64) {
+	t.Helper()
+	encoded, err := serialization.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded float64
+	if err = serialization.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if nonFiniteRoundTripChanged(v, decoded) {
+		t.Fatalf("float round trip: %s", encoded)
+	}
 }
