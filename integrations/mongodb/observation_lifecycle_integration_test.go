@@ -22,6 +22,7 @@ import (
 	"github.com/cratis/arc.go/queries"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func observationFailpoint(t *testing.T, f *providerFixture, command string, code int32) {
@@ -54,28 +55,7 @@ func TestLiveObservationCursorLossIsTerminalNoResumeAndNewOpenIsFull(t *testing.
 			w := liveWatcher(t, f, mongodb.WatcherOptions{})
 			a := newLiveAuthority()
 			p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ApplicationOwned, a, nil, nil)
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			f.record.mu.Lock()
-			f.record.started = func(ctx context.Context, command *event.CommandStartedEvent) {
-				if command.CommandName == "getMore" && command.DatabaseName == collection.Database().Name() {
-					once.Do(func() {
-						close(entered)
-						select {
-						case <-release:
-						case <-ctx.Done():
-						}
-					})
-				}
-			}
-			f.record.mu.Unlock()
-			t.Cleanup(func() {
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-			})
+			entered, release := blockNextLiveGetMore(t, f, collection)
 			ctx := liveContext(t, f.a, "reader")
 			params := paged(0, 2)
 			d := runLiveObservation[providerTask](t, ctx, p, params, queries.Delta)
@@ -94,49 +74,12 @@ func TestLiveObservationCursorLossIsTerminalNoResumeAndNewOpenIsFull(t *testing.
 				t.Fatal("lost local terminal identity", err)
 			}
 			liveClose(t, d.observation)
-			join, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			err := mongodb.JoinFailedWatchForTest(join, w, collection.Database().Name())
-			cancel()
-			if err != nil {
-				t.Fatal("failed generation cleanup did not join", err)
-			}
+			assertLostWatchJoined(t, w, collection)
 			assertLiveWatchProfile(t, f.record, 1)
 			if countCommands(f.record.snapshot(), "killCursors") != 1 {
 				t.Fatal("ordinary failed cursor not cleaned")
 			}
-			// Explicit fresh Open on the SAME owner/pipeline, after the test-only join
-			// signal, establishes a new cursor and independent transfer baseline.
-			fresh := runLiveObservation[providerTask](t, ctx, p, params, queries.Delta)
-			baseline := liveReceive(t, fresh.results)
-			baselineRows := compareLiveUnary[providerTask](t, ctx, p, params, baseline)
-			if baseline.Details().ChangeSet != nil {
-				t.Fatal("new Open inherited old Delta baseline")
-			}
-			if _, err := collection.UpdateOne(t.Context(), bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "$set", Value: bson.D{{Key: "Name", Value: "changed"}}}}); err != nil {
-				t.Fatal(err)
-			}
-			fresh.acknowledge(t, nil)
-			change := liveReceive(t, fresh.results)
-			if !change.IsSuccess() || change.Details().ChangeSet == nil {
-				t.Fatal("fresh baseline not followed by Delta changes", change.Details())
-			}
-			if _, ok := change.Data(); ok {
-				t.Fatal("Delta update unexpectedly full")
-			}
-			unary, err := queries.Perform[[]providerTask](ctx, p, liveName[providerTask]("All"), queries.RequestFor(queries.NoArguments{}, params))
-			rows, present := unary.Data()
-			wantChanges, computeErr := queries.ComputeChanges(baselineRows, rows)
-			// NewResult normalizes empty slices; compare the public wire values,
-			// not incidental nil/empty backing representations.
-			gotJSON, encodeErr := json.Marshal(change.Details().ChangeSet)
-			wantJSON, wantEncodeErr := json.Marshal(wantChanges)
-			if err != nil || computeErr != nil || encodeErr != nil || wantEncodeErr != nil || !present || !unary.IsSuccess() || !bytes.Equal(gotJSON, wantJSON) || change.Details().Paging != unary.Details().Paging {
-				t.Fatalf("fresh Delta differs from authorized unary: got %s want %s, errors %v %v %v %v", gotJSON, wantJSON, err, computeErr, encodeErr, wantEncodeErr)
-			}
-			fresh.acknowledge(t, errLiveDeliveryDone)
-			if !errors.Is(liveReceive(t, fresh.done), errLiveDeliveryDone) {
-				t.Fatal("fresh run completion")
-			}
+			assertFreshLiveDelta(t, ctx, liveDeltaLane{p, params, collection})
 			assertLiveWatchProfile(t, f.record, 2)
 		})
 	}
@@ -155,16 +98,7 @@ func TestLiveObservationDropAndRenameTerminateWholeDatabaseGeneration(t *testing
 			params := paged(0, 2)
 			d := runLiveObservation[providerTask](t, ctx, p, params, queries.Full)
 			compareLiveUnary[providerTask](t, ctx, p, params, liveReceive(t, d.results))
-			if operation == "drop" {
-				if err := collection.Drop(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				namespace := collection.Database().Name() + "." + name
-				if err := f.client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "renameCollection", Value: namespace}, {Key: "to", Value: namespace + "Renamed"}}).Err(); err != nil {
-					t.Fatal(err)
-				}
-			}
+			changeLiveWatchCoordinate(t, f, collection, operation)
 			d.acknowledge(t, nil)
 			assertLiveTerminal(t, liveReceive(t, d.results))
 			d.acknowledge(t, nil)
@@ -183,25 +117,7 @@ func TestLiveObservationSlowSubscriberOverflowDoesNotStopIndependentReader(t *te
 	insertRows(t, collection, authorRows(1, 2))
 	w := liveWatcher(t, f, mongodb.WatcherOptions{Buffer: 1, MaxSubscribers: 2, MaxSubscribersPerQuery: 2})
 	p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ApplicationOwned, newLiveAuthority(), nil, nil)
-	getMore := make(chan struct{}, 16)
-	var batch atomic.Bool
-	f.record.mu.Lock()
-	f.record.succeeded = func(_ context.Context, command *event.CommandSucceededEvent) {
-		if command.CommandName == "getMore" {
-			if values, ok := command.Reply.Lookup("cursor", "nextBatch").ArrayOK(); ok {
-				items, err := values.Values()
-				if err == nil && len(items) > 0 {
-					batch.Store(true)
-				}
-			}
-		}
-	}
-	f.record.started = func(_ context.Context, command *event.CommandStartedEvent) {
-		if command.CommandName == "getMore" && command.DatabaseName == collection.Database().Name() && batch.Swap(false) {
-			getMore <- struct{}{}
-		}
-	}
-	f.record.mu.Unlock()
+	getMore := signalAfterLiveBatch(f, collection)
 	ctx := liveContext(t, f.a, "reader")
 	params := paged(0, 2)
 	slow := runLiveObservation[providerTask](t, ctx, p, params, queries.Full)
@@ -219,33 +135,14 @@ func TestLiveObservationSlowSubscriberOverflowDoesNotStopIndependentReader(t *te
 		fast.acknowledge(t, nil)
 		compareLiveUnary[providerTask](t, ctx, p, params, liveReceive(t, fast.results))
 	}
-	slow.acknowledge(t, nil)
-	assertLiveTerminal(t, liveReceive(t, slow.results))
-	slow.acknowledge(t, nil)
-	if !errors.Is(liveReceive(t, slow.done), observable.ErrOverflow) {
-		t.Fatal("slow subscriber did not overflow")
-	}
-	fast.acknowledge(t, errLiveDeliveryDone)
-	if !errors.Is(liveReceive(t, fast.done), errLiveDeliveryDone) {
-		t.Fatal("independent subscriber failed")
-	}
+	assertLiveOverflowDelivery(t, slow, fast)
 	assertLiveWatchProfile(t, f.record, 1)
 }
 
 func TestLiveObservationClientsTenantsPrincipalsModelsAndCollectionsAreIndependent(t *testing.T) {
 	f := liveProvider(t)
 	other := liveProvider(t)
-	for _, tenant := range []struct {
-		name  string
-		first int32
-	}{{"A", 1}, {"B", 101}} {
-		id := f.a
-		if tenant.name == "B" {
-			id = f.b
-		}
-		insertRows(t, f.collection(t, id, "SharedTasks"), authorRows(tenant.first, 2))
-		insertRows(t, f.collection(t, id, "OtherAuthors"), authorRows(tenant.first+20, 2))
-	}
+	seedIndependentLiveCoordinates(t, f)
 	w := liveWatcher(t, f, mongodb.WatcherOptions{})
 	w2 := liveWatcher(t, other, mongodb.WatcherOptions{})
 	p := liveObservationPipeline[providerTask](t, f, w, "SharedTasks", mongodb.ApplicationOwned, newLiveAuthority(), nil, nil)
@@ -273,31 +170,25 @@ func TestLiveObservationClientsTenantsPrincipalsModelsAndCollectionsAreIndepende
 	compareLiveUnary[providerTask](t, ctxA, independent, params, liveReceive(t, c.results))
 	assertLiveWatchProfile(t, f.record, 2)
 	assertLiveWatchProfile(t, other.record, 1)
-	if _, err := f.collection(t, f.a, "SharedTasks").UpdateOne(t.Context(), bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "$set", Value: bson.D{{Key: "OwnerID", Value: "other"}}}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range []struct {
+	mutateSharedLivePrincipal(t, f)
+	type liveIsolationDelivery struct {
 		d        *liveDelivery
 		ctx      context.Context
 		pipeline queries.ObservablePipeline
-	}{{a, ctxA, p}, {o, ctxOther, p}, {c, ctxA, independent}} {
+	}
+	for _, entry := range []liveIsolationDelivery{{a, ctxA, p}, {o, ctxOther, p}, {c, ctxA, independent}} {
 		entry.d.acknowledge(t, nil)
 		compareLiveUnary[providerTask](t, entry.ctx, entry.pipeline, params, liveReceive(t, entry.d.results))
 	}
 	// Drive each other coordinate with its OWN mutation instead of asserting
 	// silence via a timeout on the unrelated tenant/model/collection.
-	for _, entry := range []struct {
+	type liveIsolationMutation struct {
 		collection string
 		ctx        context.Context
 		first      int32
-	}{{"SharedTasks", ctxB, 101}, {"OtherAuthors", ctxA, 21}} {
-		tenant := f.a
-		if entry.first == 101 {
-			tenant = f.b
-		}
-		if _, err := f.collection(t, tenant, entry.collection).UpdateOne(t.Context(), bson.D{{Key: "_id", Value: entry.first}}, bson.D{{Key: "$set", Value: bson.D{{Key: "Name", Value: "independent"}}}}); err != nil {
-			t.Fatal(err)
-		}
+	}
+	for _, entry := range []liveIsolationMutation{{"SharedTasks", ctxB, 101}, {"OtherAuthors", ctxA, 21}} {
+		updateIndependentLiveCoordinate(t, f, entry.collection, entry.first)
 		if entry.collection == "SharedTasks" {
 			b.acknowledge(t, nil)
 			compareLiveUnary[providerTask](t, entry.ctx, p, params, liveReceive(t, b.results))
@@ -306,12 +197,7 @@ func TestLiveObservationClientsTenantsPrincipalsModelsAndCollectionsAreIndepende
 			compareLiveUnary[snapshot.Author](t, entry.ctx, authors, params, liveReceive(t, m.results))
 		}
 	}
-	for _, d := range []*liveDelivery{a, b, o, m, c} {
-		d.acknowledge(t, errLiveDeliveryDone)
-		if !errors.Is(liveReceive(t, d.done), errLiveDeliveryDone) {
-			t.Fatal("independent run completion")
-		}
-	}
+	assertIndependentLiveRunsComplete(t, a, b, o, m, c)
 }
 
 func TestLiveObservationCanceledStartupDoesNotDisposeBorrowedClient(t *testing.T) {
@@ -351,5 +237,194 @@ func TestLiveObservationCanceledStartupDoesNotDisposeBorrowedClient(t *testing.T
 	liveClose(t, w)
 	if err := f.client.Ping(t.Context(), nil); err != nil {
 		t.Fatal("startup disposed borrowed client", err)
+	}
+}
+
+func blockNextLiveGetMore(t *testing.T, f *providerFixture, collection *mongo.Collection) (<-chan struct{}, chan<- struct{}) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.record.mu.Lock()
+	f.record.started = func(ctx context.Context, command *event.CommandStartedEvent) {
+		if matchesLiveGetMore(command, collection) {
+			once.Do(func() {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+		}
+	}
+	f.record.mu.Unlock()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	return entered, release
+}
+
+func assertLostWatchJoined(t *testing.T, w *mongodb.Watcher, collection *mongo.Collection) {
+	t.Helper()
+	join, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	err := mongodb.JoinFailedWatchForTest(join, w, collection.Database().Name())
+	cancel()
+	if err != nil {
+		t.Fatal("failed generation cleanup did not join", err)
+	}
+}
+
+func assertFreshLiveDelta(t *testing.T, ctx context.Context, lane liveDeltaLane) {
+	t.Helper()
+	p, params, collection := lane.pipeline, lane.params, lane.collection
+	// Explicit fresh Open on the SAME owner/pipeline, after the test-only join
+	// signal, establishes a new cursor and independent transfer baseline.
+	fresh := runLiveObservation[providerTask](t, ctx, p, params, queries.Delta)
+	baseline := liveReceive(t, fresh.results)
+	baselineRows := compareLiveUnary[providerTask](t, ctx, p, params, baseline)
+	if baseline.Details().ChangeSet != nil {
+		t.Fatal("new Open inherited old Delta baseline")
+	}
+	if _, err := collection.UpdateOne(t.Context(), bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "$set", Value: bson.D{{Key: "Name", Value: "changed"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	fresh.acknowledge(t, nil)
+	change := liveReceive(t, fresh.results)
+	if !change.IsSuccess() || change.Details().ChangeSet == nil {
+		t.Fatal("fresh baseline not followed by Delta changes", change.Details())
+	}
+	if _, ok := change.Data(); ok {
+		t.Fatal("Delta update unexpectedly full")
+	}
+	assertLiveDeltaMatchesUnary(t, ctx, lane, liveDeltaComparison{baselineRows, change})
+	fresh.acknowledge(t, errLiveDeliveryDone)
+	if !errors.Is(liveReceive(t, fresh.done), errLiveDeliveryDone) {
+		t.Fatal("fresh run completion")
+	}
+}
+
+func assertLiveDeltaMatchesUnary(t *testing.T, ctx context.Context, lane liveDeltaLane, sample liveDeltaComparison) {
+	t.Helper()
+	p, params := lane.pipeline, lane.params
+	baselineRows, change := sample.baselineRows, sample.change
+	unary, err := queries.Perform[[]providerTask](ctx, p, liveName[providerTask]("All"), queries.RequestFor(queries.NoArguments{}, params))
+	rows, present := unary.Data()
+	wantChanges, computeErr := queries.ComputeChanges(baselineRows, rows)
+	// NewResult normalizes empty slices; compare the public wire values,
+	// not incidental nil/empty backing representations.
+	gotJSON, encodeErr := json.Marshal(change.Details().ChangeSet)
+	wantJSON, wantEncodeErr := json.Marshal(wantChanges)
+	switch {
+	case err != nil, computeErr != nil, encodeErr != nil, wantEncodeErr != nil, !present, !unary.IsSuccess(),
+		!bytes.Equal(gotJSON, wantJSON), change.Details().Paging != unary.Details().Paging:
+		t.Fatalf("fresh Delta differs from authorized unary: got %s want %s, errors %v %v %v %v", gotJSON, wantJSON, err, computeErr, encodeErr, wantEncodeErr)
+	}
+}
+
+type liveDeltaLane struct {
+	pipeline   queries.ObservablePipeline
+	params     queries.Parameters
+	collection *mongo.Collection
+}
+
+type liveDeltaComparison struct {
+	baselineRows []providerTask
+	change       queries.Result[any]
+}
+
+func changeLiveWatchCoordinate(t *testing.T, f *providerFixture, collection *mongo.Collection, operation string) {
+	var err error
+	if operation == "drop" {
+		err = collection.Drop(t.Context())
+	} else {
+		namespace := collection.Database().Name() + "." + collection.Name()
+		err = f.client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "renameCollection", Value: namespace}, {Key: "to", Value: namespace + "Renamed"}}).Err()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func signalAfterLiveBatch(f *providerFixture, collection *mongo.Collection) <-chan struct{} {
+	getMore := make(chan struct{}, 16)
+	var batch atomic.Bool
+	f.record.mu.Lock()
+	f.record.succeeded = func(_ context.Context, command *event.CommandSucceededEvent) {
+		if command.CommandName == "getMore" {
+			if values, ok := command.Reply.Lookup("cursor", "nextBatch").ArrayOK(); ok {
+				items, err := values.Values()
+				if err == nil && len(items) > 0 {
+					batch.Store(true)
+				}
+			}
+		}
+	}
+	f.record.started = func(_ context.Context, command *event.CommandStartedEvent) {
+		if matchesLiveGetMore(command, collection) && batch.Swap(false) {
+			getMore <- struct{}{}
+		}
+	}
+	f.record.mu.Unlock()
+	return getMore
+}
+
+func assertLiveOverflowDelivery(t *testing.T, slow, fast *liveDelivery) {
+	t.Helper()
+	slow.acknowledge(t, nil)
+	assertLiveTerminal(t, liveReceive(t, slow.results))
+	slow.acknowledge(t, nil)
+	if !errors.Is(liveReceive(t, slow.done), observable.ErrOverflow) {
+		t.Fatal("slow subscriber did not overflow")
+	}
+	fast.acknowledge(t, errLiveDeliveryDone)
+	if !errors.Is(liveReceive(t, fast.done), errLiveDeliveryDone) {
+		t.Fatal("independent subscriber failed")
+	}
+}
+
+func seedIndependentLiveCoordinates(t *testing.T, f *providerFixture) {
+	type liveIsolationSeed struct {
+		name  string
+		first int32
+	}
+	for _, tenant := range []liveIsolationSeed{{"A", 1}, {"B", 101}} {
+		id := f.a
+		if tenant.name == "B" {
+			id = f.b
+		}
+		insertRows(t, f.collection(t, id, "SharedTasks"), authorRows(tenant.first, 2))
+		insertRows(t, f.collection(t, id, "OtherAuthors"), authorRows(tenant.first+20, 2))
+	}
+}
+
+func updateIndependentLiveCoordinate(t *testing.T, f *providerFixture, collection string, first int32) {
+	tenant := f.a
+	if first == 101 {
+		tenant = f.b
+	}
+	if _, err := f.collection(t, tenant, collection).UpdateOne(t.Context(), bson.D{{Key: "_id", Value: first}}, bson.D{{Key: "$set", Value: bson.D{{Key: "Name", Value: "independent"}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func matchesLiveGetMore(command *event.CommandStartedEvent, collection *mongo.Collection) bool {
+	return command.CommandName == "getMore" && command.DatabaseName == collection.Database().Name()
+}
+
+func assertIndependentLiveRunsComplete(t *testing.T, deliveries ...*liveDelivery) {
+	t.Helper()
+	for _, d := range deliveries {
+		d.acknowledge(t, errLiveDeliveryDone)
+		if !errors.Is(liveReceive(t, d.done), errLiveDeliveryDone) {
+			t.Fatal("independent run completion")
+		}
+	}
+}
+
+func mutateSharedLivePrincipal(t *testing.T, f *providerFixture) {
+	if _, err := f.collection(t, f.a, "SharedTasks").UpdateOne(t.Context(), bson.D{{Key: "_id", Value: int32(1)}}, bson.D{{Key: "$set", Value: bson.D{{Key: "OwnerID", Value: "other"}}}}); err != nil {
+		t.Fatal(err)
 	}
 }
