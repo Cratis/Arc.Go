@@ -75,9 +75,10 @@ func TestTrustedOriginPreflightAllowsQuery(t *testing.T) {
 	r := fixture.Do(t, server, http.MethodOptions, fixture.QueryPath, "", browser("cross-site", frontend,
 		"Access-Control-Request-Method", "QUERY", "Access-Control-Request-Headers", "content-type, x-ignore-warnings"))
 	methods := strings.Split(r.Header.Get("Access-Control-Allow-Methods"), ", ")
-	if r.Status != http.StatusNoContent || r.Header.Get("Access-Control-Allow-Origin") != frontend ||
-		!slices.Contains(methods, "QUERY") || !slices.Contains(methods, "POST") || !varies(r, "Origin") ||
-		!slices.Contains(strings.Split(r.Header.Get("Access-Control-Allow-Headers"), ", "), "X-Ignore-Warnings") {
+	switch {
+	case r.Status != http.StatusNoContent, r.Header.Get("Access-Control-Allow-Origin") != frontend,
+		!slices.Contains(methods, "QUERY"), !slices.Contains(methods, "POST"), !varies(r, "Origin"),
+		!slices.Contains(strings.Split(r.Header.Get("Access-Control-Allow-Headers"), ", "), "X-Ignore-Warnings"):
 		t.Fatalf("got %d %v", r.Status, r.Header)
 	}
 }
@@ -97,14 +98,20 @@ func TestTrustedCrossOriginRequestsReachArc(t *testing.T) {
 	command := fixture.Do(t, server, http.MethodPost, fixture.CommandPath, `{"title":"cross"}`, browser("cross-site", frontend))
 	query := fixture.Do(t, server, "QUERY", fixture.QueryPath, `{"arguments":{"title":"cross"}}`, browser("cross-site", frontend))
 	for name, r := range map[string]fixture.Response{"command": command, "query": query} {
-		if r.Status != http.StatusOK || r.Header.Get("Access-Control-Allow-Origin") != frontend ||
-			r.Header.Get("Access-Control-Allow-Credentials") != "true" || !varies(r, "Origin") ||
-			r.Header.Get("Access-Control-Expose-Headers") != "X-Correlation-ID" || r.Header.Get("X-Correlation-ID") == "" {
-			t.Fatalf("%s: got %d %q %v", name, r.Status, r.Body, r.Header)
-		}
+		checkTrustedArcResponse(t, name, r)
 	}
 	if f.Handled.Load() != before+1 {
 		t.Fatal("trusted command did not execute")
+	}
+}
+
+func checkTrustedArcResponse(t *testing.T, name string, r fixture.Response) {
+	t.Helper()
+	switch {
+	case r.Status != http.StatusOK, r.Header.Get("Access-Control-Allow-Origin") != frontend,
+		r.Header.Get("Access-Control-Allow-Credentials") != "true", !varies(r, "Origin"),
+		r.Header.Get("Access-Control-Expose-Headers") != "X-Correlation-ID", r.Header.Get("X-Correlation-ID") == "":
+		t.Fatalf("%s: got %d %q %v", name, r.Status, r.Body, r.Header)
 	}
 }
 
@@ -136,7 +143,8 @@ func TestUntrustedCrossSiteUnsafeRequestsAreRejectedBeforeArc(t *testing.T) {
 func TestUntrustedSafeReadsAreServedButNotShared(t *testing.T) {
 	_, server := protectedServer(t)
 	r := fixture.Do(t, server, http.MethodGet, fixture.QueryPath+"?title=x", "", browser("cross-site", attacker))
-	if r.Status != http.StatusOK || r.Header.Get("Access-Control-Allow-Origin") != "" || !varies(r, "Origin") {
+	switch {
+	case r.Status != http.StatusOK, r.Header.Get("Access-Control-Allow-Origin") != "", !varies(r, "Origin"):
 		t.Fatalf("got %d %v", r.Status, r.Header)
 	}
 }
@@ -154,79 +162,106 @@ func TestObservableWebSocketsRespectTheTrustedBrowserOrigin(t *testing.T) {
 	for _, path := range []string{fixture.LiveQueryPath, "/.cratis/queries/ws"} {
 		for _, origin := range []string{frontend, attacker} {
 			t.Run(path+"/"+origin, func(t *testing.T) {
-				_, server := protectedServer(t)
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
-				connection, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+path,
-					&websocket.DialOptions{HTTPHeader: browser("cross-site", origin)})
-				if connection != nil {
-					defer func() {
-						if err := connection.CloseNow(); err != nil && !errors.Is(err, net.ErrClosed) {
-							t.Error(err)
-						}
-					}()
-				} else if response != nil {
-					defer func() {
-						if err := response.Body.Close(); err != nil {
-							t.Error(err)
-						}
-					}()
-				}
-				if origin == attacker {
-					if err == nil || response == nil || response.StatusCode != http.StatusForbidden {
-						t.Fatalf("attacker: response = %v, error = %v", response, err)
-					}
-					return
-				}
-				if err != nil || response == nil || response.StatusCode != http.StatusSwitchingProtocols {
-					t.Fatalf("trusted: response = %v, error = %v", response, err)
-				}
-				if _, _, err := connection.Read(ctx); err != nil {
-					t.Fatal(err)
-				}
+				checkObservableWebSocketOrigin(t, path, origin)
 			})
 		}
+	}
+}
+
+func checkObservableWebSocketOrigin(t *testing.T, path, origin string) {
+	_, server := protectedServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	connection, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+path,
+		&websocket.DialOptions{HTTPHeader: browser("cross-site", origin)})
+	if connection != nil {
+		defer closeOriginWebSocket(t, connection)
+	} else if response != nil {
+		defer closeOriginResponse(t, response)
+	}
+	if origin == attacker {
+		checkDeniedWebSocketOrigin(t, response, err)
+		return
+	}
+	checkTrustedWebSocketOrigin(t, response, err)
+	if _, _, err := connection.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkTrustedWebSocketOrigin(t *testing.T, response *http.Response, err error) {
+	t.Helper()
+	switch {
+	case err != nil, response == nil, response.StatusCode != http.StatusSwitchingProtocols:
+		t.Fatalf("trusted: response = %v, error = %v", response, err)
+	}
+}
+
+func checkDeniedWebSocketOrigin(t *testing.T, response *http.Response, err error) {
+	t.Helper()
+	switch {
+	case err == nil, response == nil, response.StatusCode != http.StatusForbidden:
+		t.Fatalf("attacker: response = %v, error = %v", response, err)
+	}
+}
+
+func closeOriginWebSocket(t *testing.T, connection *websocket.Conn) {
+	t.Helper()
+	if err := connection.CloseNow(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Error(err)
+	}
+}
+
+func closeOriginResponse(t *testing.T, response *http.Response) {
+	t.Helper()
+	if err := response.Body.Close(); err != nil {
+		t.Error(err)
 	}
 }
 
 func TestHubSSERespectsTheTrustedBrowserOrigin(t *testing.T) {
 	for _, origin := range []string{frontend, attacker} {
 		t.Run(origin, func(t *testing.T) {
-			_, server := protectedServer(t)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/.cratis/queries/sse", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			request.Header = browser("cross-site", origin, "Accept", "text/event-stream")
-			response, err := server.Client().Do(request)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if err := response.Body.Close(); err != nil {
-					t.Error(err)
-				}
-			}()
-			if origin == attacker {
-				if response.StatusCode != http.StatusForbidden {
-					t.Fatalf("attacker: status = %d", response.StatusCode)
-				}
-				return
-			}
-			if response.StatusCode != http.StatusOK || response.Header.Get("Access-Control-Allow-Origin") != frontend {
-				t.Fatalf("trusted: status = %d, headers = %v", response.StatusCode, response.Header)
-			}
-			line, err := bufio.NewReader(response.Body).ReadString('\n')
-			if err != nil {
-				t.Fatal(err)
-			}
-			var message struct{ Type string }
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &message); err != nil || message.Type != "Connected" {
-				t.Fatalf("hub greeting = %q, %v", line, err)
-			}
+			checkHubSSEOrigin(t, origin)
 		})
+	}
+}
+
+func checkHubSSEOrigin(t *testing.T, origin string) {
+	_, server := protectedServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/.cratis/queries/sse", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header = browser("cross-site", origin, "Accept", "text/event-stream")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeOriginResponse(t, response)
+	if origin == attacker {
+		if response.StatusCode != http.StatusForbidden {
+			t.Fatalf("attacker: status = %d", response.StatusCode)
+		}
+		return
+	}
+	checkTrustedHubGreeting(t, response)
+}
+
+func checkTrustedHubGreeting(t *testing.T, response *http.Response) {
+	t.Helper()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Access-Control-Allow-Origin") != frontend {
+		t.Fatalf("trusted: status = %d, headers = %v", response.StatusCode, response.Header)
+	}
+	line, err := bufio.NewReader(response.Body).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var message struct{ Type string }
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &message); err != nil || message.Type != "Connected" {
+		t.Fatalf("hub greeting = %q, %v", line, err)
 	}
 }
 
