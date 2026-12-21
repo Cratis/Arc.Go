@@ -38,32 +38,8 @@ func TestOpenAPIQueryUsesNativeExtensionWithoutRewriting(t *testing.T) {
 	paths := openAPIDecode(t, document.bytes())["paths"].(map[string]any)
 	for _, path := range []string{"/api/plain", "/api/query-only"} {
 		item := paths[path].(map[string]any)
-		if item["query"] != nil || item["post"] != nil {
-			t.Fatal("invented native 3.1 method or POST alias", item)
-		}
-		envelope := item["x-cratis-query"].(map[string]any)
-		operation := envelope["operation"].(map[string]any)
-		if envelope["method"] != "QUERY" || !strings.HasSuffix(operation["operationId"].(string), ".QUERY") {
-			t.Fatal(envelope)
-		}
-		body := operation["requestBody"].(map[string]any)
-		if body["required"] != true || body["content"].(map[string]any)["application/json"] == nil {
-			t.Fatal(body)
-		}
-		responses := operation["responses"].(map[string]any)
-		for _, status := range []string{"200", "400", "403", "413", "415", "500"} {
-			response := responses[status].(map[string]any)
-			cache := response["headers"].(map[string]any)["Cache-Control"].(map[string]any)
-			if cache["schema"].(map[string]any)["const"] != "no-store" {
-				t.Fatal(status, response)
-			}
-		}
-		if path == "/api/query-only" && (item["get"] != nil || item["head"] != nil) {
-			t.Fatal("QUERY-only acquired an ordinary method", item)
-		}
-		if path == "/api/plain" && (item["get"] == nil || item["head"] == nil) {
-			t.Fatal("dual method query lost GET/HEAD", item)
-		}
+		assertOpenAPIQueryExtension(t, item)
+		assertOpenAPIQueryOrdinaryMethods(t, path, item)
 	}
 	after, _ := json.Marshal(graph)
 	if !bytes.Equal(before, after) {
@@ -101,6 +77,48 @@ func TestOpenAPIQueryReaderBoundary(t *testing.T) {
 		_, err := queries.ReadQUERY([]byte(tc.body))
 		if (err == nil) != tc.valid {
 			t.Errorf("ReadQUERY(%s) = %v, want valid=%t", tc.body, err, tc.valid)
+		}
+	}
+}
+
+func assertOpenAPIQueryExtension(t *testing.T, item map[string]any) {
+	t.Helper()
+	if item["query"] != nil || item["post"] != nil {
+		t.Fatal("invented native 3.1 method or POST alias", item)
+	}
+	envelope := item["x-cratis-query"].(map[string]any)
+	operation := envelope["operation"].(map[string]any)
+	if envelope["method"] != "QUERY" || !strings.HasSuffix(operation["operationId"].(string), ".QUERY") {
+		t.Fatal(envelope)
+	}
+	body := operation["requestBody"].(map[string]any)
+	if body["required"] != true || body["content"].(map[string]any)["application/json"] == nil {
+		t.Fatal(body)
+	}
+	assertOpenAPIQueryNoStoreResponses(t, operation["responses"].(map[string]any))
+}
+
+func assertOpenAPIQueryNoStoreResponses(t *testing.T, responses map[string]any) {
+	t.Helper()
+	for _, status := range []string{"200", "400", "403", "413", "415", "500"} {
+		response := responses[status].(map[string]any)
+		cache := response["headers"].(map[string]any)["Cache-Control"].(map[string]any)
+		if cache["schema"].(map[string]any)["const"] != "no-store" {
+			t.Fatal(status, response)
+		}
+	}
+}
+
+func assertOpenAPIQueryOrdinaryMethods(t *testing.T, path string, item map[string]any) {
+	t.Helper()
+	switch path {
+	case "/api/query-only":
+		if item["get"] != nil || item["head"] != nil {
+			t.Fatal("QUERY-only acquired an ordinary method", item)
+		}
+	case "/api/plain":
+		if item["get"] == nil || item["head"] == nil {
+			t.Fatal("dual method query lost GET/HEAD", item)
 		}
 	}
 }
