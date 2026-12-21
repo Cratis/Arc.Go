@@ -112,7 +112,28 @@ func TestReactorReturnedCommandCommitsBeforeAckAndFailureRecordsPartition(t *tes
 	appendResult, err := store.EventLog().Append(ctx, "success", CreateRequested{Name: "Ada"})
 	require(t, err)
 	require(t, appendResult.Err())
-	awaitReactorOutcome(t, ctx, ctx, store, deliveries, "success", appendResult.Position, "reactor command did not append", func(wait context.Context) (bool, error) {
+	probe := reactorOutcomeWait{ctx: ctx, store: store, deliveries: deliveries}
+	probe.await(t, ctx, reactorOutcome{
+		source: "success", position: appendResult.Position, failure: "reactor command did not append",
+		done: reactorSuccessOutcome(t, client, storeName, appendResult),
+	})
+	appendResult, err = store.EventLog().Append(ctx, "failed", CreateRequested{})
+	require(t, err)
+	require(t, appendResult.Err())
+	failures, authenticated := failureClient(t, ctx)
+	probe.await(t, authenticated, reactorOutcome{
+		source: "failed", position: appendResult.Position, failure: "command rejection did not fail observer partition",
+		done: reactorFailedOutcome(failures, storeName),
+	})
+	if len(history(t, ctx, client, storeName, "Default", "failed")) != 1 {
+		t.Fatal("rejected reactor command appended output")
+	}
+}
+
+func reactorSuccessOutcome(t *testing.T, client *chronicle.Client, storeName chronicle.StoreName, appendResult eventsequences.AppendResult) func(context.Context) (bool, error) {
+	t.Helper()
+	return func(wait context.Context) (bool, error) {
+		t.Helper()
 		handle, err := client.EventStore(wait, storeName)
 		if err != nil {
 			return false, err
@@ -121,16 +142,17 @@ func TestReactorReturnedCommandCommitsBeforeAckAndFailureRecordsPartition(t *tes
 		if err != nil || len(records) != 2 {
 			return false, err
 		}
-		if records[1].Context.EventType.ID != "AuthorCreated" || records[1].Context.CorrelationID != appendResult.CorrelationID || records[1].Context.CausedBy.Subject != "[System]" {
+		switch {
+		case records[1].Context.EventType.ID != "AuthorCreated", records[1].Context.CorrelationID != appendResult.CorrelationID,
+			records[1].Context.CausedBy.Subject != "[System]":
 			t.Fatal(records)
 		}
 		return true, nil
-	})
-	appendResult, err = store.EventLog().Append(ctx, "failed", CreateRequested{})
-	require(t, err)
-	require(t, appendResult.Err())
-	failures, authenticated := failureClient(t, ctx)
-	awaitReactorOutcome(t, ctx, authenticated, store, deliveries, "failed", appendResult.Position, "command rejection did not fail observer partition", func(wait context.Context) (bool, error) {
+	}
+}
+
+func reactorFailedOutcome(failures contracts.FailedPartitionsClient, storeName chronicle.StoreName) func(context.Context) (bool, error) {
+	return func(wait context.Context) (bool, error) {
 		response, err := failures.GetFailedPartitions(wait, &contracts.GetFailedPartitionsRequest{EventStore: string(storeName), Namespace: "Default", ObserverId: "arc-create"})
 		if err != nil {
 			return false, err
@@ -141,18 +163,28 @@ func TestReactorReturnedCommandCommitsBeforeAckAndFailureRecordsPartition(t *tes
 			}
 		}
 		return false, nil
-	})
-	if len(history(t, ctx, client, storeName, "Default", "failed")) != 1 {
-		t.Fatal("rejected reactor command appended output")
 	}
 }
 
-// awaitReactorOutcome polls done for up to 15 seconds per phase. On timeout it
-// fails the test with the reactor observer's kernel state as evidence. done polls
-// with a deadline derived from poll; the diagnosis reads the kernel with ctx.
-func awaitReactorOutcome(t *testing.T, ctx, poll context.Context, store *chronicle.EventStore, deliveries *reactorDeliveries, source events.SourceID, position *events.SequenceNumber, failure string, done func(context.Context) (bool, error)) {
+type reactorOutcomeWait struct {
+	ctx        context.Context
+	store      *chronicle.EventStore
+	deliveries *reactorDeliveries
+}
+
+type reactorOutcome struct {
+	source   events.SourceID
+	position *events.SequenceNumber
+	failure  string
+	done     func(context.Context) (bool, error)
+}
+
+// await polls done for up to 15 seconds per phase. On timeout it fails the test
+// with the reactor observer's kernel state as evidence. done polls with a deadline
+// derived from poll; the diagnosis reads the kernel with the original context.
+func (p reactorOutcomeWait) await(t *testing.T, poll context.Context, outcome reactorOutcome) {
 	t.Helper()
-	if position == nil {
+	if outcome.position == nil {
 		t.Fatal("append omitted position")
 	}
 	wait, cancel := context.WithTimeoutCause(poll, 15*time.Second, errObserverWaitElapsed)
@@ -160,32 +192,33 @@ func awaitReactorOutcome(t *testing.T, ctx, poll context.Context, store *chronic
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		ok, err := done(wait)
+		ok, err := outcome.done(wait)
 		if ok {
 			return
 		}
 		if err != nil && !readEndedByWindow(wait, err) {
-			t.Fatal(failure, err)
+			t.Fatal(outcome.failure, err)
 		}
 		select {
 		case <-wait.Done():
-			if err := poll.Err(); err != nil {
-				t.Fatal("test context exhausted while waiting for reactor outcome:", err)
-			}
-			if err := ctx.Err(); err != nil {
-				t.Fatal("test context exhausted while waiting for reactor outcome:", err)
-			}
-			diagnoseReactorStall(t, ctx, store, deliveries, source, *position, observerWaitElapsed(wait), failure)
+			p.diagnoseReactorStall(t, poll, wait, outcome)
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func diagnoseReactorStall(t *testing.T, parent context.Context, store *chronicle.EventStore, deliveries *reactorDeliveries, source events.SourceID, position events.SequenceNumber, waitElapsed bool, failure string) {
+func (p reactorOutcomeWait) diagnoseReactorStall(t *testing.T, poll, wait context.Context, outcome reactorOutcome) {
 	t.Helper()
-	evidence := observeStall(t, parent, store, "arc-create", events.EventLog, position, deliveries.count(source), waitElapsed, failure)
-	t.Fatal(failure, fmt.Sprintf("source=%s %s", source, evidence))
+	if err := poll.Err(); err != nil {
+		t.Fatal("test context exhausted while waiting for reactor outcome:", err)
+	}
+	if err := p.ctx.Err(); err != nil {
+		t.Fatal("test context exhausted while waiting for reactor outcome:", err)
+	}
+	position, waitElapsed := *outcome.position, observerWaitElapsed(wait)
+	evidence := observeStall(t, p.ctx, p.store, "arc-create", events.EventLog, position, p.deliveries.count(outcome.source), waitElapsed, outcome.failure)
+	t.Fatal(outcome.failure, fmt.Sprintf("source=%s %s", outcome.source, evidence))
 }
 
 // reactorStall is the observable state of an observer that did not reach an
