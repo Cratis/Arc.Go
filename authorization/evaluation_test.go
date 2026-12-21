@@ -34,7 +34,8 @@ func TestRolesAndPolicyOrdering(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		register(t, &registry, name, false, func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
 			calls = append(calls, name)
-			if value.Target != create || value.Resource != "resource" || !value.ReceivedAt.Equal(time.Unix(1, 0)) {
+			switch {
+			case value.Target != create, value.Resource != "resource", !value.ReceivedAt.Equal(time.Unix(1, 0)):
 				t.Error("policy input")
 			}
 			return authorization.Allow(), nil
@@ -59,12 +60,17 @@ func TestRolesAndPolicyOrdering(t *testing.T) {
 		if decision.IsAllowed() != want {
 			t.Fatalf("roles %v allowed=%v", roles, decision.IsAllowed())
 		}
-		if want && !reflect.DeepEqual(calls, []string{"first", "second"}) {
-			t.Fatal(calls)
-		}
-		if !want && len(calls) != 0 {
-			t.Fatal("policy executed before role denial")
-		}
+		requireEvaluationPolicyOrder(t, calls, want)
+	}
+}
+
+func requireEvaluationPolicyOrder(t *testing.T, calls []string, want bool) {
+	t.Helper()
+	if want && !reflect.DeepEqual(calls, []string{"first", "second"}) {
+		t.Fatal(calls)
+	}
+	if !want && len(calls) != 0 {
+		t.Fatal("policy executed before role denial")
 	}
 }
 
@@ -116,15 +122,21 @@ func TestGuestConjunction(t *testing.T) {
 		}
 		e := build(t, &registry, catalog(&metadata.Authorization{Requirements: requirements}), authorization.Options{})
 		decision := evaluate(t, e, t.Context(), create)
-		want := len(requirements) > 0
-		for _, requirement := range requirements {
-			if requirement.Policy == "" || requirement.Policy == "authenticated" {
-				want = false
-			}
+		requireEvaluationGuestResult(t, requirements, decision, calls)
+	}
+}
+
+func requireEvaluationGuestResult(t *testing.T, requirements []metadata.AuthorizationRequirement, decision authorization.Decision, calls int) {
+	t.Helper()
+	want := len(requirements) > 0
+	for _, requirement := range requirements {
+		if requirement.Policy == "" || requirement.Policy == "authenticated" {
+			want = false
 		}
-		if decision.IsAllowed() != want || (!want && calls != 0) {
-			t.Fatalf("guest requirements=%v allowed=%v calls=%d", requirements, decision.IsAllowed(), calls)
-		}
+	}
+	switch {
+	case decision.IsAllowed() != want, !want && calls != 0:
+		t.Fatalf("guest requirements=%v allowed=%v calls=%d", requirements, decision.IsAllowed(), calls)
 	}
 }
 
@@ -145,9 +157,19 @@ func TestPreparedSecurityAndZero(t *testing.T) {
 		t.Fatal("Prepare invoked policy")
 	}
 	denied, err := prepared.Evaluate(ctx, nil)
-	if err != nil || denied.IsAllowed() || calls != 0 {
+	switch {
+	case err != nil, denied.IsAllowed(), calls != 0:
 		t.Fatalf("role gate %v %v", denied, err)
 	}
+	requireEvaluationRejectsChangedIdentity(t, prepared, ctx)
+	if _, err := e.Prepare(ctx, authorization.Target{}); !errors.Is(err, authorization.ErrUnknownTarget) {
+		t.Fatal(err)
+	}
+	requireEvaluationRejectsZeroPrepared(t, ctx)
+}
+
+func requireEvaluationRejectsChangedIdentity(t *testing.T, prepared authorization.Prepared, ctx context.Context) {
+	t.Helper()
 	changed := identity.WithPrincipal(ctx, identity.System("Admin"))
 	if err := prepared.Check(changed); !errors.Is(err, authorization.ErrIdentityChanged) {
 		t.Fatal(err)
@@ -158,9 +180,10 @@ func TestPreparedSecurityAndZero(t *testing.T) {
 			t.Fatal("tenant/presence", err)
 		}
 	}
-	if _, err := e.Prepare(ctx, authorization.Target{}); !errors.Is(err, authorization.ErrUnknownTarget) {
-		t.Fatal(err)
-	}
+}
+
+func requireEvaluationRejectsZeroPrepared(t *testing.T, ctx context.Context) {
+	t.Helper()
 	var zero authorization.Prepared
 	if err := zero.Check(ctx); !errors.Is(err, authorization.ErrNotPrepared) {
 		t.Fatal(err)
@@ -171,6 +194,13 @@ func TestPreparedSecurityAndZero(t *testing.T) {
 }
 
 func TestPolicyFailureCancellationAndConcurrency(t *testing.T) {
+	requireEvaluationPolicyFailsClosed(t)
+	requireEvaluationCancellation(t)
+	checkEvaluationConcurrentTenants(t)
+}
+
+func requireEvaluationPolicyFailsClosed(t *testing.T) {
+	t.Helper()
 	sentinel := errors.New("secret")
 	for _, callback := range []authorization.PolicyFunc{
 		func(context.Context, authorization.Context) (authorization.Decision, error) {
@@ -188,10 +218,15 @@ func TestPolicyFailureCancellationAndConcurrency(t *testing.T) {
 			t.Fatal(err)
 		}
 		d, err := p.Evaluate(t.Context(), nil)
-		if d.IsAllowed() || (err != nil && err != sentinel) || !errors.Is(d.Err(), authorization.ErrDenied) {
+		switch {
+		case d.IsAllowed(), err != nil && err != sentinel, !errors.Is(d.Err(), authorization.ErrDenied):
 			t.Fatalf("fail closed=%v %v", d, err)
 		}
 	}
+}
+
+func requireEvaluationCancellation(t *testing.T) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var registry authorization.Registry
 	register(t, &registry, "policy", true, func(context.Context, authorization.Context) (authorization.Decision, error) {
@@ -206,6 +241,10 @@ func TestPolicyFailureCancellationAndConcurrency(t *testing.T) {
 	if d, err := p.Evaluate(ctx, nil); d.IsAllowed() || err != context.Canceled {
 		t.Fatalf("cancellation=%v %v", d, err)
 	}
+}
+
+func checkEvaluationConcurrentTenants(t *testing.T) {
+	t.Helper()
 	var concurrent authorization.Registry
 	register(t, &concurrent, "tenant", true, func(ctx context.Context, value authorization.Context) (authorization.Decision, error) {
 		tenant, _ := tenancy.TenantFrom(ctx)
@@ -214,28 +253,31 @@ func TestPolicyFailureCancellationAndConcurrency(t *testing.T) {
 		}
 		return authorization.Allow(), nil
 	})
-	e = build(t, &concurrent, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "tenant"}}}), authorization.Options{})
+	e := build(t, &concurrent, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "tenant"}}}), authorization.Options{})
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
-		wg.Go(func() {
-			tenant, err := tenancy.ParseID(fmt.Sprint(i))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			ctx := tenancy.WithTenant(t.Context(), tenant)
-			p, err := e.Prepare(ctx, create)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			d, err := p.Evaluate(ctx, tenant.String())
-			if err != nil || !d.IsAllowed() {
-				t.Errorf("%v %v", d, err)
-			}
-		})
+		wg.Go(func() { checkEvaluationTenantDecision(t, e, i) })
 	}
 	wg.Wait()
+}
+
+func checkEvaluationTenantDecision(t *testing.T, e *authorization.Evaluator, i int) {
+	t.Helper()
+	tenant, err := tenancy.ParseID(fmt.Sprint(i))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	ctx := tenancy.WithTenant(t.Context(), tenant)
+	p, err := e.Prepare(ctx, create)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	d, err := p.Evaluate(ctx, tenant.String())
+	if err != nil || !d.IsAllowed() {
+		t.Errorf("%v %v", d, err)
+	}
 }
 
 func ExampleRegistry() {
