@@ -157,15 +157,41 @@ func roomApp(t *testing.T) *roomFixture {
 	require(t, err)
 	handle, err := client.EventStore(ctx, store)
 	require(t, err)
+	registerRoomDecisionFilter(t, f, builder.Commands(), roomDecisionScope{decisions: decisions, model: rooms})
+	registerBookRoomDecision(t, builder.Commands(), roomDecisionScope{decisions: decisions, model: rooms}, roomBookingContext{fixture: f, handle: handle})
+	registerInspectRoomDecision(t, builder.Commands(), decisions, rooms)
+	registerBookGuestRoomDecision(t, builder.Commands(), decisions, guestRoomDecisionScope{model: guests, ctx: f.ctx, handle: handle})
+	registerAdvisoryRoomDecisions(t, builder.Commands(), decisions, rooms)
+	registerUnregisteredSuiteDecision(t, builder.Commands(), decisions)
+	f.app, err = builder.Build()
+	require(t, err)
+	require(t, f.app.Start(ctx))
+	t.Cleanup(func() { require(t, f.app.Shutdown(context.Background())) })
+	return f
+}
+
+type roomDecisionScope struct {
+	decisions *sdk.Decisions
+	model     readmodels.Model[Room]
+}
+
+type guestRoomDecisionScope struct {
+	model  readmodels.Model[GuestRoom]
+	ctx    context.Context
+	handle *chronicle.EventStore
+}
+
+func registerRoomDecisionFilter(t *testing.T, f *roomFixture, r *commands.Registry, scope roomDecisionScope) {
+	t.Helper()
 	f.filterReads = map[bool][]*commands.DecisionRead{}
-	require(t, builder.Commands().AddFilter("rooms.decide", func(context.Context, *execution.Scope) (commands.Filter, error) {
+	require(t, r.AddFilter("rooms.decide", func(context.Context, *execution.Scope) (commands.Filter, error) {
 		return commands.FilterFunc(func(ctx context.Context, inv *commands.Invocation) (commands.Result[commands.NoResponse], error) {
 			id := inv.CommandContext().CorrelationID()
 			c, ok := inv.CommandContext().Command().(BookRoom)
 			if !ok {
 				return commands.Success(id), nil
 			}
-			decision, err := sdk.ReadDecision(ctx, inv, decisions, rooms, readmodels.Key(c.ID))
+			decision, err := sdk.ReadDecision(ctx, inv, scope.decisions, scope.model, readmodels.Key(c.ID))
 			if err != nil {
 				return commands.Success(id), err
 			}
@@ -176,12 +202,54 @@ func roomApp(t *testing.T) *roomFixture {
 			return commands.Success(id), nil
 		}), nil
 	}))
-	require(t, commands.Register(builder.Commands(),
+}
+
+type roomBookingContext struct {
+	fixture *roomFixture
+	handle  *chronicle.EventStore
+}
+
+func bookRoomDecision(t *testing.T, booking roomBookingContext) func(context.Context, *commands.Invocation, BookRoom, *sdk.Decision[Room]) (integration.EventBatch, error) {
+	f, handle := booking.fixture, booking.handle
+	return func(_ context.Context, _ *commands.Invocation, c BookRoom, decision *sdk.Decision[Room]) (integration.EventBatch, error) {
+		f.handled.Add(1)
+		if !decision.IsProtected() {
+			t.Error("protected command received an advisory decision")
+		}
+		if room := decision.Instance(); room.Exists {
+			return integration.EventBatch{}, validation.Reject(validation.Result{Severity: validation.Error, Message: "Room is already booked by " + room.Value.Guest + "."})
+		}
+		if c.Compete {
+			// Another writer: the command's context would attribute the
+			// append to this command as an immediate commit.
+			result, err := handle.EventLog().Append(f.ctx, events.SourceID(c.ID), RoomBooked{Guest: "competitor"})
+			require(t, err)
+			require(t, result.Err())
+		}
+		if c.Unrelated {
+			result, err := handle.EventLog().Append(f.ctx, events.SourceID(c.ID), LedgerEntered{Room: string(c.ID)})
+			require(t, err)
+			require(t, result.Err())
+		}
+		if c.LoseAck {
+			f.lost.Store(true)
+		}
+		return integration.EventsWithScopes([]integration.EventValue{
+			integration.EventForSource(c.ID, RoomBooked{Guest: c.Guest}),
+			integration.EventForSource("ledger-"+c.ID, LedgerEntered{Room: string(c.ID)}),
+		}), nil
+	}
+}
+
+func registerBookRoomDecision(t *testing.T, r *commands.Registry, scope roomDecisionScope, booking roomBookingContext) {
+	t.Helper()
+	f := booking.fixture
+	require(t, commands.Register(r,
 		commands.WithProtectedDecisions[BookRoom](),
 		commands.WithoutModelValidation[BookRoom](),
 		commands.WithNoResponse[BookRoom](),
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c BookRoom) (commands.Preparation[*sdk.Decision[Room]], error) {
-			decision, err := sdk.ReadDecision(ctx, inv, decisions, rooms, readmodels.Key(c.ID))
+			decision, err := sdk.ReadDecision(ctx, inv, scope.decisions, scope.model, readmodels.Key(c.ID))
 			if err != nil {
 				return commands.Preparation[*sdk.Decision[Room]]{}, err
 			}
@@ -189,35 +257,12 @@ func roomApp(t *testing.T) *roomFixture {
 			f.providedReads = append(f.providedReads, decision.DecisionReads()...)
 			f.mu.Unlock()
 			return commands.Provided(decision), nil
-		}, func(_ context.Context, _ *commands.Invocation, c BookRoom, decision *sdk.Decision[Room]) (integration.EventBatch, error) {
-			f.handled.Add(1)
-			if !decision.IsProtected() {
-				t.Error("protected command received an advisory decision")
-			}
-			if room := decision.Instance(); room.Exists {
-				return integration.EventBatch{}, validation.Reject(validation.Result{Severity: validation.Error, Message: "Room is already booked by " + room.Value.Guest + "."})
-			}
-			if c.Compete {
-				// Another writer: the command's context would attribute the
-				// append to this command as an immediate commit.
-				result, err := handle.EventLog().Append(f.ctx, events.SourceID(c.ID), RoomBooked{Guest: "competitor"})
-				require(t, err)
-				require(t, result.Err())
-			}
-			if c.Unrelated {
-				result, err := handle.EventLog().Append(f.ctx, events.SourceID(c.ID), LedgerEntered{Room: string(c.ID)})
-				require(t, err)
-				require(t, result.Err())
-			}
-			if c.LoseAck {
-				f.lost.Store(true)
-			}
-			return integration.EventsWithScopes([]integration.EventValue{
-				integration.EventForSource(c.ID, RoomBooked{Guest: c.Guest}),
-				integration.EventForSource("ledger-"+c.ID, LedgerEntered{Room: string(c.ID)}),
-			}), nil
-		})))
-	require(t, commands.Register(builder.Commands(),
+		}, bookRoomDecision(t, booking))))
+}
+
+func registerInspectRoomDecision(t *testing.T, r *commands.Registry, decisions *sdk.Decisions, rooms readmodels.Model[Room]) {
+	t.Helper()
+	require(t, commands.Register(r,
 		commands.WithProtectedDecisions[InspectRoom](),
 		commands.WithoutModelValidation[InspectRoom](),
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c InspectRoom) (commands.Preparation[*sdk.Decision[Room]], error) {
@@ -237,18 +282,26 @@ func roomApp(t *testing.T) *roomFixture {
 		}, func(_ context.Context, _ *commands.Invocation, _ InspectRoom, decision *sdk.Decision[Room]) (string, error) {
 			return decision.Instance().Value.Guest, nil
 		})))
-	require(t, commands.Register(builder.Commands(),
+}
+
+func registerBookGuestRoomDecision(t *testing.T, r *commands.Registry, decisions *sdk.Decisions, guestScope guestRoomDecisionScope) {
+	t.Helper()
+	require(t, commands.Register(r,
 		commands.WithProtectedDecisions[BookGuestRoom](),
 		commands.WithoutModelValidation[BookGuestRoom](),
 		commands.WithNoResponse[BookGuestRoom](),
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c BookGuestRoom) (commands.Preparation[*sdk.Decision[GuestRoom]], error) {
-			decision, err := sdk.ReadDecision(ctx, inv, decisions, guests, readmodels.Key(c.ID))
+			decision, err := sdk.ReadDecision(ctx, inv, decisions, guestScope.model, readmodels.Key(c.ID))
 			if err != nil {
 				return commands.Preparation[*sdk.Decision[GuestRoom]]{}, err
 			}
 			return commands.Provided(decision), nil
-		}, bookGuestRoom(t, f.ctx, handle))))
-	require(t, commands.Register(builder.Commands(),
+		}, bookGuestRoom(t, guestScope.ctx, guestScope.handle))))
+}
+
+func registerAdvisoryRoomDecisions(t *testing.T, r *commands.Registry, decisions *sdk.Decisions, rooms readmodels.Model[Room]) {
+	t.Helper()
+	require(t, commands.Register(r,
 		commands.WithUnprotectedDecisions[PeekRoom](),
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c PeekRoom) (commands.Preparation[*sdk.Decision[Room]], error) {
 			decision, err := sdk.ReadDecision(ctx, inv, decisions, rooms, readmodels.Key(c.ID))
@@ -259,7 +312,7 @@ func roomApp(t *testing.T) *roomFixture {
 		}, func(_ context.Context, _ *commands.Invocation, _ PeekRoom, decision *sdk.Decision[Room]) (bool, error) {
 			return decision.IsProtected() || decision.Instance().Exists, nil
 		})))
-	require(t, commands.Register(builder.Commands(),
+	require(t, commands.Register(r,
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c GlanceRoom) (commands.Preparation[*sdk.Decision[Room]], error) {
 			decision, err := sdk.ReadDecision(ctx, inv, decisions, rooms, readmodels.Key(c.ID))
 			if err != nil {
@@ -270,9 +323,13 @@ func roomApp(t *testing.T) *roomFixture {
 			t.Error("unmarked decision reached Handle")
 			return commands.NoResponse{}, nil
 		})))
+}
+
+func registerUnregisteredSuiteDecision(t *testing.T, r *commands.Registry, decisions *sdk.Decisions) {
+	t.Helper()
 	suites, err := readmodels.Define[Suite]()
 	require(t, err)
-	require(t, commands.Register(builder.Commands(),
+	require(t, commands.Register(r,
 		commands.WithProtectedDecisions[InspectSuite](),
 		commands.WithoutModelValidation[InspectSuite](),
 		commands.Prepare(func(ctx context.Context, inv *commands.Invocation, c InspectSuite) (commands.Preparation[*sdk.Decision[Suite]], error) {
@@ -285,11 +342,6 @@ func roomApp(t *testing.T) *roomFixture {
 			t.Error("unregistered decision reached Handle")
 			return commands.NoResponse{}, nil
 		})))
-	f.app, err = builder.Build()
-	require(t, err)
-	require(t, f.app.Start(ctx))
-	t.Cleanup(func() { require(t, f.app.Shutdown(context.Background())) })
-	return f
 }
 
 // bookGuestRoom handles BookGuestRoom from its protected classified decision.
@@ -337,7 +389,8 @@ func (f *roomFixture) guests(t *testing.T, source string) []string {
 func TestProtectedDecisionCommitsAndRefusesAStaleDecisionAgainstTheKernel(t *testing.T) {
 	f := roomApp(t)
 	result, err := f.app.Commands().Execute(f.ctx, BookRoom{ID: "101", Guest: "Ada"})
-	if !result.IsSuccess() || err != nil || result.Completion().Disposition != commands.Committed {
+	switch {
+	case !result.IsSuccess(), err != nil, result.Completion().Disposition != commands.Committed:
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	if got := f.guests(t, "101"); len(got) != 1 || len(f.guests(t, "ledger-101")) != 1 {
@@ -346,14 +399,16 @@ func TestProtectedDecisionCommitsAndRefusesAStaleDecisionAgainstTheKernel(t *tes
 	// The protected read folds the event log directly, so the next decision
 	// sees the booking without waiting for materialization.
 	result, err = f.app.Commands().Execute(f.ctx, BookRoom{ID: "101", Guest: "Grace"})
-	if result.IsSuccess() || err == nil || len(result.Details().ValidationResults) != 1 || result.Details().ValidationResults[0].Message != "Room is already booked by Ada." {
+	switch {
+	case result.IsSuccess(), err == nil, len(result.Details().ValidationResults) != 1, result.Details().ValidationResults[0].Message != "Room is already booked by Ada.":
 		t.Fatal(result.Details(), err)
 	}
 	if got := f.guests(t, "101"); len(got) != 1 {
 		t.Fatal("rejected decision appended", got)
 	}
 	inspected, err := f.app.Commands().Execute(f.ctx, InspectRoom{ID: "101"})
-	if !inspected.IsSuccess() || err != nil || inspected.Completion().Disposition != commands.NoPersistedWork {
+	switch {
+	case !inspected.IsSuccess(), err != nil, inspected.Completion().Disposition != commands.NoPersistedWork:
 		t.Fatal(inspected.Details(), inspected.Completion(), err)
 	}
 	if value, _ := inspected.Response(); value != "Ada" {
@@ -364,7 +419,8 @@ func TestProtectedDecisionCommitsAndRefusesAStaleDecisionAgainstTheKernel(t *tes
 func TestCompetingAppendRejectsTheWholeDecisionBatchAgainstTheKernel(t *testing.T) {
 	f := roomApp(t)
 	result, err := f.app.Commands().Execute(f.ctx, BookRoom{ID: "202", Guest: "Ada", Compete: true})
-	if result.IsSuccess() || err == nil || result.Completion().Disposition != commands.NotCommitted {
+	switch {
+	case result.IsSuccess(), err == nil, result.Completion().Disposition != commands.NotCommitted:
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	findings := result.Details().ValidationResults
@@ -382,14 +438,16 @@ func TestCompetingAppendRejectsTheWholeDecisionBatchAgainstTheKernel(t *testing.
 func TestUnrelatedAppendDoesNotRejectTheDecisionBatchAgainstTheKernel(t *testing.T) {
 	f := roomApp(t)
 	result, err := f.app.Commands().Execute(f.ctx, BookRoom{ID: "203", Guest: "Ada", Unrelated: true})
-	if !result.IsSuccess() || err != nil || result.Completion().Disposition != commands.Committed {
+	switch {
+	case !result.IsSuccess(), err != nil, result.Completion().Disposition != commands.Committed:
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	if got := f.guests(t, "203"); len(got) != 2 || len(f.guests(t, "ledger-203")) != 1 {
 		t.Fatal("unrelated append rejected the booking batch", got)
 	}
 	inspected, err := f.app.Commands().Execute(f.ctx, InspectRoom{ID: "203"})
-	if value, _ := inspected.Response(); !inspected.IsSuccess() || err != nil || value != "Ada" {
+	switch value, _ := inspected.Response(); {
+	case !inspected.IsSuccess(), err != nil, value != "Ada":
 		t.Fatal("unrelated event changed the decision model", inspected.Details(), value, err)
 	}
 }
@@ -397,7 +455,8 @@ func TestUnrelatedAppendDoesNotRejectTheDecisionBatchAgainstTheKernel(t *testing
 func TestLostDecisionCommitAcknowledgementStaysUnknownAgainstTheKernel(t *testing.T) {
 	f := roomApp(t)
 	result, err := f.app.Commands().Execute(f.ctx, BookRoom{ID: "303", Guest: "Ada", LoseAck: true})
-	if result.IsSuccess() || err == nil || result.Completion().Disposition != commands.OutcomeUnknown {
+	switch {
+	case result.IsSuccess(), err == nil, result.Completion().Disposition != commands.OutcomeUnknown:
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	if f.lost.Load() {
@@ -414,7 +473,8 @@ func TestValidationOnlyDecisionIsSeparateAndNeverEnrollsAgainstTheKernel(t *test
 	// The filter's read runs in validation-only execution too. Enrolling there
 	// would fail (no transaction exists), so success proves no enrollment.
 	validated, err := f.app.Commands().Validate(f.ctx, BookRoom{ID: "404", Guest: "Ada", Compete: true})
-	if !validated.IsSuccess() || err != nil || f.handled.Load() != 0 || len(f.providedReads) != 0 {
+	switch {
+	case !validated.IsSuccess(), err != nil, f.handled.Load() != 0, len(f.providedReads) != 0:
 		t.Fatal(validated.Details(), err)
 	}
 	if len(f.filterReads[true]) != 1 || len(f.filterReads[false]) != 0 {
@@ -424,12 +484,14 @@ func TestValidationOnlyDecisionIsSeparateAndNeverEnrollsAgainstTheKernel(t *test
 		t.Fatal("validation appended", got)
 	}
 	result, err := f.app.Commands().Execute(f.ctx, BookRoom{ID: "404", Guest: "Ada"})
-	if !result.IsSuccess() || err != nil || result.Completion().Disposition != commands.Committed {
+	switch {
+	case !result.IsSuccess(), err != nil, result.Completion().Disposition != commands.Committed:
 		t.Fatal(result.Details(), result.Completion(), err)
 	}
 	// Execution shares one issued read between the filter and Provide; the
 	// validation-only read is a separate identity that was never reused.
-	if len(f.filterReads[false]) != 1 || len(f.providedReads) != 1 || f.providedReads[0] != f.filterReads[false][0] || f.providedReads[0] == f.filterReads[true][0] {
+	switch {
+	case len(f.filterReads[false]) != 1, len(f.providedReads) != 1, f.providedReads[0] != f.filterReads[false][0], f.providedReads[0] == f.filterReads[true][0]:
 		t.Fatal("decision identities", f.filterReads, f.providedReads)
 	}
 }
@@ -473,7 +535,8 @@ func findingMessages(findings []validation.Result) string {
 func TestDecisionProfilesAndUnregisteredModelsAgainstTheKernel(t *testing.T) {
 	f := roomApp(t)
 	result, err := f.app.Commands().Execute(f.ctx, InspectSuite{ID: "505"})
-	if result.IsSuccess() || !errors.Is(err, integration.ErrNotRegistered) || !errors.Is(err, commands.ErrDecisionRead) {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, integration.ErrNotRegistered), !errors.Is(err, commands.ErrDecisionRead):
 		t.Fatal("unregistered model was read", result.Details(), err)
 	}
 	result, err = f.app.Commands().Execute(f.ctx, GlanceRoom{ID: "505"})
@@ -481,7 +544,8 @@ func TestDecisionProfilesAndUnregisteredModelsAgainstTheKernel(t *testing.T) {
 		t.Fatal("unmarked command read a decision", result.Details(), err)
 	}
 	peeked, err := f.app.Commands().Execute(f.ctx, PeekRoom{ID: "505"})
-	if value, _ := peeked.Response(); !peeked.IsSuccess() || err != nil || value != false {
+	switch value, _ := peeked.Response(); {
+	case !peeked.IsSuccess(), err != nil, value != false:
 		t.Fatal("unprotected command did not receive an advisory snapshot", peeked.Details(), value, err)
 	}
 	if len(f.guests(t, "505")) != 0 {
