@@ -38,7 +38,8 @@ func TestExactWireNames(t *testing.T) {
 			var got model
 			err := serialization.Unmarshal([]byte(tc.input), &got)
 			var duplicate *serialization.DuplicateMemberError
-			if errors.As(err, &duplicate) != tc.duplicate || !tc.duplicate && err != nil {
+			switch {
+			case errors.As(err, &duplicate) != tc.duplicate, !tc.duplicate && err != nil:
 				t.Fatalf("error = %v, duplicate = %v", err, tc.duplicate)
 			}
 			if got != tc.want {
@@ -108,13 +109,7 @@ func TestCustomCodecsBeforeStructTraversal(t *testing.T) {
 		{"json slice", `["Ada"]`, []pointerJSON{{"Ada"}}},
 	} {
 		t.Run("bind "+tc.name, func(t *testing.T) {
-			got := reflect.New(reflect.TypeOf(tc.want))
-			if err := serialization.Unmarshal([]byte(tc.input), got.Interface()); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got.Elem().Interface(), tc.want) {
-				t.Fatalf("value = %#v, want %#v", got.Elem().Interface(), tc.want)
-			}
+			assertCodecRegressionBinding(t, tc.input, tc.want)
 		})
 	}
 	for _, input := range []string{`{}`, `4`, `true`} {
@@ -124,6 +119,17 @@ func TestCustomCodecsBeforeStructTraversal(t *testing.T) {
 				t.Fatal("text codec accepted a non-string token")
 			}
 		})
+	}
+}
+
+func assertCodecRegressionBinding(t *testing.T, input string, want any) {
+	t.Helper()
+	got := reflect.New(reflect.TypeOf(want))
+	if err := serialization.Unmarshal([]byte(input), got.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Elem().Interface(), want) {
+		t.Fatalf("value = %#v, want %#v", got.Elem().Interface(), want)
 	}
 }
 
@@ -335,18 +341,7 @@ func TestTimestampWirePolicy(t *testing.T) {
 		{"zero offset becomes Z", "2026-10-02T03:04:05+00:00", `"2026-10-02T03:04:05Z"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			value, err := time.Parse(time.RFC3339Nano, tc.input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := serialization.Marshal(value)
-			if err != nil || string(got) != tc.want {
-				t.Fatalf("time = %s, %v; want %s", got, err, tc.want)
-			}
-			var decoded time.Time
-			if err = serialization.Unmarshal(got, &decoded); err != nil || !decoded.Equal(value) {
-				t.Fatalf("round trip = %v, %v", decoded, err)
-			}
+			assertCodecRegressionTimestampRoundTrip(t, tc.input, tc.want)
 		})
 	}
 	for _, input := range []string{`"2026-10-02"`, `"2026-10-02T03:04"`, `"2026-10-02T03:04:05"`} {
@@ -356,6 +351,22 @@ func TestTimestampWirePolicy(t *testing.T) {
 				t.Fatal("accepted non-RFC3339 timestamp")
 			}
 		})
+	}
+}
+
+func assertCodecRegressionTimestampRoundTrip(t *testing.T, input, want string) {
+	t.Helper()
+	value, err := time.Parse(time.RFC3339Nano, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := serialization.Marshal(value)
+	if err != nil || string(got) != want {
+		t.Fatalf("time = %s, %v; want %s", got, err, want)
+	}
+	var decoded time.Time
+	if err = serialization.Unmarshal(got, &decoded); err != nil || !decoded.Equal(value) {
+		t.Fatalf("round trip = %v, %v", decoded, err)
 	}
 }
 
