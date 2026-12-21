@@ -27,31 +27,42 @@ func TestAuthoringDiagnostics(t *testing.T) {
 			findings, err := runDiagnosticFixture(pkg)
 			switch pkg.Name {
 			case "invalidartifact", "invalidconcept":
-				want := "arc:query requires model="
-				if pkg.Name == "invalidconcept" {
-					want = "missing-codec"
-				}
-				if err == nil || !strings.Contains(err.Error(), want) || len(findings) != 0 {
-					t.Fatalf("findings = %v, error = %v, want no partial report and %q", findings, err, want)
-				}
+				assertDiagnosticFixtureRefusal(t, pkg, findings, err)
 			default:
-				if err != nil {
-					t.Fatal(err)
-				}
-				wantCount := 0
-				if pkg.Name == "queries" {
-					wantCount = 6
-					if pkg.Types.Scope().Lookup("RegisterArtifacts") == nil || pkg.Types.Scope().Lookup("ArcBindings") == nil {
-						t.Fatal("generated symbols were removed from the package")
-					}
-				}
-				assertDiagnosticLocations(t, pkg, findings, wantCount)
+				assertDiagnosticFixtureFindings(t, pkg, findings, err)
 			}
 			if after := diagnosticSyntax(t, pkg); !bytes.Equal(syntaxBefore, after) {
 				t.Fatal("analyzer mutated input syntax")
 			}
 		})
 	}
+}
+
+func assertDiagnosticFixtureRefusal(t *testing.T, pkg *packages.Package, findings []goanalysis.Diagnostic, err error) {
+	t.Helper()
+	want := "arc:query requires model="
+	if pkg.Name == "invalidconcept" {
+		want = "missing-codec"
+	}
+	switch {
+	case err == nil, !strings.Contains(err.Error(), want), len(findings) != 0:
+		t.Fatalf("findings = %v, error = %v, want no partial report and %q", findings, err, want)
+	}
+}
+
+func assertDiagnosticFixtureFindings(t *testing.T, pkg *packages.Package, findings []goanalysis.Diagnostic, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCount := 0
+	if pkg.Name == "queries" {
+		wantCount = 6
+		if pkg.Types.Scope().Lookup("RegisterArtifacts") == nil || pkg.Types.Scope().Lookup("ArcBindings") == nil {
+			t.Fatal("generated symbols were removed from the package")
+		}
+	}
+	assertDiagnosticLocations(t, pkg, findings, wantCount)
 }
 
 func TestAuthoringDiagnosticsRespectBuildTags(t *testing.T) {
@@ -109,37 +120,48 @@ func assertDiagnosticLocations(t *testing.T, pkg *packages.Package, findings []g
 	// span, and identity, not just a count or a diagnostic-message substring.
 	expected := map[string]string{}
 	for _, path := range pkg.CompiledGoFiles {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for lineNumber, line := range strings.Split(string(data), "\n") {
-			source, marker, marked := strings.Cut(line, "// want ARC0015 ")
-			if !marked {
-				continue
-			}
-			reference := strings.TrimSpace(marker)
-			start := strings.Index(source, reference)
-			if start < 0 {
-				t.Fatalf("marker does not name a source reference: %s", line)
-			}
-			fieldStart := strings.LastIndex(reference, ".") + 1
-			location := fmt.Sprintf("%s:%d:%d", path, lineNumber+1, start+fieldStart+1)
-			expected[location] = reference[fieldStart:]
-		}
+		addExpectedDiagnosticLocations(t, path, expected)
 	}
 	if len(expected) != wantCount || len(findings) != wantCount {
 		t.Fatalf("%s: markers = %d, findings = %d, want %d: %v", filepath.Base(pkg.PkgPath), len(expected), len(findings), wantCount, findings)
 	}
 	for _, finding := range findings {
-		position := pkg.Fset.Position(finding.Pos)
-		field, ok := expected[position.String()]
-		if !ok || int(finding.End-finding.Pos) != len(field) || finding.Category != "ARC0015" || !strings.HasPrefix(finding.Message, "ARC0015: query argument ") {
-			t.Fatalf("unexpected diagnostic at %s: %+v", position, finding)
-		}
-		delete(expected, position.String())
+		assertDiagnosticLocation(t, pkg, finding, expected)
 	}
 	if len(expected) != 0 {
 		t.Fatalf("missing diagnostics: %v", expected)
 	}
+}
+
+func addExpectedDiagnosticLocations(t *testing.T, path string, expected map[string]string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lineNumber, line := range strings.Split(string(data), "\n") {
+		source, marker, marked := strings.Cut(line, "// want ARC0015 ")
+		if !marked {
+			continue
+		}
+		reference := strings.TrimSpace(marker)
+		start := strings.Index(source, reference)
+		if start < 0 {
+			t.Fatalf("marker does not name a source reference: %s", line)
+		}
+		fieldStart := strings.LastIndex(reference, ".") + 1
+		location := fmt.Sprintf("%s:%d:%d", path, lineNumber+1, start+fieldStart+1)
+		expected[location] = reference[fieldStart:]
+	}
+}
+
+func assertDiagnosticLocation(t *testing.T, pkg *packages.Package, finding goanalysis.Diagnostic, expected map[string]string) {
+	t.Helper()
+	position := pkg.Fset.Position(finding.Pos)
+	field, ok := expected[position.String()]
+	switch {
+	case !ok, int(finding.End-finding.Pos) != len(field), finding.Category != "ARC0015", !strings.HasPrefix(finding.Message, "ARC0015: query argument "):
+		t.Fatalf("unexpected diagnostic at %s: %+v", position, finding)
+	}
+	delete(expected, position.String())
 }
