@@ -36,12 +36,14 @@ func TestReactorCommandsFreshRootsStopAtFirstFailureAndRetainEarlierCommit(t *te
 	first := delivery(t)
 	err = bridge.Execute(t.Context(), first, Change{ID: "first"}, Child{ID: "failed"}, Change{ID: "never"})
 	var failure *c.CommandFailure
-	if !errors.As(err, &failure) || failure.Result.IsAuthorized() || calls != 1 || f.commits != 1 {
+	switch {
+	case !errors.As(err, &failure), failure.Result.IsAuthorized(), calls != 1, f.commits != 1:
 		t.Fatal(err, calls, f)
 	}
 	second := delivery(t)
 	must(t, bridge.Execute(t.Context(), second, Change{ID: "second"}))
-	if calls != 2 || f.begins != 2 || f.commits != 2 {
+	switch {
+	case calls != 2, f.begins != 2, f.commits != 2:
 		t.Fatal(calls, f)
 	}
 	if f.metadata[0].Actor.Subject != "[System]" {
