@@ -35,11 +35,10 @@ func TestReturnedSchedulesAreStagedWithTheEventsAtTheCommandSource(t *testing.T)
 	if err != nil || !result.IsSuccess() {
 		t.Fatal(result, err)
 	}
-	if len(f.entries) != 1 || len(f.schedules) != 1 {
-		t.Fatalf("entries=%d schedules=%d", len(f.entries), len(f.schedules))
-	}
+	assertSchedulesTestStagedTogether(t, f)
 	got := f.schedules[0]
-	if got.Key != "trial:a" || !got.Due.Equal(scheduleDue) || got.Entry.Source != "a" {
+	switch {
+	case got.Key != "trial:a", !got.Due.Equal(scheduleDue), got.Entry.Source != "a":
 		t.Fatalf("schedule=%+v", got)
 	}
 	if changed, ok := got.Entry.Event.(Changed); !ok || changed.Name != "expired" {
@@ -82,12 +81,17 @@ func TestReturnedSchedulesInheritTheCommandSubjectUnlessExplicit(t *testing.T) {
 			if err != nil || !result.IsSuccess() {
 				t.Fatal(result, err)
 			}
-			if len(f.entries) != 1 || len(f.schedules) != 1 {
-				t.Fatalf("entries=%d schedules=%d", len(f.entries), len(f.schedules))
-			}
+			assertSchedulesTestStagedTogether(t, f)
 			assertStagedSubject(t, "immediate", f.entries[0].Subject, tc.wantImmediate)
 			assertStagedSubject(t, "scheduled", f.schedules[0].Entry.Subject, tc.wantScheduled)
 		})
+	}
+}
+
+func assertSchedulesTestStagedTogether(t *testing.T, f *fakeFactory) {
+	t.Helper()
+	if len(f.entries) != 1 || len(f.schedules) != 1 {
+		t.Fatalf("entries=%d schedules=%d", len(f.entries), len(f.schedules))
 	}
 }
 
