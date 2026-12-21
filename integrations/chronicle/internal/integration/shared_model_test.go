@@ -86,28 +86,34 @@ func TestOneModelProjectsAndServesArcNamespaceQuery(t *testing.T) {
 			result, err := queries.Perform[sharedmodel.Inventory](queryContext, app.Queries(), "Shop.Inventory.ByID", queries.RequestFor(sharedmodel.ByID{ID: "item-1"}, queries.Parameters{}))
 			require(t, err)
 			got, present := result.Data()
-			if !result.IsSuccess() || !present || !reflect.DeepEqual(got, want) {
+			switch {
+			case !result.IsSuccess(), !present, !reflect.DeepEqual(got, want):
 				t.Fatal("Arc query differs from projected state", result, got)
 			}
-			response := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodGet, "/inventory/by-id?id=item-1", nil).WithContext(queryContext)
-			request.Header.Set("x-cratis-tenant-id", namespace)
-			app.ServeHTTP(response, request)
-			if response.Code != http.StatusOK {
-				t.Fatal(response.Code, response.Body.String())
-			}
-			var envelope struct {
-				Data json.RawMessage `json:"data"`
-			}
-			require(t, json.Unmarshal(response.Body.Bytes(), &envelope))
-			wire := `{"id":"item-1","product_name":"` + namespace + `","URL_value":"https://example.test","state":"available"}`
-			var actual, expected map[string]any
-			require(t, json.Unmarshal(envelope.Data, &actual))
-			require(t, json.Unmarshal([]byte(wire), &expected))
-			if !reflect.DeepEqual(actual, expected) {
-				t.Fatalf("Arc wire = %s, want %s", envelope.Data, wire)
-			}
+			assertSharedInventoryHTTP(t, app, queryContext, namespace)
 		})
+	}
+}
+
+func assertSharedInventoryHTTP(t *testing.T, app *arc.Application, queryContext context.Context, namespace string) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/inventory/by-id?id=item-1", nil).WithContext(queryContext)
+	request.Header.Set("x-cratis-tenant-id", namespace)
+	app.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	require(t, json.Unmarshal(response.Body.Bytes(), &envelope))
+	wire := `{"id":"item-1","product_name":"` + namespace + `","URL_value":"https://example.test","state":"available"}`
+	var actual, expected map[string]any
+	require(t, json.Unmarshal(envelope.Data, &actual))
+	require(t, json.Unmarshal([]byte(wire), &expected))
+	if !reflect.DeepEqual(actual, expected) {
+		t.Fatalf("Arc wire = %s, want %s", envelope.Data, wire)
 	}
 }
 
@@ -147,15 +153,8 @@ func awaitInventory(t *testing.T, ctx context.Context, reader *readmodels.Reader
 	// boundary returns a zero instance that would hide the observed state.
 	var last readmodels.Instance[sharedmodel.Inventory]
 	for {
-		instance, err := reader.Get(deadline, "item-1")
-		if err != nil && !readEndedByWindow(deadline, err) {
-			require(t, err)
-		}
-		if err == nil {
-			if instance.Exists && reflect.DeepEqual(instance.Value, want) {
-				return true, false
-			}
-			last = instance
+		if readSharedInventorySnapshot(t, deadline, reader, want, &last) {
+			return true, false
 		}
 		select {
 		case <-deadline.Done():
@@ -165,4 +164,20 @@ func awaitInventory(t *testing.T, ctx context.Context, reader *readmodels.Reader
 		case <-ticker.C:
 		}
 	}
+}
+
+func readSharedInventorySnapshot(t *testing.T, deadline context.Context, reader *readmodels.Reader[sharedmodel.Inventory], want sharedmodel.Inventory, last *readmodels.Instance[sharedmodel.Inventory]) bool {
+	t.Helper()
+	instance, err := reader.Get(deadline, "item-1")
+	if err != nil {
+		if !readEndedByWindow(deadline, err) {
+			require(t, err)
+		}
+		return false
+	}
+	if instance.Exists && reflect.DeepEqual(instance.Value, want) {
+		return true
+	}
+	*last = instance
+	return false
 }
