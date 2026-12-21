@@ -40,82 +40,15 @@ func graphPackages(t *testing.T, dir string, patterns ...string) []*analysis {
 
 func TestWireGraphClosesOnlyClientContracts(t *testing.T) {
 	dir := consumer(t)
-	put(t, filepath.Join(dir, "model.go"), `//arc:namespace Shop.Tasks
-package consumer
-import (
- "time"
- "github.com/cratis/arc.go/concepts"
- "github.com/cratis/arc.go/commands"
- "github.com/cratis/arc.go/queries"
-)
-//arc:enum flags=true members=StatusNone:None,StatusDraft:Draft,StatusPublished:Published
-type Status int
-const (StatusNone Status = 0; StatusDraft Status = 1; StatusPublished Status = 2)
-type Detail struct {
- ID concepts.UUID `+"`json:\"id\"`"+`
- Created time.Time
- Status Status
- Values map[string]int
- Tags []string
- Description *string
-}
-type Service func() chan int
-//arc:command
-type Register struct { Name string; Enabled bool }
-func (Register) Handle(Service) (commands.Outcome[concepts.UUID], error) { return commands.Respond(concepts.UUID{}), nil }
-//arc:readmodel
-//arc:authorize roles=Reader,Editor
-type Listing struct { Name string `+"`json:\"name\" sortable:\"true\"`"+`; Detail Detail }
-type FindArguments struct { ID concepts.UUID `+"`json:\"id\" query:\"required\"`"+`; Enabled bool `+"`query:\"default=false\"`"+` }
-//arc:query
-//arc:authorize roles=Editor,Admin
-func (Listing) Find(args FindArguments) (*Listing, error) { return nil, nil }
-func (Listing) All() (queries.Page[Listing], error) { return queries.Page[Listing]{}, nil }
-`)
+	writeWireGraphFixture(t, dir)
 	analyses := graphPackages(t, dir, ".")
 	graph, err := buildGraph(analyses, ApplicationProfile{FormatVersion: GraphVersion, Name: "fixture"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if graph.FormatVersion != 1 || len(graph.Fingerprint) != 64 || len(graph.Commands) != 1 || len(graph.Queries) != 2 {
-		t.Fatal(graph)
-	}
-	if response := graph.Commands[0].Response; response == nil || response.Kind != "Guid" {
-		t.Fatal(response)
-	}
-	var detail, status *TypeDescriptor
-	for i := range graph.Types {
-		node := &graph.Types[i]
-		if strings.HasSuffix(node.Key, ".Service") || strings.HasSuffix(node.Key, ".FindArguments") {
-			t.Fatal("service or argument container entered model graph", node)
-		}
-		if node.Name.Name == "Detail" {
-			detail = node
-		}
-		if node.Name.Name == "Status" {
-			status = node
-		}
-	}
-	if detail == nil || status == nil || !status.Flags || status.Members[1].Name != "draft" {
-		t.Fatal(detail, status)
-	}
-	if detail.Fields[0].Type.Kind != "Guid" || detail.Fields[1].Type.Kind != "Date" || !detail.Fields[5].Optional {
-		t.Fatal(detail.Fields)
-	}
-	var find, all *QueryDescriptor
-	for i := range graph.Queries {
-		if graph.Queries[i].Declaration.Name == "Find" {
-			find = &graph.Queries[i]
-		} else {
-			all = &graph.Queries[i]
-		}
-	}
-	if find == nil || all == nil || !all.Paged || all.Result.Kind != "array" || !reflect.DeepEqual(all.SortFields, []string{"name"}) {
-		t.Fatal(find, all)
-	}
-	if !find.Parameters[0].Required || !find.Parameters[1].HasDefault || !reflect.DeepEqual(find.Roles, []string{"Editor", "Admin", "Reader"}) {
-		t.Fatal(find)
-	}
+	assertWireGraphCommand(t, graph)
+	assertWireGraphTypes(t, graph)
+	assertWireGraphQueries(t, graph)
 	if _, err := json.Marshal(graph); err != nil {
 		t.Fatal("projection is not serializable", err)
 	}
@@ -167,14 +100,17 @@ type fieldCorpus struct {
 	}
 	for i := range static {
 		left, right := static[i], dynamic[i]
-		if left.Name != right.Name || !reflect.DeepEqual(left.Index, right.Index) || left.Tag != right.Tag || left.Tagged != right.Tagged || left.OmitEmpty != right.OmitEmpty || left.OmitZero != right.OmitZero {
+		switch {
+		case left.Name != right.Name, !reflect.DeepEqual(left.Index, right.Index), left.Tag != right.Tag, left.Tagged != right.Tagged, left.OmitEmpty != right.OmitEmpty, left.OmitZero != right.OmitZero:
 			t.Fatal(left, right)
 		}
 	}
 }
 
+type unprovedWireContractCase struct{ name, declaration, field, message string }
+
 func TestWireGraphDiagnosesUnprovedContracts(t *testing.T) {
-	for _, test := range []struct{ name, declaration, field, message string }{
+	for _, test := range []unprovedWireContractCase{
 		{"concept", "type ID string; func (ID) ConceptValue() string { return \"\" }", "ID", "missing-codec"},
 		{"pointer_concept", "type ID string; func (*ID) ConceptValue() string { return \"\" }", "ID", "pointer-method"},
 		{"opaque", "type ID string; func (ID) MarshalJSON() ([]byte,error) { return nil,nil }", "ID", "opaque custom codec"},
@@ -202,7 +138,8 @@ func TestGeneratorProfilePreservesOmittedBooleanDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if options := profile.routeOptions(); options.RoutePrefix != "v1" || !options.IncludeCommandName || !options.IncludeQueryName || !options.EnableQueryHTTPMethod {
+	switch options := profile.routeOptions(); {
+	case options.RoutePrefix != "v1", !options.IncludeCommandName, !options.IncludeQueryName, !options.EnableQueryHTTPMethod:
 		t.Fatal(options)
 	}
 	for _, input := range []string{
@@ -214,5 +151,97 @@ func TestGeneratorProfilePreservesOmittedBooleanDefaults(t *testing.T) {
 		if _, err := readProfile(path); err == nil {
 			t.Fatal("accepted", input)
 		}
+	}
+}
+
+func writeWireGraphFixture(t *testing.T, dir string) {
+	t.Helper()
+	put(t, filepath.Join(dir, "model.go"), `//arc:namespace Shop.Tasks
+package consumer
+import (
+ "time"
+ "github.com/cratis/arc.go/concepts"
+ "github.com/cratis/arc.go/commands"
+ "github.com/cratis/arc.go/queries"
+)
+//arc:enum flags=true members=StatusNone:None,StatusDraft:Draft,StatusPublished:Published
+type Status int
+const (StatusNone Status = 0; StatusDraft Status = 1; StatusPublished Status = 2)
+type Detail struct {
+ ID concepts.UUID `+"`json:\"id\"`"+`
+ Created time.Time
+ Status Status
+ Values map[string]int
+ Tags []string
+ Description *string
+}
+type Service func() chan int
+//arc:command
+type Register struct { Name string; Enabled bool }
+func (Register) Handle(Service) (commands.Outcome[concepts.UUID], error) { return commands.Respond(concepts.UUID{}), nil }
+//arc:readmodel
+//arc:authorize roles=Reader,Editor
+type Listing struct { Name string `+"`json:\"name\" sortable:\"true\"`"+`; Detail Detail }
+type FindArguments struct { ID concepts.UUID `+"`json:\"id\" query:\"required\"`"+`; Enabled bool `+"`query:\"default=false\"`"+` }
+//arc:query
+//arc:authorize roles=Editor,Admin
+func (Listing) Find(args FindArguments) (*Listing, error) { return nil, nil }
+func (Listing) All() (queries.Page[Listing], error) { return queries.Page[Listing]{}, nil }
+`)
+}
+
+func assertWireGraphCommand(t *testing.T, graph *Graph) {
+	t.Helper()
+	switch {
+	case graph.FormatVersion != 1, len(graph.Fingerprint) != 64, len(graph.Commands) != 1, len(graph.Queries) != 2:
+		t.Fatal(graph)
+	}
+	if response := graph.Commands[0].Response; response == nil || response.Kind != "Guid" {
+		t.Fatal(response)
+	}
+}
+
+func assertWireGraphTypes(t *testing.T, graph *Graph) {
+	t.Helper()
+	var detail, status *TypeDescriptor
+	for i := range graph.Types {
+		node := &graph.Types[i]
+		if strings.HasSuffix(node.Key, ".Service") || strings.HasSuffix(node.Key, ".FindArguments") {
+			t.Fatal("service or argument container entered model graph", node)
+		}
+		if node.Name.Name == "Detail" {
+			detail = node
+		}
+		if node.Name.Name == "Status" {
+			status = node
+		}
+	}
+	switch {
+	case detail == nil, status == nil, !status.Flags, status.Members[1].Name != "draft":
+		t.Fatal(detail, status)
+	}
+	switch {
+	case detail.Fields[0].Type.Kind != "Guid", detail.Fields[1].Type.Kind != "Date", !detail.Fields[5].Optional:
+		t.Fatal(detail.Fields)
+	}
+}
+
+func assertWireGraphQueries(t *testing.T, graph *Graph) {
+	t.Helper()
+	var find, all *QueryDescriptor
+	for i := range graph.Queries {
+		if graph.Queries[i].Declaration.Name == "Find" {
+			find = &graph.Queries[i]
+		} else {
+			all = &graph.Queries[i]
+		}
+	}
+	switch {
+	case find == nil, all == nil, !all.Paged, all.Result.Kind != "array", !reflect.DeepEqual(all.SortFields, []string{"name"}):
+		t.Fatal(find, all)
+	}
+	switch {
+	case !find.Parameters[0].Required, !find.Parameters[1].HasDefault, !reflect.DeepEqual(find.Roles, []string{"Editor", "Admin", "Reader"}):
+		t.Fatal(find)
 	}
 }
