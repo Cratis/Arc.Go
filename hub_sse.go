@@ -205,7 +205,7 @@ func (a *Application) admitSSESubscribeControl(w http.ResponseWriter, r *http.Re
 	if !known || !registration.RequiresCallerIdentity() {
 		return body, true
 	}
-	if a.refuseHubCallerIdentity(w, r, registration, routing, body) {
+	if a.refuseHubCallerIdentity(w, r, registration, routing.ConnectionID, body) {
 		return nil, false
 	}
 	return registration.StripCallerIdentityJSON(body, "request", "arguments"), true
@@ -224,7 +224,7 @@ func (a *Application) resolveSSEHub(r *http.Request, connectionID string) *hubCo
 }
 
 func (a *Application) writeSSESubscribeStatus(w http.ResponseWriter, r *http.Request, c *hubConnection, control streaming.SSEControl) {
-	admitted, err := a.startSSESubscription(c, control, r.Context())
+	admitted, err := a.startHubSubscription(c, control, r.Context())
 	if err != nil || admitted == nil {
 		w.WriteHeader(hubControlStatus(err))
 		return
@@ -237,7 +237,8 @@ func (a *Application) writeSSESubscribeStatus(w http.ResponseWriter, r *http.Req
 	}
 }
 
-func (a *Application) startSSESubscription(c *hubConnection, control streaming.SSEControl, request context.Context) (<-chan int, error) {
+// startHubSubscription admits both executable requests and addressing-only caller-identity refusals.
+func (a *Application) startHubSubscription(c *hubConnection, control streaming.SSEControl, request context.Context) (<-chan int, error) {
 	operation, replaced, worker, err := a.reserveHub(c, control)
 	if err != nil || operation == nil {
 		return nil, err
@@ -246,7 +247,7 @@ func (a *Application) startSSESubscription(c *hubConnection, control streaming.S
 	// The GET connection retains and joins the worker. Only POST waits for
 	// admission, so the worker must be able to send even without a reader.
 	admitted := make(chan int, 1)
-	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, admitted)
+	go a.runHubSubscription(c, operation, replaced, worker, ctx, control.Request, admitted)
 	return admitted, nil
 }
 func hubRequest(input streaming.SubscriptionRequest) (queries.Request, queries.TransferMode, error) {
@@ -291,7 +292,7 @@ func hubSorting(input streaming.SubscriptionRequest) queries.Sorting {
 	return queries.Sorting{Field: queries.SortField(*input.SortBy), Direction: direction}
 }
 
-func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *streaming.Operation, worker *hubWorker, ctx context.Context, input streaming.SubscriptionRequest, admitted chan<- int) {
+func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *streaming.Operation, worker *hubWorker, ctx context.Context, input *streaming.SubscriptionRequest, admitted chan<- int) {
 	opening := true
 	defer func() {
 		if opening {
@@ -302,13 +303,12 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 	if !awaitHubSubscription(ctx, c, operation, replaced, admitted) {
 		return
 	}
-	// Defence in depth: the control request already refused an unidentified caller with 403.
-	if registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(input.QueryName)); known && !registration.CallerIdentityAvailable(ctx) {
+	if a.refusesHubSubscription(ctx, input) {
 		admitted <- http.StatusForbidden
 		_ = a.sendHub(c, operation, streaming.Message{Type: "Unauthorized"}, true)
 		return
 	}
-	request, mode, err := hubRequest(input)
+	request, mode, err := hubRequest(*input)
 	if err != nil {
 		admitted <- http.StatusBadRequest
 		return
@@ -332,6 +332,14 @@ func (a *Application) runHubSubscription(c *hubConnection, operation, replaced *
 	}
 	admitted <- http.StatusOK
 	a.runHubObservation(ctx, c, operation, worker.observation, mode)
+}
+
+func (a *Application) refusesHubSubscription(ctx context.Context, input *streaming.SubscriptionRequest) bool {
+	if input == nil {
+		return true // the caller was refused before the request was decoded
+	}
+	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(input.QueryName))
+	return known && !registration.CallerIdentityAvailable(ctx)
 }
 
 func awaitHubSubscription(ctx context.Context, c *hubConnection, operation, replaced *streaming.Operation, admitted chan<- int) bool {
@@ -463,7 +471,7 @@ type hubBodyKey struct{}
 
 // hubCallerIdentityQuery leniently reads the query a hub control names, under envelope (request for
 // SSE, payload for WebSocket), and reports its registration when it takes caller-identity parameters.
-// The strict parser still validates everything afterwards; this only decides the earlier refusal.
+// Requests that aren't refused early still go through the strict parser.
 func (a *Application) hubCallerIdentityQuery(body []byte, envelope string) (queries.Registration, bool) {
 	var raw map[string]json.RawMessage
 	if streaming.RejectAmbiguousEnvelope(body, envelope) != nil || json.Unmarshal(body, &raw) != nil {
@@ -485,29 +493,21 @@ func (a *Application) hubCallerIdentityQuery(body []byte, envelope string) (quer
 	return queries.Registration{}, false
 }
 
-// refuseHubCallerIdentity answers 403 and an Unauthorized hub message to an unidentified SSE
-// subscriber before any argument is parsed or counted. It acts only for a connection the caller owns.
-func (a *Application) refuseHubCallerIdentity(w http.ResponseWriter, r *http.Request, registration queries.Registration, peek streaming.SubscribeRouting, body []byte) bool {
-	if peek.ConnectionID == "" || peek.QueryID == "" {
+// refuseHubCallerIdentity handles an unidentified SSE subscriber without decoding arguments.
+// It acts only for a connection the caller owns.
+func (a *Application) refuseHubCallerIdentity(w http.ResponseWriter, r *http.Request, registration queries.Registration, connectionID string, body []byte) bool {
+	if connectionID == "" {
 		return false
 	}
-	c := a.resolveSSEHub(r, peek.ConnectionID)
+	c := a.resolveSSEHub(r, connectionID)
 	if c == nil || registration.CallerIdentityAvailable(hubSubscriptionContext(c.ctx, r.Context(), "")) {
 		return false
 	}
-	_ = a.sendHub(c, nil, streaming.Message{Type: "Unauthorized", QueryID: peek.QueryID, Revision: hubPeekRevision(body)}, false)
-	w.WriteHeader(http.StatusForbidden)
+	control, err := streaming.ParseSubscriptionTarget(body)
+	if err != nil {
+		w.WriteHeader(hubControlStatus(err))
+		return true
+	}
+	a.writeSSESubscribeStatus(w, r, c, control)
 	return true
-}
-
-// hubPeekRevision returns the subscription revision of a control body when it is valid, else nil, so
-// a refusal that never reaches the strict parser still echoes the revision it was sent for.
-func hubPeekRevision(body []byte) *streaming.Revision {
-	var peek struct {
-		Revision *streaming.Revision `json:"revision"`
-	}
-	if json.Unmarshal(body, &peek) != nil || peek.Revision == nil || !peek.Revision.Valid() {
-		return nil
-	}
-	return peek.Revision
 }

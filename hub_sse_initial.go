@@ -136,7 +136,7 @@ func (a *Application) connectSSEHub(c *hubConnection, initial *streaming.SSECont
 	if initial == nil {
 		return nil
 	}
-	if _, err := a.startSSESubscription(c, *initial, c.ctx); err != nil {
+	if _, err := a.startHubSubscription(c, *initial, c.ctx); err != nil {
 		return a.sendInitialSSEAdmissionFailure(c, initial, err)
 	}
 	return nil
