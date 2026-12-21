@@ -15,23 +15,19 @@ import (
 	"github.com/cratis/arc.go/queries"
 )
 
+type pagingSkipCase struct {
+	page queries.PageNumber
+	size queries.PageSize
+	skip int32
+}
+
 func TestPagingSkipValidationAndDirectionGrammar(t *testing.T) {
-	for _, tc := range []struct {
-		page queries.PageNumber
-		size queries.PageSize
-		skip int32
-	}{{2, 10, 20}, {-1, 10, 0}, {math.MaxInt32, math.MaxInt32, math.MaxInt32}, {math.MinInt32, math.MinInt32, math.MaxInt32}} {
+	for _, tc := range []pagingSkipCase{{2, 10, 20}, {-1, 10, 0}, {math.MaxInt32, math.MaxInt32, math.MaxInt32}, {math.MinInt32, math.MinInt32, math.MaxInt32}} {
 		if got := (queries.Paging{Page: tc.page, Size: tc.size}).Skip(); got != tc.skip {
 			t.Fatalf("Skip = %d, want %d", got, tc.skip)
 		}
 	}
-	findings := (queries.Paging{Page: -1, Size: 0, IsPaged: true}).Validate()
-	if len(findings) != 2 || findings[0].Message != "Page number must be greater than or equal to 0" || findings[0].Members[0] != "Page" || findings[1].Message != "Page size must be greater than 0" || findings[1].Members[0] != "Size" {
-		t.Fatalf("findings = %+v", findings)
-	}
-	if len((queries.Paging{Page: -1, Size: -1}).Validate()) != 0 {
-		t.Fatal("inactive paging validated")
-	}
+	assertPagingValidation(t)
 	for _, s := range []string{"asc", "ASCENDING", "desc", "Descending"} {
 		if _, err := queries.ParseSortDirection(s); err != nil {
 			t.Fatal(err)
@@ -43,6 +39,7 @@ func TestPagingSkipValidationAndDirectionGrammar(t *testing.T) {
 		}
 	}
 }
+
 func TestSliceRendererOptInStableOrderingCountAndWindow(t *testing.T) {
 	renderer, err := queries.NewSliceRenderer(queries.SortColumn[Item]{Field: "name", Compare: func(a, b Item) int { return cmp.Compare(a.Name, b.Name) }})
 	mustRegister(t, err)
@@ -61,25 +58,11 @@ func TestSliceRendererOptInStableOrderingCountAndWindow(t *testing.T) {
 		t.Fatal("Build activated renderer")
 	}
 	parameters := queries.Parameters{Paging: queries.Paging{Page: 1, Size: 1, IsPaged: true}, Sorting: queries.Sorting{Field: "Name", Direction: queries.Ascending}}
-	result, err := queries.Perform[[]Item](context.Background(), p, "Item.All", queries.RequestFor(queries.NoArguments{}, parameters))
-	if err != nil || !result.IsSuccess() {
-		t.Fatalf("%+v, %v", result.Details(), err)
-	}
-	data, _ := result.Data()
-	if len(data) != 1 || data[0].ID != 1 || result.Details().Paging.TotalItems != 3 || result.Details().Paging.TotalPages() != 3 || items[0].ID != 1 {
-		t.Fatalf("data = %+v, paging = %+v", data, result.Details().Paging)
-	}
+	assertRenderedSliceWindow(t, p, parameters, items)
 	parameters.Paging.Page = 2
-	result, err = queries.Perform[[]Item](context.Background(), p, "Item.Recent", queries.RequestFor(queries.NoArguments{}, parameters))
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, _ = result.Data()
-	if len(data) != 1 || data[0].ID != 3 || factories != 2 {
-		t.Fatal("stable order or reuse failed")
-	}
+	assertRenderedSliceStableOrder(t, p, parameters, &factories)
 	parameters.Sorting.Field = "notAllowed"
-	result, err = queries.Perform[[]Item](context.Background(), p, "Item.All", queries.RequestFor(queries.NoArguments{}, parameters))
+	result, err := queries.Perform[[]Item](context.Background(), p, "Item.All", queries.RequestFor(queries.NoArguments{}, parameters))
 	if !errors.Is(err, queries.ErrInvalidSorting) || result.IsValid() {
 		t.Fatalf("%+v %v", result.Details(), err)
 	}
@@ -144,9 +127,7 @@ func TestNilProviderOutputSkipsRendererAndInterceptors(t *testing.T) {
 		p := build(t, &r, queries.PipelineOptions{})
 		result, err := queries.Perform[[]Item](t.Context(), p, "Item.Nil", queries.RequestFor(queries.NoArguments{}, queries.Parameters{Paging: queries.Paging{Size: 10, IsPaged: true}}))
 		mustRegister(t, err)
-		if data, present := result.Data(); !result.IsSuccess() || !result.IsReady() || !present || data != nil || result.Details().Paging.TotalItems != 0 {
-			t.Fatal("nil provider is not ready-null", result.Details(), data, present)
-		}
+		assertNilProviderResult(t, result)
 	}
 }
 
@@ -174,26 +155,96 @@ func TestProviderRendererOwnershipReuseAndOverride(t *testing.T) {
 	if calls != 0 {
 		t.Fatal("activated before perform")
 	}
-	one, err := queries.Perform[*Item](context.Background(), p, "Item.One", queries.Request{})
+	assertProviderRendererChoices(t, p, &calls)
+	if err := queries.RegisterRenderer(&r, factory); !errors.Is(err, queries.ErrFrozen) {
+		t.Fatal(err)
+	}
+}
+
+func assertPagingValidation(t *testing.T) {
+	t.Helper()
+	findings := (queries.Paging{Page: -1, Size: 0, IsPaged: true}).Validate()
+	switch {
+	case len(findings) != 2,
+		findings[0].Message != "Page number must be greater than or equal to 0",
+		findings[0].Members[0] != "Page",
+		findings[1].Message != "Page size must be greater than 0",
+		findings[1].Members[0] != "Size":
+		t.Fatalf("findings = %+v", findings)
+	}
+	if len((queries.Paging{Page: -1, Size: -1}).Validate()) != 0 {
+		t.Fatal("inactive paging validated")
+	}
+}
+
+func assertRenderedSliceWindow(t *testing.T, p queries.Pipeline, parameters queries.Parameters, items []Item) {
+	t.Helper()
+	result, err := queries.Perform[[]Item](context.Background(), p, "Item.All", queries.RequestFor(queries.NoArguments{}, parameters))
+	if err != nil || !result.IsSuccess() {
+		t.Fatalf("%+v, %v", result.Details(), err)
+	}
+	data, _ := result.Data()
+	switch {
+	case len(data) != 1,
+		data[0].ID != 1,
+		result.Details().Paging.TotalItems != 3,
+		result.Details().Paging.TotalPages() != 3,
+		items[0].ID != 1:
+		t.Fatalf("data = %+v, paging = %+v", data, result.Details().Paging)
+	}
+}
+
+func assertRenderedSliceStableOrder(t *testing.T, p queries.Pipeline, parameters queries.Parameters, factories *int) {
+	t.Helper()
+	result, err := queries.Perform[[]Item](context.Background(), p, "Item.Recent", queries.RequestFor(queries.NoArguments{}, parameters))
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _ := one.Data()
-	if data.Name != "override" || calls != 0 {
-		t.Fatal("override ignored")
+	data, _ := result.Data()
+	switch {
+	case len(data) != 1,
+		data[0].ID != 3,
+		*factories != 2:
+		t.Fatal("stable order or reuse failed")
 	}
+}
+
+func assertNilProviderResult(t *testing.T, result queries.Result[[]Item]) {
+	t.Helper()
+	switch data, present := result.Data(); {
+	case !result.IsSuccess(),
+		!result.IsReady(),
+		!present,
+		data != nil,
+		result.Details().Paging.TotalItems != 0:
+		t.Fatal("nil provider is not ready-null", result.Details(), data, present)
+	}
+}
+
+func assertProviderRendererChoices(t *testing.T, p queries.Pipeline, calls *int) {
+	t.Helper()
+	assertProviderRendererOverride(t, p, calls)
 	all, err := queries.Perform[[]Item](context.Background(), p, "Item.All", queries.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	list, _ := all.Data()
-	if list[0].Name != "reusable" || calls != 1 {
+	if list[0].Name != "reusable" || *calls != 1 {
 		t.Fatal("reusable renderer ignored")
 	}
-	if _, err := queries.Perform[*Item](context.Background(), p, "Item.All", queries.Request{}); !errors.Is(err, queries.ErrResponseType) || calls != 1 {
+	if _, err := queries.Perform[*Item](context.Background(), p, "Item.All", queries.Request{}); !errors.Is(err, queries.ErrResponseType) || *calls != 1 {
 		t.Fatal("typed contract not checked before activation", err)
 	}
-	if err := queries.RegisterRenderer(&r, factory); !errors.Is(err, queries.ErrFrozen) {
+}
+
+func assertProviderRendererOverride(t *testing.T, p queries.Pipeline, calls *int) {
+	t.Helper()
+	one, err := queries.Perform[*Item](context.Background(), p, "Item.One", queries.Request{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	data, _ := one.Data()
+	if data.Name != "override" || *calls != 0 {
+		t.Fatal("override ignored")
 	}
 }
