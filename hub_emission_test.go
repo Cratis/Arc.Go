@@ -79,7 +79,7 @@ func subscribeLiveDenialHubQueries(t *testing.T, a *arc.Application, c *hubTestC
 		if query.Name == "LiveDenied" {
 			id = "deny"
 		}
-		c.control(t, "/subscribe", id, 1, map[string]any{"queryName": query.Identity(), "transferMode": "full"}, nil, 200)
+		c.control(t, "/subscribe", hubTestControl{queryID: id, revision: 1, request: map[string]any{"queryName": query.Identity(), "transferMode": "full"}, status: 200})
 		assertLiveDenialHubInitialResult(t, c.reader, id)
 	}
 }

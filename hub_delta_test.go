@@ -100,11 +100,11 @@ func subscribeHubDelta(t *testing.T, server *httptest.Server, transport string, 
 	t.Helper()
 	if transport == "sse" {
 		client := openTestHub(t, server, nil)
-		client.control(t, "/subscribe", "q", 1, request, nil, 200)
+		client.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: request, status: 200})
 		read = func() map[string]any { return readSSEResult(t, client.reader) }
 		replace = func() {
-			client.control(t, "/unsubscribe", "q", 1, nil, nil, 200)
-			client.control(t, "/subscribe", "q", 2, request, nil, 200)
+			client.control(t, "/unsubscribe", hubTestControl{queryID: "q", revision: 1, status: 200})
+			client.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 2, request: request, status: 200})
 		}
 	} else {
 		client, response := openWireWS(t, server, wsHub, nil)
