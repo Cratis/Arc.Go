@@ -108,17 +108,20 @@ func TestChannelCleanupPanicCanContinueWithoutRepeatingDisposal(t *testing.T) {
 	}
 	var diagnostic *execution.PanicError
 	err = stream.Close(context.Background())
-	if !errors.Is(err, observable.ErrJoinPending) || !errors.As(err, &diagnostic) || diagnostic.Value != "cleanup before producer join" {
+	switch {
+	case !errors.Is(err, observable.ErrJoinPending), !errors.As(err, &diagnostic), diagnostic.Value != "cleanup before producer join":
 		t.Fatal("unknown completion lost ownership or diagnostic", err)
 	}
 	close(ready)
 	for range 2 {
 		err = stream.Close(context.Background())
-		if errors.Is(err, observable.ErrJoinPending) || !errors.As(err, &diagnostic) {
+		switch {
+		case errors.Is(err, observable.ErrJoinPending), !errors.As(err, &diagnostic):
 			t.Fatal("completed join lost diagnostic or retained pending", err)
 		}
 	}
-	if calls != 2 || initiations != 1 {
+	switch {
+	case calls != 2, initiations != 1:
 		t.Fatalf("attempts/initiations = %d/%d", calls, initiations)
 	}
 }
