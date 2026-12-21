@@ -124,6 +124,8 @@ func TestCallerIdentityGenerationReviewDeclarations(t *testing.T) {
 		"hidden self-referencing slice terminates": {replace: "\tHidden Loop `json:\"-\"`", decls: "type Loop []Loop\n", want: ""},
 		"marker inside a hidden named slice":       {replace: "\tHidden Marked `json:\"-\"`", decls: "type Marked []MarkedItem\ntype MarkedItem struct { Items Marked; Deep string `query:\"callerIdentity=id\"` }\n", want: "deep"},
 		"marker word inside a default value":       {replace: "\tNote string `query:\"default=callerIdentity\"`", want: ""},
+		"marker word as a JSON name":               {replace: "\tOwner string `json:\"callerIdentity\"`", want: ""},
+		"query key swallowed by another tag":       {replace: "\tOwner string `json:\"owner\" note:\"x query:\"callerIdentity=id\"`", want: "owner"},
 		"pointer embedding on the path":            {replace: "\t*Shared", decls: "type Shared struct { Owner string `query:\"callerIdentity=id\"` }\n", want: "owner"},
 		"same Go name on two embedded paths":       {replace: "\tEA\n\tEB", decls: "type EA struct { Owner string `json:\"ownerA\" query:\"callerIdentity=id\"` }\ntype EB struct { Owner string `json:\"ownerB\" query:\"callerIdentity=id\"` }\n", want: "owner"},
 	} {

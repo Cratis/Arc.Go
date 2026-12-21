@@ -91,6 +91,19 @@ func requireResolverSelectionRejections(t *testing.T, request *http.Request, def
 	}
 }
 
+func TestQueryTenantSelectionCountsUnrelatedParametersTowardURLLimit(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=")
+	r := resolver(t, tenancy.Options{Strategy: tenancy.Query})
+	request := httptest.NewRequest(http.MethodGet, "/?"+strings.Repeat("a=1&", 9999)+"tenantId=one", nil)
+	if got, err := r.Resolve(t.Context(), request); err != nil || got.String() != "one" {
+		t.Fatalf("at the limit: got %v, %v", got, err)
+	}
+	request.URL.RawQuery = "a=1&" + request.URL.RawQuery
+	if got, err := r.Resolve(t.Context(), request); !errors.Is(err, tenancy.ErrInvalidID) || got.IsSet() {
+		t.Fatalf("over the limit: got %v, %v", got, err)
+	}
+}
+
 func TestSubdomainHostMatrix(t *testing.T) {
 	options := tenancy.Options{Strategy: tenancy.Subdomain, BaseDomain: ".Example.COM.:443"}
 	r := resolver(t, options)

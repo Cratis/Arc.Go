@@ -216,6 +216,32 @@ func TestCallerIdentityQueryStringDiscardsValuesBeforeParsing(t *testing.T) {
 	}
 }
 
+func TestCallerIdentityDoesNotInterfereWithQueryStringLocalization(t *testing.T) {
+	h := newCallerHarnessWith(t, arc.Options{
+		HTTP: arc.HTTPOptions{MaxQueryBytes: 64},
+		Localization: &arc.LocalizationOptions{
+			Languages: []string{"en", "fr-FR"}, Default: "en", Providers: []arc.LocalizationProvider{arc.QueryString},
+		},
+	})
+	for _, tc := range []struct {
+		name, query, language string
+		status                int
+	}{
+		{"malformed discarded value", "owner=%ZZ&ui-culture=fr-FR", "fr-FR", http.StatusOK},
+		{"discarded value still counts toward the byte limit", "owner=" + strings.Repeat("x", 64) + "&ui-culture=fr-FR", "en", http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/mine?"+tc.query, nil)
+			r.Header = callerHeaders("u1", "ada", "n")
+			w := httptest.NewRecorder()
+			h.app.ServeHTTP(w, r)
+			if w.Code != tc.status || w.Header().Get("Content-Language") != tc.language {
+				t.Fatalf("status = %d, Content-Language = %q; want %d, %q", w.Code, w.Header().Get("Content-Language"), tc.status, tc.language)
+			}
+		})
+	}
+}
+
 func TestCallerIdentityRefusesWith403BeforeAnyInputIsReadAndNeverInvokesTheQuery(t *testing.T) {
 	malformed := "/mine?page=not-a-number&pageSize=-1&sortDirection=sideways&waitForFirstResult=maybe&%zz"
 	for _, tc := range []struct {

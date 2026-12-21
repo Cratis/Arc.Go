@@ -326,7 +326,7 @@ func TestCallerIdentityConfiguredTenantQueryKeyIsReservedAtBuild(t *testing.T) {
 
 type (
 	markerFree struct {
-		Search   string `json:"search"`
+		Search   string `json:"callerIdentity"`
 		TenantID string `json:"tenantId"`
 		Purpose  string `json:"rehearsal"`
 		Limit    int32  `json:"limit" query:"default=5"`

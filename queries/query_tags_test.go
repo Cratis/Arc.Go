@@ -16,6 +16,7 @@ func TestCallerIdentityMarkersLookupNeverReachesAreRefused(t *testing.T) {
 		"comma-joined query key":              `json:"owner",query:"callerIdentity=id"`,
 		"capitalised query key":               `json:"owner" Query:"callerIdentity=id"`,
 		"unterminated query value":            `json:"owner" query:"callerIdentity=id`,
+		"query key swallowed by another tag":  `json:"owner" note:"x query:"callerIdentity=id"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := reflect.StructTag(tag).Get("query"); got != "" {
