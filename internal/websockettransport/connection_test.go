@@ -78,16 +78,7 @@ func TestCompleteTextMessagesAndBinaryRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = client.CloseNow() }()
-	if err := client.Write(ctx, websocket.MessageText, []byte(`{"type":"Ping","timestamp":1}`)); err != nil {
-		t.Fatal(err)
-	}
-	kind, body, err := client.Read(ctx)
-	if err != nil || kind != websocket.MessageText || string(body) != `{"type":"Ping","timestamp":1}` {
-		t.Fatalf("read = %s, %v", body, err)
-	}
-	if err := client.Write(ctx, websocket.MessageBinary, []byte{1}); err != nil {
-		t.Fatal(err)
-	}
+	sendWebsocketTextThenBinary(t, ctx, client)
 	select {
 	case err := <-joined:
 		if !errors.Is(err, ErrMessageType) {
@@ -95,5 +86,20 @@ func TestCompleteTextMessagesAndBinaryRejection(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func sendWebsocketTextThenBinary(t *testing.T, ctx context.Context, client *websocket.Conn) {
+	t.Helper()
+	if err := client.Write(ctx, websocket.MessageText, []byte(`{"type":"Ping","timestamp":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	kind, body, err := client.Read(ctx)
+	switch {
+	case err != nil, kind != websocket.MessageText, string(body) != `{"type":"Ping","timestamp":1}`:
+		t.Fatalf("read = %s, %v", body, err)
+	}
+	if err := client.Write(ctx, websocket.MessageBinary, []byte{1}); err != nil {
+		t.Fatal(err)
 	}
 }

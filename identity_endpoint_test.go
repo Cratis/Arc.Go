@@ -39,29 +39,52 @@ func TestIdentityFreshUnwrappedAndLegacyCookieExpired(t *testing.T) {
 		t.Fatal("Build activated provider")
 	}
 	for _, authenticated := range []bool{false, true, true} {
-		r := httptest.NewRequest("GET", "/.cratis/me", nil)
-		r.Header.Set("Cookie", ".cratis-identity=forged")
-		if authenticated {
-			r = r.WithContext(identity.WithPrincipal(t.Context(), identity.System("admin")))
-		}
-		w := httptest.NewRecorder()
-		w.Header().Set("Vary", "Origin")
-		a.ServeHTTP(w, r)
-		if w.Header().Get("Cache-Control") != "no-store, private" || w.Header().Get("Vary") != "Origin, Cookie" || !strings.Contains(w.Header().Get("Set-Cookie"), "Expires=") {
-			t.Fatal(w.Header())
-		}
-		if authenticated {
-			if w.Code != 200 || !strings.Contains(w.Body.String(), `"name":"fresh"`) || strings.Contains(w.Body.String(), "isSuccess") {
-				t.Fatal(w.Code, w.Body.String())
-			}
-		} else if w.Code != 401 || w.Body.Len() != 0 {
-			t.Fatal(w.Code, w.Body.String())
-		}
+		checkFreshIdentityRequest(t, a, authenticated)
 	}
 	if calls != 2 {
 		t.Fatal(calls)
 	}
 }
+
+func checkFreshIdentityRequest(t *testing.T, a *arc.Application, authenticated bool) {
+	t.Helper()
+	r := httptest.NewRequest("GET", "/.cratis/me", nil)
+	r.Header.Set("Cookie", ".cratis-identity=forged")
+	if authenticated {
+		r = r.WithContext(identity.WithPrincipal(t.Context(), identity.System("admin")))
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("Vary", "Origin")
+	a.ServeHTTP(w, r)
+	requireFreshIdentityHeaders(t, w)
+	requireFreshIdentityBody(t, w, authenticated)
+}
+
+func requireFreshIdentityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	switch {
+	case w.Header().Get("Cache-Control") != "no-store, private",
+		w.Header().Get("Vary") != "Origin, Cookie",
+		!strings.Contains(w.Header().Get("Set-Cookie"), "Expires="):
+		t.Fatal(w.Header())
+	}
+}
+
+func requireFreshIdentityBody(t *testing.T, w *httptest.ResponseRecorder, authenticated bool) {
+	t.Helper()
+	if authenticated {
+		switch {
+		case w.Code != 200, !strings.Contains(w.Body.String(), `"name":"fresh"`), strings.Contains(w.Body.String(), "isSuccess"):
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return
+	}
+	switch {
+	case w.Code != 401, w.Body.Len() != 0:
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
 func TestHostedIdentityDisplayRolesDoNotAuthorizeOperations(t *testing.T) {
 	a := buildDisplayRolesApp(t)
 	caller := identity.NewPrincipal(identity.PrincipalData{ID: "caller", AuthenticationType: "verified", Roles: []string{"Z", "a", "", "Z"}})
@@ -76,7 +99,8 @@ func TestHostedIdentityDisplayRolesDoNotAuthorizeOperations(t *testing.T) {
 	t.Run("provider denial", func(t *testing.T) {
 		denied := identity.NewPrincipal(identity.PrincipalData{ID: "denied", AuthenticationType: "verified"})
 		w := send(a, http.MethodGet, "/.cratis/me", &denied)
-		if w.Code != http.StatusForbidden || w.Body.Len() != 0 {
+		switch {
+		case w.Code != http.StatusForbidden, w.Body.Len() != 0:
 			t.Fatalf("denied identity status = %d, body = %s", w.Code, w.Body)
 		}
 	})
@@ -84,7 +108,8 @@ func TestHostedIdentityDisplayRolesDoNotAuthorizeOperations(t *testing.T) {
 	for _, operation := range []struct{ name, method string }{{"command", http.MethodPost}, {"query", http.MethodGet}} {
 		t.Run(operation.name, func(t *testing.T) {
 			w := send(a, operation.method, "/protected", &caller)
-			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"isAuthorized":false`) {
+			switch {
+			case w.Code != http.StatusForbidden, !strings.Contains(w.Body.String(), `"isAuthorized":false`):
 				t.Fatalf("details-only role must be denied, got %d: %s", w.Code, w.Body)
 			}
 			w = send(a, operation.method, "/protected", &withRole)
@@ -120,6 +145,16 @@ func buildDisplayRolesApp(t *testing.T) *arc.Application {
 	}), authorization.PolicyOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	registerDisplayRolesProtectedOperations(t, b)
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func registerDisplayRolesProtectedOperations(t *testing.T, b *arc.Builder) {
+	t.Helper()
 	commandAccess := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"B"}}}}
 	if err := commands.Register[builderCommand](b, commands.WithPath[builderCommand]("/protected"), commands.WithAuthorization[builderCommand](commandAccess)); err != nil {
 		t.Fatal(err)
@@ -130,11 +165,6 @@ func buildDisplayRolesApp(t *testing.T) *arc.Application {
 	}), queries.WithPath[queries.NoArguments]("/protected"), queries.WithAuthorization[queries.NoArguments](queryAccess)); err != nil {
 		t.Fatal(err)
 	}
-	a, err := buildStarted(t, b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a
 }
 
 func requireDisplayRolesView(t *testing.T, w *httptest.ResponseRecorder) {
@@ -164,10 +194,12 @@ func requireExpiredIdentityCookie(t *testing.T, response *http.Response) {
 		t.Fatalf("expected only legacy cookie expiry, got %v", cookies)
 	}
 	cookie := cookies[0]
-	if cookie.Name != ".cratis-identity" || cookie.Value != "" {
+	switch {
+	case cookie.Name != ".cratis-identity", cookie.Value != "":
 		t.Fatalf("expected empty legacy cookie, got %v", cookie)
 	}
-	if cookie.Expires.IsZero() || !cookie.Expires.Before(time.Now()) {
+	switch {
+	case cookie.Expires.IsZero(), !cookie.Expires.Before(time.Now()):
 		t.Fatalf("expected expired legacy cookie, got %v", cookie)
 	}
 }
@@ -183,35 +215,52 @@ func TestLegacyCookieExpiryPreservesRemovalAttributesWithSecureDefault(t *testin
 	}
 	for _, scheme := range []string{"http", "https"} {
 		for _, present := range []bool{false, true} {
-			r := httptest.NewRequest("GET", scheme+"://example.invalid/.cratis/me", nil)
-			if present {
-				r.Header.Set("Cookie", ".cratis-identity=SECRET")
-			}
-			w := httptest.NewRecorder()
-			a.ServeHTTP(w, r)
-			response := w.Result()
-			cookies := response.Cookies()
-			if err := response.Body.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if !present {
-				if len(cookies) != 0 {
-					t.Fatal(cookies)
-				}
-				continue
-			}
-			if len(cookies) != 1 {
-				t.Fatal(cookies)
-			}
-			c := cookies[0]
-			if c.Name != ".cratis-identity" || c.Value != "" || c.Path != "/" || c.Domain != "" || c.HttpOnly || !c.Secure || c.SameSite != 0 || c.MaxAge != 0 || !c.Expires.Before(time.Now()) || c.Expires.Before(time.Now().Add(-25*time.Hour)) {
-				t.Fatal(scheme, c)
-			}
-			for _, attribute := range []string{"HttpOnly", "SameSite", "Max-Age", "SECRET"} {
-				if strings.Contains(w.Header().Get("Set-Cookie"), attribute) {
-					t.Fatal(w.Header())
-				}
-			}
+			serveLegacyCookieExpiry(t, a, scheme, present)
+		}
+	}
+}
+
+func serveLegacyCookieExpiry(t *testing.T, a *arc.Application, scheme string, present bool) {
+	t.Helper()
+	r := httptest.NewRequest("GET", scheme+"://example.invalid/.cratis/me", nil)
+	if present {
+		r.Header.Set("Cookie", ".cratis-identity=SECRET")
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	response := w.Result()
+	cookies := response.Cookies()
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case present:
+		requireLegacyCookieRemoval(t, cookies, scheme)
+		requireLegacyCookieRedaction(t, w)
+	case len(cookies) != 0:
+		t.Fatal(cookies)
+	}
+}
+
+func requireLegacyCookieRemoval(t *testing.T, cookies []*http.Cookie, scheme string) {
+	t.Helper()
+	if len(cookies) != 1 {
+		t.Fatal(cookies)
+	}
+	c := cookies[0]
+	switch {
+	case c.Name != ".cratis-identity", c.Value != "", c.Path != "/", c.Domain != "",
+		c.HttpOnly, !c.Secure, c.SameSite != 0, c.MaxAge != 0,
+		!c.Expires.Before(time.Now()), c.Expires.Before(time.Now().Add(-25 * time.Hour)):
+		t.Fatal(scheme, c)
+	}
+}
+
+func requireLegacyCookieRedaction(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	for _, attribute := range []string{"HttpOnly", "SameSite", "Max-Age", "SECRET"} {
+		if strings.Contains(w.Header().Get("Set-Cookie"), attribute) {
+			t.Fatal(w.Header())
 		}
 	}
 }

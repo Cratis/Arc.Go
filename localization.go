@@ -50,7 +50,15 @@ func newRequestLocalization(options *LocalizationOptions) (*requestLocalization,
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOptions, err)
 	}
-	providers := slices.Clone(options.Providers)
+	providers, err := requestLocalizationProviders(options.Providers)
+	if err != nil {
+		return nil, err
+	}
+	return &requestLocalization{policy: policy, providers: providers}, nil
+}
+
+func requestLocalizationProviders(configured []LocalizationProvider) ([]LocalizationProvider, error) {
+	providers := slices.Clone(configured)
 	if providers == nil {
 		providers = []LocalizationProvider{AcceptLanguage}
 	}
@@ -58,11 +66,20 @@ func newRequestLocalization(options *LocalizationOptions) (*requestLocalization,
 		return nil, fmt.Errorf("%w: localization providers cannot be empty", ErrInvalidOptions)
 	}
 	for i, provider := range providers {
-		if (provider != AcceptLanguage && provider != QueryString && provider != Cookie) || slices.Contains(providers[:i], provider) {
+		if !knownLocalizationProvider(provider) || slices.Contains(providers[:i], provider) {
 			return nil, fmt.Errorf("%w: unknown or duplicate localization provider %q", ErrInvalidOptions, provider)
 		}
 	}
-	return &requestLocalization{policy: policy, providers: providers}, nil
+	return providers, nil
+}
+
+func knownLocalizationProvider(provider LocalizationProvider) bool {
+	switch provider {
+	case AcceptLanguage, QueryString, Cookie:
+		return true
+	default:
+		return false
+	}
 }
 
 type uiLanguageKey struct{}

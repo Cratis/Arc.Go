@@ -118,6 +118,28 @@ func TestBootstrapRegenerationAndExecutableConsumer(t *testing.T) {
 	}
 }
 
+const namespaceDefaultsConsumerSpec = `package consumer
+import (
+ "testing"
+ arc "github.com/cratis/arc.go"
+)
+func TestNamespaceDefaults(t *testing.T) {
+ for _, namespace := range []string{"", "Shop.Tasks"} {
+  builder, err := arc.NewBuilder(arc.Options{Namespace:namespace})
+  if err != nil { t.Fatal(err) }
+  if err := RegisterArtifacts(builder); err != nil { t.Fatal(err) }
+  catalog := builder.Catalog()
+  command, query := catalog.Commands[0], catalog.Queries[0]
+  if command.Type.Namespace != namespace || command.Type.Name != "Register" { t.Fatal(command) }
+  switch {
+  case query.ReadModel.Namespace != namespace, query.ReadModel.Name != "Detail", !query.ExcludeFromDiscovery:
+   t.Fatal(query)
+  }
+  if _, err := builder.Build(); err != nil { t.Fatal(err) }
+ }
+}
+`
+
 func TestNamespaceLessAdaptersUseSupportedRegistrationDefaults(t *testing.T) {
 	dir := consumer(t)
 	put(t, filepath.Join(dir, "artifacts.go"), `package consumer
@@ -136,24 +158,7 @@ func (Item) All() ([]Item, error) { return nil, nil }
 	if bytes.Contains(get(t, path), []byte("CommandNamespace")) || bytes.Contains(get(t, path), []byte("WithDescriptor")) {
 		t.Fatal("namespace-less adapter reads removed accessor or erases registrar defaults")
 	}
-	put(t, filepath.Join(dir, "namespace_test.go"), `package consumer
-import (
- "testing"
- arc "github.com/cratis/arc.go"
-)
-func TestNamespaceDefaults(t *testing.T) {
- for _, namespace := range []string{"", "Shop.Tasks"} {
-  builder, err := arc.NewBuilder(arc.Options{Namespace:namespace})
-  if err != nil { t.Fatal(err) }
-  if err := RegisterArtifacts(builder); err != nil { t.Fatal(err) }
-  catalog := builder.Catalog()
-  command, query := catalog.Commands[0], catalog.Queries[0]
-  if command.Type.Namespace != namespace || command.Type.Name != "Register" { t.Fatal(command) }
-  if query.ReadModel.Namespace != namespace || query.ReadModel.Name != "Detail" || !query.ExcludeFromDiscovery { t.Fatal(query) }
-  if _, err := builder.Build(); err != nil { t.Fatal(err) }
- }
-}
-`)
+	put(t, filepath.Join(dir, "namespace_test.go"), namespaceDefaultsConsumerSpec)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-count=1", "-timeout=30s", "./...")
@@ -255,7 +260,8 @@ func TestBuildTagsAndDeletedMethods(t *testing.T) {
 	put(t, filepath.Join(dir, "base.go"), "package consumer\n//arc:command\ntype Missing struct{}\n")
 	put(t, path, string(old))
 	err := Generate(t.Context(), Config{Dir: dir})
-	if err == nil || !strings.Contains(err.Error(), "declared Handle") || !regexp.MustCompile(`base.go:\d+:\d+`).MatchString(err.Error()) {
+	switch {
+	case err == nil, !strings.Contains(err.Error(), "declared Handle"), !regexp.MustCompile(`base.go:\d+:\d+`).MatchString(err.Error()):
 		t.Fatal("missing positional deleted-method diagnostic", err)
 	}
 	if !bytes.Equal(old, get(t, path)) {
@@ -264,7 +270,8 @@ func TestBuildTagsAndDeletedMethods(t *testing.T) {
 }
 
 func TestDiagnostics(t *testing.T) {
-	cases := []struct{ name, source, want string }{
+	type generatorDiagnosticCase struct{ name, source, want string }
+	cases := []generatorDiagnosticCase{
 		{"unknown", "//arc:commmand\ntype C struct{}", "unknown arc:commmand"},
 		{"misspelled_security", "//arc:command\n//arc:authorize roels=Admin\ntype C struct{}\nfunc (C) Handle() error{return nil}", "unsupported option"},
 		{"schemes", "//arc:command\n//arc:authorize schemes=Bearer\ntype C struct{}\nfunc (C) Handle() error{return nil}", "unsupported option"},
@@ -299,27 +306,10 @@ func TestDiagnostics(t *testing.T) {
 	for _, tc := range cases {
 		put(t, filepath.Join(dir, tc.name, "input.go"), "package example\n"+tc.source+"\n")
 	}
-	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Dir: dir, Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}, "./...")
-	if err != nil {
-		t.Fatal(err)
-	}
-	byName := map[string]*packages.Package{}
-	for _, pkg := range loaded {
-		byName[filepath.Base(pkg.PkgPath)] = pkg
-	}
+	byName := loadGeneratorDiagnosticPackages(t, dir)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pkg := byName[tc.name]
-			if pkg == nil {
-				t.Fatal("package missing")
-			}
-			if len(pkg.Errors) > 0 {
-				t.Fatal(pkg.Errors)
-			}
-			_, err := analyze(pkg)
-			if err == nil || !strings.Contains(err.Error(), tc.want) || !regexp.MustCompile(`input.go:\d+:\d+`).MatchString(err.Error()) {
-				t.Fatalf("got %v, want positional %q", err, tc.want)
-			}
+			assertGeneratorDiagnostic(t, byName[tc.name], tc.want)
 		})
 	}
 }
@@ -365,4 +355,32 @@ func FuzzDirectives(f *testing.F) {
 			_, _ = parseDirectives(group)
 		}
 	})
+}
+
+func loadGeneratorDiagnosticPackages(t *testing.T, dir string) map[string]*packages.Package {
+	t.Helper()
+	loaded, err := packages.Load(&packages.Config{Context: t.Context(), Dir: dir, Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}, "./...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]*packages.Package{}
+	for _, pkg := range loaded {
+		byName[filepath.Base(pkg.PkgPath)] = pkg
+	}
+	return byName
+}
+
+func assertGeneratorDiagnostic(t *testing.T, pkg *packages.Package, want string) {
+	t.Helper()
+	if pkg == nil {
+		t.Fatal("package missing")
+	}
+	if len(pkg.Errors) > 0 {
+		t.Fatal(pkg.Errors)
+	}
+	_, err := analyze(pkg)
+	switch {
+	case err == nil, !strings.Contains(err.Error(), want), !regexp.MustCompile(`input.go:\d+:\d+`).MatchString(err.Error()):
+		t.Fatalf("got %v, want positional %q", err, want)
+	}
 }

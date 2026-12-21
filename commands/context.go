@@ -114,15 +114,9 @@ func (i *Invocation) CommandContext() CommandContext {
 
 // Scope returns a non-closing callback-scoped operation view, or nil after expiry.
 func (i *Invocation) Scope() *execution.Scope {
-	if i == nil {
-		return nil
-	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if !i.active {
-		return nil
-	}
-	return i.scope
+	return activeInvocationResource(i, func(i *Invocation) *execution.Scope {
+		return i.scope
+	})
 }
 
 // Pipeline returns an executor joining this command owner. Retained use fails.
@@ -135,6 +129,12 @@ func (i *Invocation) Pipeline() Pipeline {
 
 // Execution returns the current owner's callback view, or nil after expiry.
 func (i *Invocation) Execution() *Execution {
+	return activeInvocationResource(i, func(i *Invocation) *Execution {
+		return i.owner
+	})
+}
+
+func activeInvocationResource[T any](i *Invocation, get func(*Invocation) *T) *T {
 	if i == nil {
 		return nil
 	}
@@ -143,7 +143,7 @@ func (i *Invocation) Execution() *Execution {
 	if !i.active {
 		return nil
 	}
-	return i.owner
+	return get(i)
 }
 
 // SetValue updates copied membership only; it cannot replace security or ownership.

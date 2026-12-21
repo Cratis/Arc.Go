@@ -16,30 +16,9 @@ import (
 
 func TestTenantSentinelsAndCodecs(t *testing.T) {
 	for _, text := range []string{"", "[NotSet]", "Default", "Acme Group", "database/anything", "租户"} {
-		id, err := tenancy.ParseID(text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := json.Marshal(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var decoded tenancy.ID
-		if err := json.Unmarshal(data, &decoded); err != nil || decoded != id {
-			t.Fatal(decoded, err)
-		}
-		wire, err := id.MarshalText()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := decoded.UnmarshalText(wire); err != nil || decoded != id {
-			t.Fatal(err)
-		}
+		assertTenantIDCodecRoundTrip(t, text)
 	}
-	var zero tenancy.ID
-	if zero.String() != "[NotSet]" || zero.IsSet() || !zero.IsDefault() || !tenancy.Default().IsDefault() || !tenancy.Default().IsSet() || zero == tenancy.Default() {
-		t.Fatal("sentinels")
-	}
+	assertTenantIDSentinels(t)
 	for _, text := range []string{" leading", "trailing ", "x\ny", "x\x00y", "\u0085", "\xff"} {
 		if _, err := tenancy.ParseID(text); !errors.Is(err, tenancy.ErrInvalidID) {
 			t.Fatal(text, err)
@@ -47,9 +26,45 @@ func TestTenantSentinelsAndCodecs(t *testing.T) {
 	}
 	for _, data := range []string{"null", "42", "{}", "[]", `" bad"`, `"bad\u0000"`, "{"} {
 		id := tenancy.Default()
-		if err := id.UnmarshalJSON([]byte(data)); !errors.Is(err, tenancy.ErrInvalidID) || id != tenancy.Default() {
+		switch err := id.UnmarshalJSON([]byte(data)); {
+		case !errors.Is(err, tenancy.ErrInvalidID), id != tenancy.Default():
 			t.Fatal(data, id, err)
 		}
+	}
+}
+
+func assertTenantIDCodecRoundTrip(t *testing.T, text string) {
+	t.Helper()
+	id, err := tenancy.ParseID(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded tenancy.ID
+	switch err := json.Unmarshal(data, &decoded); {
+	case err != nil, decoded != id:
+		t.Fatal(decoded, err)
+	}
+	wire, err := id.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch err := decoded.UnmarshalText(wire); {
+	case err != nil, decoded != id:
+		t.Fatal(err)
+	}
+}
+
+func assertTenantIDSentinels(t *testing.T) {
+	t.Helper()
+	var zero tenancy.ID
+	switch {
+	case zero.String() != "[NotSet]", zero.IsSet(), !zero.IsDefault(),
+		!tenancy.Default().IsDefault(), !tenancy.Default().IsSet(), zero == tenancy.Default():
+		t.Fatal("sentinels")
 	}
 }
 
@@ -60,27 +75,34 @@ func TestTenantContexts(t *testing.T) {
 	}
 	parent := tenancy.WithTenant(root, tenancy.Default())
 	child := tenancy.WithTenant(parent, tenancy.ID{})
-	if id, ok := tenancy.TenantFrom(child); !ok || id.IsSet() {
+	switch id, ok := tenancy.TenantFrom(child); {
+	case !ok, id.IsSet():
 		t.Fatal("shadow")
 	}
 	var wg sync.WaitGroup
 	for i := range 20 {
 		wg.Go(func() {
-			id, err := tenancy.ParseID(fmt.Sprint(i))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			ctx := tenancy.WithTenant(parent, id)
-			got, ok := tenancy.TenantFrom(ctx)
-			if !ok || got != id {
-				t.Error("isolation")
-			}
+			assertTenantIDContextIsolation(t, parent, i)
 		})
 	}
 	wg.Wait()
 	if id, _ := tenancy.TenantFrom(parent); id != tenancy.Default() {
 		t.Fatal("parent changed")
+	}
+}
+
+func assertTenantIDContextIsolation(t *testing.T, parent context.Context, i int) {
+	t.Helper()
+	id, err := tenancy.ParseID(fmt.Sprint(i))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	ctx := tenancy.WithTenant(parent, id)
+	got, ok := tenancy.TenantFrom(ctx)
+	switch {
+	case !ok, got != id:
+		t.Error("isolation")
 	}
 }
 

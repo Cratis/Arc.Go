@@ -28,8 +28,9 @@ func TestThePublishedOverrideVector(t *testing.T) {
 		t.Fatal(text)
 	}
 	overrides, err := availability.DecodeOverrides(text, manifest)
-	if err != nil || !slices.Equal(overrides.EnabledAudiences, []string{"Plus"}) || !slices.Equal(overrides.DisabledPaths, []string{"Fleet/Billing"}) ||
-		len(overrides.DisabledAudiences) != 0 || len(overrides.EnabledPaths) != 0 {
+	switch {
+	case err != nil, !slices.Equal(overrides.EnabledAudiences, []string{"Plus"}), !slices.Equal(overrides.DisabledPaths, []string{"Fleet/Billing"}),
+		len(overrides.DisabledAudiences) != 0, len(overrides.EnabledPaths) != 0:
 		t.Fatal(overrides, err)
 	}
 	if text := availability.EncodeOverrides(manifest, nil); text != "v1.69cd5d8b63aa83f5." {
@@ -64,11 +65,15 @@ func TestDecodingOverridesIsStrict(t *testing.T) {
 
 func TestThePermissionLimitsTheOverrides(t *testing.T) {
 	overrides := availability.Overrides{EnabledAudiences: []string{"Plus"}, DisabledAudiences: []string{"Preview"}, EnabledPaths: []string{"Fleet"}, DisabledPaths: []string{"Fleet/Billing"}}
-	if widened := overrides.PermittedBy(rehearsals.PermissionWiden); len(widened.EnabledAudiences) != 1 || len(widened.EnabledPaths) != 1 || len(widened.DisabledPaths) != 1 {
+	widened := overrides.PermittedBy(rehearsals.PermissionWiden)
+	switch {
+	case len(widened.EnabledAudiences) != 1, len(widened.EnabledPaths) != 1, len(widened.DisabledPaths) != 1:
 		t.Fatal(widened)
 	}
-	if narrowed := overrides.PermittedBy(rehearsals.PermissionNarrow); len(narrowed.EnabledAudiences) != 0 || len(narrowed.EnabledPaths) != 0 ||
-		!slices.Equal(narrowed.DisabledAudiences, []string{"Preview"}) || !slices.Equal(narrowed.DisabledPaths, []string{"Fleet/Billing"}) {
+	narrowed := overrides.PermittedBy(rehearsals.PermissionNarrow)
+	switch {
+	case len(narrowed.EnabledAudiences) != 0, len(narrowed.EnabledPaths) != 0,
+		!slices.Equal(narrowed.DisabledAudiences, []string{"Preview"}), !slices.Equal(narrowed.DisabledPaths, []string{"Fleet/Billing"}):
 		t.Fatal(narrowed)
 	}
 	if none := overrides.PermittedBy(rehearsals.PermissionNone); !none.IsEmpty() || none.EnabledAudiences == nil {
@@ -78,13 +83,14 @@ func TestThePermissionLimitsTheOverrides(t *testing.T) {
 
 func TestLayersApplyAfterSuspensionsAndBeforeGates(t *testing.T) {
 	billing := availability.Part{Name: "Fleet.Billing.Invoices.PayInvoice", Module: "Fleet", Feature: "Billing", Slice: "Invoices", Gates: []availability.Expression{availability.AvailableFor("Plus")}}
-	cases := []struct {
+	type overrideLayerCase struct {
 		name        string
 		environment availability.Environment
 		available   bool
 		suspended   bool
 		causes      []string
-	}{
+	}
+	cases := []overrideLayerCase{
 		{name: "the gate closes without the audience", environment: availability.Environment{Audiences: held()}},
 		{name: "a preset grant opens the gate", environment: availability.Environment{Audiences: held(), Grants: []string{"Plus"}}, available: true},
 		{name: "an enabled audience opens the gate", environment: availability.Environment{Audiences: held(), Overrides: availability.Overrides{EnabledAudiences: []string{"Plus"}}}, available: true},
@@ -99,7 +105,9 @@ func TestLayersApplyAfterSuspensionsAndBeforeGates(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			decision, err := availability.Decide(t.Context(), billing, c.environment)
-			if err != nil || decision.Available != c.available || decision.Suspended != c.suspended || c.causes != nil && !slices.Equal(decision.Causes, c.causes) {
+			switch {
+			case err != nil, decision.Available != c.available, decision.Suspended != c.suspended,
+				c.causes != nil && !slices.Equal(decision.Causes, c.causes):
 				t.Fatal(decision, err)
 			}
 		})

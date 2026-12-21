@@ -63,17 +63,9 @@ func (i *Integration) observe(ctx context.Context, inv *commands.Invocation, tx 
 			return err
 		}
 	}
-	tx.mu.Lock()
-	if tx.bound && (tx.coordinates != frame.coordinates || tx.actor != frame.actor) {
-		tx.mu.Unlock()
-		return ErrMismatch
+	if stop, err := bindObservation(tx, frame); stop {
+		return err
 	}
-	if tx.bound {
-		tx.mu.Unlock()
-		return nil
-	}
-	tx.coordinates, tx.actor, tx.bound = frame.coordinates, frame.actor, true
-	tx.mu.Unlock()
 	command := inv.CommandContext().Command()
 	// The adapter decorates this current filter context locally with WithOrigin;
 	// its snapshot predates SetValue. No callback context is replaced or retained.
@@ -97,6 +89,21 @@ func (i *Integration) observe(ctx context.Context, inv *commands.Invocation, tx 
 	return nil
 }
 
+func bindObservation(tx *transaction, frame *commandFrame) (bool, error) {
+	tx.mu.Lock()
+	if tx.bound {
+		if tx.coordinates != frame.coordinates || tx.actor != frame.actor {
+			tx.mu.Unlock()
+			return true, ErrMismatch
+		}
+		tx.mu.Unlock()
+		return true, nil
+	}
+	tx.coordinates, tx.actor, tx.bound = frame.coordinates, frame.actor, true
+	tx.mu.Unlock()
+	return false, nil
+}
+
 func mergeObserved(a, b commands.CompletionReport) commands.CompletionReport {
 	if a.Disposition == commands.NoPersistedWork {
 		return b
@@ -104,8 +111,11 @@ func mergeObserved(a, b commands.CompletionReport) commands.CompletionReport {
 	if b.Disposition == commands.NoPersistedWork || a == b {
 		return a
 	}
-	if a.Disposition == commands.MixedCommit || b.Disposition == commands.MixedCommit || a.Disposition == commands.Committed || b.Disposition == commands.Committed {
+	switch {
+	case a.Disposition == commands.MixedCommit, b.Disposition == commands.MixedCommit,
+		a.Disposition == commands.Committed, b.Disposition == commands.Committed:
 		return commands.CompletionReport{Disposition: commands.MixedCommit}
+	default:
+		return commands.CompletionReport{Disposition: commands.OutcomeUnknown}
 	}
-	return commands.CompletionReport{Disposition: commands.OutcomeUnknown}
 }

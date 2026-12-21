@@ -25,18 +25,25 @@ func TestCorrelationParsingAndReplacement(t *testing.T) {
 		t.Fatal("alias")
 	}
 	for _, invalid := range []string{"", "bad", "00000000-0000-0000-0000-000000000000", "{12345678-abcd-4abc-8def-123456789012}"} {
-		if _, err := correlation.Parse(invalid); !errors.Is(err, correlation.ErrInvalidID) {
-			t.Fatal(err)
-		}
-		got, err := correlation.Normalize(invalid)
-		if err != nil || got.IsZero() || got.String()[14] != '4' || !strings.ContainsRune("89ab", rune(got.String()[19])) {
-			t.Fatal(got, err)
-		}
+		assertCorrelationInvalidReplacement(t, invalid)
 	}
 	if got, err := correlation.Normalize(text); err != nil || got != id {
 		t.Fatal(got, err)
 	}
 }
+
+func assertCorrelationInvalidReplacement(t *testing.T, invalid string) {
+	t.Helper()
+	if _, err := correlation.Parse(invalid); !errors.Is(err, correlation.ErrInvalidID) {
+		t.Fatal(err)
+	}
+	got, err := correlation.Normalize(invalid)
+	switch {
+	case err != nil, got.IsZero(), got.String()[14] != '4', !strings.ContainsRune("89ab", rune(got.String()[19])):
+		t.Fatal(got, err)
+	}
+}
+
 func TestCorrelationContextPrecedence(t *testing.T) {
 	root := context.Background()
 	if !correlation.FromContext(root).IsZero() {
@@ -54,14 +61,21 @@ func TestCorrelationContextPrecedence(t *testing.T) {
 	if got, err := correlation.Resolve(parent, supplied); err != nil || got.String() != supplied {
 		t.Fatal(got, err)
 	}
+	assertCorrelationChildPrecedence(t, parent, id)
+}
+
+func assertCorrelationChildPrecedence(t *testing.T, parent context.Context, id correlation.ID) {
+	t.Helper()
 	child := correlation.WithID(parent, correlation.ID{})
 	if !correlation.FromContext(child).IsZero() || correlation.FromContext(parent) != id {
 		t.Fatal("shadow")
 	}
-	if got, err := correlation.Resolve(child, ""); err != nil || got.IsZero() || got == id {
+	switch got, err := correlation.Resolve(child, ""); {
+	case err != nil, got.IsZero(), got == id:
 		t.Fatal(got, err)
 	}
 }
+
 func ExampleResolve() {
 	id, err := correlation.Resolve(context.Background(), "12345678-ABCD-4ABC-8DEF-123456789012")
 	if err != nil {

@@ -48,23 +48,36 @@ func TestOpenAPIRendererOfficialSchemaAndConsumer(t *testing.T) {
 	compiler.AssertFormat()
 	loads := 0
 	compiler.UseLoader(openAPIProofLoader{calls: &loads})
+	compiled := compileOpenAPIConsumerComponents(t, compiler, raw, original)
+	assertOpenAPIConsumerInstances(t, compiled)
+	assertOpenAPIConsumerEnvelopes(t, compiled)
+	assertOpenAPIConsumerStructure(t, original)
+	if loads != 0 || !bytes.Equal(document.bytes(), original) {
+		t.Fatal("validation attempted I/O or changed authoritative bytes", loads)
+	}
+}
+
+func decodeOpenAPIConsumerJSON(t *testing.T, data []byte) any {
+	t.Helper()
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func compileOpenAPIConsumerComponents(t *testing.T, compiler *jsonschema.Compiler, raw, original []byte) map[string]*jsonschema.Schema {
+	t.Helper()
 	const officialID = "https://spec.openapis.org/oas/3.1/schema/2026-08-03"
 	const documentID = "https://renderer.invalid/document.json"
-	decode := func(data []byte) any {
-		value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return value
-	}
-	if err := compiler.AddResource(officialID, decode(raw)); err != nil {
+	if err := compiler.AddResource(officialID, decodeOpenAPIConsumerJSON(t, raw)); err != nil {
 		t.Fatal(err)
 	}
 	official, err := compiler.Compile(officialID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exact := decode(original)
+	exact := decodeOpenAPIConsumerJSON(t, original)
 	if err := official.Validate(exact); err != nil {
 		t.Fatal("renderer output violates pinned official structure", err)
 	}
@@ -83,6 +96,11 @@ func TestOpenAPIRendererOfficialSchemaAndConsumer(t *testing.T) {
 	if len(compiled) != 17 {
 		t.Fatal("unexpected schema inventory", len(compiled))
 	}
+	return compiled
+}
+
+func assertOpenAPIConsumerInstances(t *testing.T, compiled map[string]*jsonschema.Schema) {
+	t.Helper()
 	for _, tc := range []struct {
 		name, component, instance string
 		valid                     bool
@@ -107,19 +125,23 @@ func TestOpenAPIRendererOfficialSchemaAndConsumer(t *testing.T) {
 		{"enum above maximum", "Model.Shop.State.Output", `18446744073709551616`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := compiled[tc.component].Validate(decode([]byte(tc.instance)))
+			err := compiled[tc.component].Validate(decodeOpenAPIConsumerJSON(t, []byte(tc.instance)))
 			if (err == nil) != tc.valid {
 				t.Fatalf("%s => %v, want valid=%t", tc.instance, err, tc.valid)
 			}
 		})
 	}
+}
+
+func assertOpenAPIConsumerEnvelopes(t *testing.T, compiled map[string]*jsonschema.Schema) {
+	t.Helper()
 	// Foundation expectations are explicitly source-derived (not a C# capture).
 	// These independent bytes must validate against actual emitted envelopes.
 	fixtures, err := os.ReadFile("../../../ContractTests/fixtures/v1/envelopes.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelopes := decode(fixtures).(map[string]any)
+	envelopes := decodeOpenAPIConsumerJSON(t, fixtures).(map[string]any)
 	for _, name := range []string{"command-success", "command-zero", "command-denied", "command-validation", "command-malformed", "command-exception"} {
 		body := envelopes[name].(map[string]any)["body"]
 		if err := compiled["Operation.Shop.Save.Execute"].Validate(body); err != nil {
@@ -138,6 +160,10 @@ func TestOpenAPIRendererOfficialSchemaAndConsumer(t *testing.T) {
 	if err := compiled["Operation.Shop.Save.Execute"].Validate(failed); err == nil {
 		t.Fatal("failed command accepted an execution payload")
 	}
+}
+
+func assertOpenAPIConsumerStructure(t *testing.T, original []byte) {
+	t.Helper()
 	loader := openapi3.NewLoader()
 	loader.IsExternalRefsAllowed = false
 	consumer, err := loader.LoadFromData(original)
@@ -147,10 +173,9 @@ func TestOpenAPIRendererOfficialSchemaAndConsumer(t *testing.T) {
 	if err := consumer.Validate(t.Context(), openapi3.DisableSchemaDefaultsValidation(), openapi3.DisableExamplesValidation()); err != nil {
 		t.Fatal("standard structural consumer validation", err)
 	}
-	if consumer.OpenAPI != "3.1.1" || consumer.Paths.Len() != 5 || consumer.Paths.Value("/api/shop/all").Get == nil || consumer.Paths.Value("/api/shop/all").Head == nil {
+	switch {
+	case consumer.OpenAPI != "3.1.1", consumer.Paths.Len() != 5,
+		consumer.Paths.Value("/api/shop/all").Get == nil, consumer.Paths.Value("/api/shop/all").Head == nil:
 		t.Fatal("consumer lost ordinary operations")
-	}
-	if loads != 0 || !bytes.Equal(document.bytes(), original) {
-		t.Fatal("validation attempted I/O or changed authoritative bytes", loads)
 	}
 }

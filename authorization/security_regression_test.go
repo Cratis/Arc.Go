@@ -20,24 +20,20 @@ func TestGuestPolicyReceivesEmptyPrincipalAndRetainsCallerContinuity(t *testing.
 		Claims: []identity.Claim{{Type: "sub", Value: "unverified"}},
 	})
 	ctx := identity.WithPrincipal(t.Context(), anonymous)
-	var registry authorization.Registry
 	calls := 0
-	register(t, &registry, "guest", true, func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+	prepared := prepareGuestRegressionPolicy(t, ctx, func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
 		calls++
 		if !value.Principal.Equal(identity.Principal{}) {
 			t.Errorf("guest policy received caller identity: %v", value.Principal)
 		}
 		return authorization.Allow(), nil
 	})
-	e := build(t, &registry, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "guest"}}}), authorization.Options{})
-	prepared, err := e.Prepare(ctx, create)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := prepared.Check(ctx); err != nil {
 		t.Fatalf("original anonymous caller failed continuity: %v", err)
 	}
-	if decision, err := prepared.Evaluate(ctx, nil); err != nil || !decision.IsAllowed() || calls != 1 {
+	decision, err := prepared.Evaluate(ctx, nil)
+	switch {
+	case err != nil, !decision.IsAllowed(), calls != 1:
 		t.Fatalf("guest decision = %v, error = %v, calls = %d", decision, err, calls)
 	}
 	for _, changed := range []context.Context{
@@ -46,15 +42,20 @@ func TestGuestPolicyReceivesEmptyPrincipalAndRetainsCallerContinuity(t *testing.
 		identity.WithPrincipal(ctx, identity.System()),
 		t.Context(),
 	} {
-		if err := prepared.Check(changed); !errors.Is(err, authorization.ErrIdentityChanged) {
-			t.Errorf("changed caller passed continuity: %v", err)
-		}
-		if decision, err := prepared.Evaluate(changed, nil); decision.IsAllowed() || !errors.Is(err, authorization.ErrIdentityChanged) {
-			t.Errorf("changed caller evaluated: %v, %v", decision, err)
-		}
+		assertChangedGuestContinuity(t, prepared, changed)
 	}
 	if calls != 1 {
 		t.Fatal("policy ran after anonymous identity changed")
+	}
+}
+
+func assertChangedGuestContinuity(t *testing.T, prepared authorization.Prepared, changed context.Context) {
+	t.Helper()
+	if err := prepared.Check(changed); !errors.Is(err, authorization.ErrIdentityChanged) {
+		t.Errorf("changed caller passed continuity: %v", err)
+	}
+	if decision, err := prepared.Evaluate(changed, nil); decision.IsAllowed() || !errors.Is(err, authorization.ErrIdentityChanged) {
+		t.Errorf("changed caller evaluated: %v, %v", decision, err)
 	}
 }
 
@@ -64,20 +65,26 @@ func TestGuestIdentityChangeDuringPolicyInvalidatesVerdict(t *testing.T) {
 		identity.System(),
 	} {
 		ctx := &switchingContext{Context: t.Context(), values: identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: "original"}))}
-		var registry authorization.Registry
-		register(t, &registry, "guest", true, func(context.Context, authorization.Context) (authorization.Decision, error) {
+		prepared := prepareGuestRegressionPolicy(t, ctx, func(context.Context, authorization.Context) (authorization.Decision, error) {
 			ctx.values = identity.WithPrincipal(t.Context(), replacement)
 			return authorization.Allow(), nil
 		})
-		e := build(t, &registry, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "guest"}}}), authorization.Options{})
-		prepared, err := e.Prepare(ctx, create)
-		if err != nil {
-			t.Fatal(err)
-		}
 		if decision, err := prepared.Evaluate(ctx, nil); decision.IsAllowed() || !errors.Is(err, authorization.ErrIdentityChanged) {
 			t.Fatalf("identity changed in policy: %v, %v", decision, err)
 		}
 	}
+}
+
+func prepareGuestRegressionPolicy(t *testing.T, ctx context.Context, policy authorization.PolicyFunc) authorization.Prepared {
+	t.Helper()
+	var registry authorization.Registry
+	register(t, &registry, "guest", true, policy)
+	e := build(t, &registry, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "guest"}}}), authorization.Options{})
+	prepared, err := e.Prepare(ctx, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared
 }
 
 func TestReadModelDeclarationsMustAgree(t *testing.T) {
@@ -124,15 +131,20 @@ func TestUnknownRuntimeTargetIsRedactedAndNotConfiguration(t *testing.T) {
 	identity := "untrusted-request-identity"
 	for _, evaluator := range []*authorization.Evaluator{e, nil} {
 		_, err := evaluator.Prepare(t.Context(), authorization.Target{Kind: authorization.Command, Identity: identity})
-		if !errors.Is(err, authorization.ErrUnknownTarget) || errors.Is(err, authorization.ErrInvalidConfiguration) {
-			t.Fatalf("unknown target category: %v", err)
-		}
-		if strings.Contains(err.Error(), identity) || err.Error() != authorization.ErrUnknownTarget.Error() {
-			t.Fatalf("unknown target text: %q", err)
-		}
-		var configuration *authorization.ConfigurationError
-		if errors.As(err, &configuration) {
-			t.Fatal("runtime lookup returned a configuration error")
-		}
+		assertUnknownRuntimeTarget(t, err, identity)
+	}
+}
+
+func assertUnknownRuntimeTarget(t *testing.T, err error, identity string) {
+	t.Helper()
+	if !errors.Is(err, authorization.ErrUnknownTarget) || errors.Is(err, authorization.ErrInvalidConfiguration) {
+		t.Fatalf("unknown target category: %v", err)
+	}
+	if strings.Contains(err.Error(), identity) || err.Error() != authorization.ErrUnknownTarget.Error() {
+		t.Fatalf("unknown target text: %q", err)
+	}
+	var configuration *authorization.ConfigurationError
+	if errors.As(err, &configuration) {
+		t.Fatal("runtime lookup returned a configuration error")
 	}
 }

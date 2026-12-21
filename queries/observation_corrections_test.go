@@ -58,16 +58,21 @@ func TestObservableSnapshotRecordsOneLogicalAttemptPerCall(t *testing.T) {
 			if scenario.wantError && opened != 0 {
 				t.Fatal("source opened by a rejected snapshot")
 			}
-			if got := phaseCount(recorder, observability.Completed, observability.SnapshotTransport); got != 1 {
-				t.Fatal("snapshot attempts", got, recorder.Snapshot())
-			}
-			if got := phaseCount(recorder, observability.Opening, observability.ObservableTransport); got != 0 {
-				t.Fatal("snapshot recorded a second logical opening attempt", got, recorder.Snapshot())
-			}
-			if scenario.wantError && len(recorder.Snapshot().Events) != 1 {
-				t.Fatal(recorder.Snapshot())
-			}
+			assertSingleSnapshotAttempt(t, recorder, scenario.wantError)
 		})
+	}
+}
+
+func assertSingleSnapshotAttempt(t *testing.T, recorder *observability.Recorder, wantError bool) {
+	t.Helper()
+	if got := phaseCount(recorder, observability.Completed, observability.SnapshotTransport); got != 1 {
+		t.Fatal("snapshot attempts", got, recorder.Snapshot())
+	}
+	if got := phaseCount(recorder, observability.Opening, observability.ObservableTransport); got != 0 {
+		t.Fatal("snapshot recorded a second logical opening attempt", got, recorder.Snapshot())
+	}
+	if wantError && len(recorder.Snapshot().Events) != 1 {
+		t.Fatal(recorder.Snapshot())
 	}
 }
 
@@ -105,13 +110,30 @@ func TestConcurrentCloseOnlySerializedCloserCertifiesJoinAfterAdmissionRelease(t
 	if err := <-closeA; err != nil || released != 1 {
 		t.Fatal(err, released)
 	}
-	if diagnosticCount(recorder, observability.Joined, observability.Cancelled) != 1 || diagnosticCount(recorder, observability.Cleanup, observability.Cancelled) != 1 || phaseCount(recorder, observability.Joined, observability.ObservableTransport) != 1 {
-		t.Fatal("expected exactly one authoritative join", recorder.Snapshot())
-	}
-	if err := o.Close(t.Context()); err != nil || released != 1 || phaseCount(recorder, observability.Joined, observability.ObservableTransport) != 1 {
-		t.Fatal("repeat close must be idempotent", err, released, recorder.Snapshot())
-	}
+	assertAuthoritativeObservationJoin(t, recorder)
+	assertObservationCloseIsIdempotent(t, o, recorder, &released)
 	if len(p.(queries.HealthReporter).QueryHealth()) != 0 {
 		t.Fatal("closed observation must not be retained")
+	}
+}
+
+func assertAuthoritativeObservationJoin(t *testing.T, recorder *observability.Recorder) {
+	t.Helper()
+	if diagnosticCount(recorder, observability.Joined, observability.Cancelled) != 1 || diagnosticCount(recorder, observability.Cleanup, observability.Cancelled) != 1 {
+		t.Fatal("expected exactly one authoritative join", recorder.Snapshot())
+	}
+	if phaseCount(recorder, observability.Joined, observability.ObservableTransport) != 1 {
+		t.Fatal("expected exactly one authoritative join", recorder.Snapshot())
+	}
+}
+
+func assertObservationCloseIsIdempotent(t *testing.T, o *queries.Observation, recorder *observability.Recorder, released *int) {
+	t.Helper()
+	err := o.Close(t.Context())
+	if err != nil || *released != 1 {
+		t.Fatal("repeat close must be idempotent", err, *released, recorder.Snapshot())
+	}
+	if phaseCount(recorder, observability.Joined, observability.ObservableTransport) != 1 {
+		t.Fatal("repeat close must be idempotent", err, *released, recorder.Snapshot())
 	}
 }

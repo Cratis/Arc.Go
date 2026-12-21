@@ -38,16 +38,7 @@ func TestMiddlewareCompositionAndRawHandlerCapabilities(t *testing.T) {
 		}
 	}
 	if err := b.Handle("GET /health", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tenant, _ := tenancy.TenantFrom(r.Context())
-		if tenant.String() != "team" {
-			t.Fatal("raw tenant", tenant)
-		}
-		if _, ok := w.(http.Flusher); !ok {
-			t.Fatal("lost flusher")
-		}
-		if _, ok := w.(http.Hijacker); ok {
-			t.Fatal("invented hijacker")
-		}
+		requireMiddlewareRawCapabilities(t, w, r)
 		w.WriteHeader(204)
 	})); err != nil {
 		t.Fatal(err)
@@ -60,13 +51,39 @@ func TestMiddlewareCompositionAndRawHandlerCapabilities(t *testing.T) {
 	r.Header.Set("x-cratis-tenant-id", "team")
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, r)
-	if constructors != 2 || w.Code != 204 || !slices.Equal(order, []string{"one before", "two before", "two after", "one after"}) {
-		t.Fatal(constructors, w.Code, order)
+	requireMiddlewareComposition(t, constructors, w.Code, order)
+	requireMiddlewareRequestLogs(t, &logs)
+}
+
+func requireMiddlewareRawCapabilities(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	tenant, _ := tenancy.TenantFrom(r.Context())
+	if tenant.String() != "team" {
+		t.Fatal("raw tenant", tenant)
 	}
+	if _, ok := w.(http.Flusher); !ok {
+		t.Fatal("lost flusher")
+	}
+	if _, ok := w.(http.Hijacker); ok {
+		t.Fatal("invented hijacker")
+	}
+}
+
+func requireMiddlewareComposition(t *testing.T, constructors, status int, order []string) {
+	t.Helper()
+	switch {
+	case constructors != 2, status != 204, !slices.Equal(order, []string{"one before", "two before", "two after", "one after"}):
+		t.Fatal(constructors, status, order)
+	}
+}
+
+func requireMiddlewareRequestLogs(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
 	if strings.Contains(logs.String(), "SECRET") || !strings.Contains(logs.String(), "status=204") {
 		t.Fatal(logs.String())
 	}
 }
+
 func TestMiddlewareConstructorFailuresAreConfigurationErrors(t *testing.T) {
 	for _, m := range []arc.Middleware{func(http.Handler) http.Handler { return nil }, func(http.Handler) http.Handler { panic("constructor") }} {
 		b, err := arc.NewBuilder(arc.Options{})

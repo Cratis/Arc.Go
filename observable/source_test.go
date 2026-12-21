@@ -57,11 +57,12 @@ func TestPendingCurrentNilAndZero(t *testing.T) {
 		t.Fatalf("pending = %v, %v", present, err)
 	}
 	s := mustOpen(t, state)
-	if err := state.Publish(t.Context(), nil); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, state.Publish(t.Context(), nil))
 	next(t, s, (*int)(nil))
-	if value, present, err := state.Current(t.Context()); value != nil || !present || err != nil {
+	switch value, present, err := state.Current(t.Context()); {
+	case value != nil,
+		!present,
+		err != nil:
 		t.Fatalf("current nil = %v, %v, %v", value, present, err)
 	}
 	zero := mustState(t, 0, observable.SubjectOptions[int]{})
@@ -71,52 +72,37 @@ func TestPendingCurrentNilAndZero(t *testing.T) {
 func TestCompleteRetainsCurrentAndDrainsQueue(t *testing.T) {
 	state := mustState(t, 1, observable.SubjectOptions[int]{})
 	s := mustOpen(t, state)
-	if err := state.Publish(t.Context(), 2); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Complete(); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Complete(); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, state.Publish(t.Context(), 2))
+	requireObservableNoError(t, state.Complete())
+	requireObservableNoError(t, state.Complete())
 	next(t, s, 1)
 	next(t, s, 2)
-	if _, err := s.Next(t.Context()); !errors.Is(err, io.EOF) {
-		t.Fatal(err)
-	}
-	if value, present, err := state.Current(t.Context()); value != 2 || !present || err != nil {
+	assertObservableNextError(t, s, io.EOF)
+	switch value, present, err := state.Current(t.Context()); {
+	case value != 2,
+		!present,
+		err != nil:
 		t.Fatalf("completed current = %v, %v, %v", value, present, err)
 	}
 	late := mustOpen(t, state)
 	next(t, late, 2)
-	if _, err := late.Next(t.Context()); !errors.Is(err, io.EOF) {
-		t.Fatal(err)
-	}
-	if err := state.Publish(t.Context(), 3); !errors.Is(err, observable.ErrClosed) {
-		t.Fatal(err)
-	}
+	assertObservableNextError(t, late, io.EOF)
+	requireObservableError(t, state.Publish(t.Context(), 3), observable.ErrClosed)
 }
 
 func TestFailureNeverPresentsStaleSuccess(t *testing.T) {
 	state := mustState(t, 1, observable.SubjectOptions[int]{})
 	s := mustOpen(t, state)
 	failure := errors.New("source failure")
-	if err := state.Fail(failure); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, state.Fail(failure))
 	if _, _, err := state.Current(t.Context()); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if _, err := s.Next(t.Context()); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
+	assertObservableNextError(t, s, failure)
 	if _, err := state.Open(t.Context()); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err := state.Publish(t.Context(), 2); !errors.Is(err, observable.ErrClosed) {
-		t.Fatal(err)
-	}
+	requireObservableError(t, state.Publish(t.Context(), 2), observable.ErrClosed)
 }
 
 func TestOverflowIsIsolatedAndReportedAsPartial(t *testing.T) {
@@ -125,40 +111,30 @@ func TestOverflowIsIsolatedAndReportedAsPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	slow, fast := mustOpen(t, subject), mustOpen(t, subject)
-	if err := subject.Publish(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, subject.Publish(t.Context(), 1))
 	next(t, fast, 1)
 	var report *observable.PublishError
-	if err := subject.Publish(t.Context(), 2); !errors.As(err, &report) || report.Delivered != 1 || report.Overflowed != 1 || !errors.Is(err, observable.ErrOverflow) {
+	switch err := subject.Publish(t.Context(), 2); {
+	case !errors.As(err, &report),
+		report.Delivered != 1,
+		report.Overflowed != 1,
+		!errors.Is(err, observable.ErrOverflow):
 		t.Fatalf("partial = %#v, %v", report, err)
 	}
-	if _, err := slow.Next(t.Context()); !errors.Is(err, observable.ErrOverflow) {
-		t.Fatal(err)
-	}
+	assertObservableNextError(t, slow, observable.ErrOverflow)
 	next(t, fast, 2)
-	if err := subject.Publish(t.Context(), 3); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, subject.Publish(t.Context(), 3))
 	next(t, fast, 3)
 }
 
 func TestCloseOnlyDetachesOneSubscriber(t *testing.T) {
 	state := mustState(t, 1, observable.SubjectOptions[int]{})
 	first, second := mustOpen(t, state), mustOpen(t, state)
-	if err := first.Close(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Close(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := first.Next(t.Context()); !errors.Is(err, observable.ErrClosed) {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, first.Close(t.Context()))
+	requireObservableNoError(t, first.Close(t.Context()))
+	assertObservableNextError(t, first, observable.ErrClosed)
 	next(t, second, 1)
-	if err := state.Publish(t.Context(), 2); err != nil {
-		t.Fatal(err)
-	}
+	requireObservableNoError(t, state.Publish(t.Context(), 2))
 	next(t, second, 2)
 }
 
@@ -182,11 +158,12 @@ func TestCloneIsolationAndNoPartialPublicationOnCloneFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	current[0] = 88
-	if err := state.Publish(t.Context(), []int{-1}); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
+	requireObservableError(t, state.Publish(t.Context(), []int{-1}), failure)
 	current, present, err := state.Current(t.Context())
-	if !reflect.DeepEqual(current, []int{1}) || !present || err != nil {
+	switch {
+	case !reflect.DeepEqual(current, []int{1}),
+		!present,
+		err != nil:
 		t.Fatalf("current changed: %v, %v, %v", current, present, err)
 	}
 }
@@ -202,21 +179,13 @@ func TestBlockedNextCancellationAndConcurrentNext(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { _, err := s.Next(ctx); done <- err }()
 		synctest.Wait()
-		if _, err := s.Next(t.Context()); !errors.Is(err, observable.ErrConcurrentNext) {
-			t.Fatal(err)
-		}
+		assertObservableNextError(t, s, observable.ErrConcurrentNext)
 		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
+		requireObservableError(t, <-done, context.Canceled)
 		go func() { _, err := s.Next(t.Context()); done <- err }()
 		synctest.Wait()
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-done; !errors.Is(err, observable.ErrClosed) {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, s.Close(t.Context()))
+		requireObservableError(t, <-done, observable.ErrClosed)
 	})
 }
 
@@ -235,15 +204,9 @@ func TestOpenCancellationDoesNotFailSharedSource(t *testing.T) {
 		go func() { _, err := s.Next(t.Context()); done <- err }()
 		synctest.Wait()
 		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := state.Publish(t.Context(), 7); err != nil {
-			t.Fatal(err)
-		}
+		requireObservableError(t, <-done, context.Canceled)
+		requireObservableNoError(t, s.Close(t.Context()))
+		requireObservableNoError(t, state.Publish(t.Context(), 7))
 		next(t, mustOpen(t, state), 7)
 	})
 }
@@ -264,13 +227,9 @@ func TestPublishCancellationWhileCloneInProgress(t *testing.T) {
 		<-entered
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := subject.Publish(ctx, 2); !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
+		requireObservableError(t, subject.Publish(ctx, 2), context.Canceled)
 		close(release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, <-done)
 	})
 }
 
@@ -284,27 +243,11 @@ func TestConcurrentPublishersShareSubscriberOrdering(t *testing.T) {
 		var workers sync.WaitGroup
 		for value := range 32 {
 			workers.Go(func() {
-				if err := subject.Publish(t.Context(), value); err != nil {
-					t.Error(err)
-				}
+				reportConcurrentObservableError(t, subject.Publish(t.Context(), value))
 			})
 		}
 		workers.Wait()
-		seen := make(map[int]bool)
-		for range 32 {
-			a, err := first.Next(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := second.Next(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if a != b || seen[a] {
-				t.Fatalf("inconsistent/duplicate ordering: %d, %d", a, b)
-			}
-			seen[a] = true
-		}
+		assertConcurrentSubscriberOrdering(t, first, second)
 	})
 }
 
@@ -316,36 +259,18 @@ func TestAtomicReplayAndPublication(t *testing.T) {
 		workers.Go(func() {
 			var err error
 			stream, err = state.Open(t.Context())
-			if err != nil {
-				t.Error(err)
-			}
+			reportConcurrentObservableError(t, err)
 		})
 		workers.Go(func() {
-			if err := state.Publish(t.Context(), 1); err != nil {
-				t.Error(err)
-			}
+			reportConcurrentObservableError(t, state.Publish(t.Context(), 1))
 		})
 		workers.Wait()
-		if err := state.Complete(); err != nil {
-			t.Fatal(err)
-		}
-		var values []int
-		for {
-			value, err := stream.Next(t.Context())
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			values = append(values, value)
-		}
+		requireObservableNoError(t, state.Complete())
+		values := readAtomicReplay(t, stream)
 		if !reflect.DeepEqual(values, []int{1}) && !reflect.DeepEqual(values, []int{0, 1}) {
 			t.Fatalf("non-atomic replay: %v", values)
 		}
-		if err := stream.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, stream.Close(t.Context()))
 	})
 }
 
@@ -365,9 +290,7 @@ func TestProducerIsLazyAndCloseJoinsBlockedEmit(t *testing.T) {
 		if !started {
 			t.Fatal("producer not activated")
 		}
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, s.Close(t.Context()))
 		if !stopped {
 			t.Fatal("Close did not join producer")
 		}
@@ -388,12 +311,8 @@ func TestProducerCloseDuringStartupCanContinueJoining(t *testing.T) {
 			t.Fatalf("unjoined Close = %v", err)
 		}
 		close(release)
-		if err := stream.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := stream.Next(t.Context()); !errors.Is(err, observable.ErrClosed) {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, stream.Close(t.Context()))
+		assertObservableNextError(t, stream, observable.ErrClosed)
 	})
 }
 
@@ -412,9 +331,7 @@ func TestIteratorStopsEarlyAndJoinsCleanup(t *testing.T) {
 		})
 		s := mustOpen(t, source)
 		next(t, s, 0)
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, s.Close(t.Context()))
 		if !cleaned {
 			t.Fatal("iterator cleanup not joined")
 		}
@@ -436,9 +353,7 @@ func TestProducerCompletionAndFailureRemainDistinct(t *testing.T) {
 			if _, err := stream.Next(t.Context()); !errors.Is(err, want) {
 				t.Fatalf("terminal = %v, want %v", err, want)
 			}
-			if err := stream.Close(t.Context()); !errors.Is(err, terminal) {
-				t.Fatal(err)
-			}
+			requireObservableError(t, stream.Close(t.Context()), terminal)
 		}
 	})
 }
@@ -453,12 +368,8 @@ func TestChannelFactoryCleanupIsOwnedAndBorrowedChannelIsNotClosed(t *testing.T)
 		})
 		s := mustOpen(t, source)
 		next(t, s, 5)
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		requireObservableNoError(t, s.Close(t.Context()))
+		requireObservableNoError(t, s.Close(t.Context()))
 		if cleanupCalls != 1 {
 			t.Fatalf("cleanup calls = %d", cleanupCalls)
 		}
@@ -476,12 +387,71 @@ func TestInvalidConstructionAndContexts(t *testing.T) {
 		t.Fatal(err)
 	}
 	//nolint:staticcheck // Verify the explicit nil-context rejection contract.
-	if err := state.Publish(nil, 2); !errors.Is(err, observable.ErrInvalidOptions) {
+	requireObservableError(t, state.Publish(nil, 2), observable.ErrInvalidOptions)
+	requireObservableError(t, state.Fail(nil), observable.ErrInvalidOptions)
+}
+
+func assertConcurrentSubscriberOrdering(t *testing.T, first, second observable.Stream[int]) {
+	t.Helper()
+	seen := make(map[int]bool)
+	for range 32 {
+		a := readObservableNext(t, first)
+		b := readObservableNext(t, second)
+		if a != b || seen[a] {
+			t.Fatalf("inconsistent/duplicate ordering: %d, %d", a, b)
+		}
+		seen[a] = true
+	}
+}
+
+func readAtomicReplay(t *testing.T, stream observable.Stream[int]) []int {
+	t.Helper()
+	var values []int
+	for {
+		value, err := stream.Next(t.Context())
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		values = append(values, value)
+	}
+	return values
+}
+
+func reportConcurrentObservableError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func requireObservableNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := state.Fail(nil); !errors.Is(err, observable.ErrInvalidOptions) {
+}
+
+func requireObservableError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
 		t.Fatal(err)
 	}
+}
+
+func assertObservableNextError[T any](t *testing.T, stream observable.Stream[T], want error) {
+	t.Helper()
+	_, err := stream.Next(t.Context())
+	requireObservableError(t, err, want)
+}
+
+func readObservableNext[T any](t *testing.T, stream observable.Stream[T]) T {
+	t.Helper()
+	value, err := stream.Next(t.Context())
+	requireObservableNoError(t, err)
+	return value
 }
 
 func ExampleState() {

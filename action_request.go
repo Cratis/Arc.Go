@@ -17,7 +17,7 @@ import (
 // binding uses the existing serializer; no second general-purpose binder lives here.
 func newActionRequest[T any](merge bool) (func([]byte, T) (T, error), error) {
 	t := reflect.TypeFor[T]()
-	if t.Kind() != reflect.Struct || t.NumMethod() != 0 || reflect.PointerTo(t).NumMethod() != 0 {
+	if t.Kind() != reflect.Struct || actionHasMethods(t) {
 		return nil, fmt.Errorf("action input must be a struct without custom methods: %w", ErrInvalidOptions)
 	}
 	if err := serialization.ValidateType(t); err != nil {
@@ -28,60 +28,83 @@ func newActionRequest[T any](merge bool) (func([]byte, T) (T, error), error) {
 		return nil, err
 	}
 	if merge {
-		for _, field := range fields {
-			if len(field.Index) != 1 || !actionScalar(field.Type) {
-				return nil, fmt.Errorf("action request member %s requires a flat scalar or scalar pointer: %w", field.Name, ErrInvalidOptions)
-			}
+		if err := validateActionMergeFields(fields); err != nil {
+			return nil, err
 		}
 	}
 	return func(body []byte, request T) (T, error) {
-		var result T
-		if len(body) == 0 {
-			body = []byte("{}")
-		}
-		body = bytes.TrimSpace(body)
-		if len(body) == 0 || body[0] != '{' {
-			return result, fmt.Errorf("action body must be an object")
-		}
-		var members map[string]json.RawMessage
-		if merge {
-			var err error
-			body, members, err = actionMergeBody(body, fields)
-			if err != nil {
-				return result, err
-			}
-		}
-		if err := serialization.Unmarshal(body, &result); err != nil {
-			return result, err
-		}
-		if !merge {
-			return result, nil
-		}
-		// Clone caller-owned pointer fields, matching the C# binder's JSON clone.
-		data, err := serialization.Marshal(request)
-		if err != nil {
-			return result, err
-		}
-		var source T
-		if err := serialization.Unmarshal(data, &source); err != nil {
-			return result, err
-		}
-		out, in := reflect.ValueOf(&result).Elem(), reflect.ValueOf(source)
-		for _, field := range fields {
-			target, value := out.Field(field.Index[0]), in.Field(field.Index[0])
-			isDefault := target.IsZero()
-			// C# string default is null, not "". A Go string needs the JSON
-			// presence bit to preserve an explicitly supplied empty string.
-			if field.Type.Kind() == reflect.String {
-				raw, present := members[field.Name]
-				isDefault = !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
-			}
-			if isDefault && !value.IsZero() {
-				target.Set(value)
-			}
-		}
-		return result, nil
+		return bindActionRequest(body, request, fields, merge)
 	}, nil
+}
+
+func validateActionMergeFields(fields []modelshape.Field) error {
+	for _, field := range fields {
+		if len(field.Index) != 1 || !actionScalar(field.Type) {
+			return fmt.Errorf("action request member %s requires a flat scalar or scalar pointer: %w", field.Name, ErrInvalidOptions)
+		}
+	}
+	return nil
+}
+
+func bindActionRequest[T any](body []byte, request T, fields []modelshape.Field, merge bool) (T, error) {
+	var result T
+	body, members, err := prepareActionBody(body, fields, merge)
+	if err != nil {
+		return result, err
+	}
+	if err := serialization.Unmarshal(body, &result); err != nil {
+		return result, err
+	}
+	if !merge {
+		return result, nil
+	}
+	err = mergeActionRequestDefaults(&result, request, fields, members)
+	return result, err
+}
+
+func prepareActionBody(body []byte, fields []modelshape.Field, merge bool) ([]byte, map[string]json.RawMessage, error) {
+	if len(body) == 0 {
+		body = []byte("{}")
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return nil, nil, fmt.Errorf("action body must be an object")
+	}
+	if merge {
+		return actionMergeBody(body, fields)
+	}
+	return body, nil, nil
+}
+
+func mergeActionRequestDefaults[T any](result *T, request T, fields []modelshape.Field, members map[string]json.RawMessage) error {
+	// Clone caller-owned pointer fields, matching the C# binder's JSON clone.
+	data, err := serialization.Marshal(request)
+	if err != nil {
+		return err
+	}
+	var source T
+	if err := serialization.Unmarshal(data, &source); err != nil {
+		return err
+	}
+	out, in := reflect.ValueOf(result).Elem(), reflect.ValueOf(source)
+	for _, field := range fields {
+		target, value := out.Field(field.Index[0]), in.Field(field.Index[0])
+		if isDefaultActionMember(target, field, members) && !value.IsZero() {
+			target.Set(value)
+		}
+	}
+	return nil
+}
+
+func isDefaultActionMember(target reflect.Value, field modelshape.Field, members map[string]json.RawMessage) bool {
+	isDefault := target.IsZero()
+	// C# string default is null, not "". A Go string needs the JSON
+	// presence bit to preserve an explicitly supplied empty string.
+	if field.Type.Kind() == reflect.String {
+		raw, present := members[field.Name]
+		return !present || isNullActionMember(raw)
+	}
+	return isDefault
 }
 
 // actionMergeBody retains the root serializer's exact wire-name and duplicate
@@ -98,36 +121,66 @@ func actionMergeBody(body []byte, fields []modelshape.Field) ([]byte, map[string
 	if _, err := decoder.Token(); err != nil {
 		return nil, nil, err
 	}
-	members := make(map[string]json.RawMessage)
-	normalized := make(map[string]json.RawMessage)
+	members := actionBodyMembers{
+		original:   make(map[string]json.RawMessage),
+		normalized: make(map[string]json.RawMessage),
+	}
 	for decoder.More() {
-		token, err := decoder.Token()
+		name, raw, err := decodeActionMember(decoder)
 		if err != nil {
 			return nil, nil, err
 		}
-		name, ok := token.(string)
-		if !ok {
-			return nil, nil, fmt.Errorf("invalid action member")
-		}
-		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil {
+		if err := members.retainKnown(name, raw, fields); err != nil {
 			return nil, nil, err
 		}
-		for _, field := range fields {
-			if name != field.Name {
-				continue
-			}
-			if _, duplicate := members[name]; duplicate {
-				return nil, nil, &serialization.DuplicateMemberError{Member: name}
-			}
-			members[name], normalized[name] = raw, raw
-			if field.Type.Kind() == reflect.String && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-				normalized[name] = json.RawMessage(`""`)
-			}
+	}
+	normalizedBody, err := json.Marshal(members.normalized)
+	return normalizedBody, members.original, err
+}
+
+func decodeActionMember(decoder *json.Decoder) (string, json.RawMessage, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return "", nil, err
+	}
+	name, ok := token.(string)
+	if !ok {
+		return "", nil, fmt.Errorf("invalid action member")
+	}
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return "", nil, err
+	}
+	return name, raw, nil
+}
+
+type actionBodyMembers struct {
+	original   map[string]json.RawMessage
+	normalized map[string]json.RawMessage
+}
+
+func (m actionBodyMembers) retainKnown(name string, raw json.RawMessage, fields []modelshape.Field) error {
+	for _, field := range fields {
+		if name != field.Name {
+			continue
+		}
+		if _, duplicate := m.original[name]; duplicate {
+			return &serialization.DuplicateMemberError{Member: name}
+		}
+		m.original[name], m.normalized[name] = raw, raw
+		if field.Type.Kind() == reflect.String && isNullActionMember(raw) {
+			m.normalized[name] = json.RawMessage(`""`)
 		}
 	}
-	normalizedBody, err := json.Marshal(normalized)
-	return normalizedBody, members, err
+	return nil
+}
+
+func isNullActionMember(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func actionHasMethods(t reflect.Type) bool {
+	return t.NumMethod() != 0 || reflect.PointerTo(t).NumMethod() != 0
 }
 
 func actionScalar(t reflect.Type) bool {
@@ -136,7 +189,7 @@ func actionScalar(t reflect.Type) bool {
 	}
 	// Custom concepts/codecs need their own default-value contract, not an
 	// accidental approximation based on their Go representation.
-	if t.PkgPath() != "" || t.NumMethod() != 0 || reflect.PointerTo(t).NumMethod() != 0 {
+	if t.PkgPath() != "" || actionHasMethods(t) {
 		return false
 	}
 	switch t.Kind() {

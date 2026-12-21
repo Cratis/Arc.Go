@@ -57,26 +57,12 @@ func TestHandlerSanitizesGroupsAndPreservesErrorChains(t *testing.T) {
 	failure := fmt.Errorf("provider: %w", cause)
 	attrs := []slog.Attr{slog.Group("group\r\n", slog.String("key\r\n", "text\r\n"), slog.Any("error", failure), slog.Any("stringer", diagnosticValue("id\r\n")), slog.Any("lazy", diagnosticLogValue{}), slog.Int("number", 42))}
 	logger.WithGroup("scope\r\n").With(attrs[0]).WarnContext(t.Context(), "message\r\n", attrs[0])
-	if h.group != `scope\r\n` || h.record.Message != `message\r\n` || len(h.attrs) != 1 {
+	switch {
+	case h.group != `scope\r\n`, h.record.Message != `message\r\n`, len(h.attrs) != 1:
 		t.Fatalf("unsafe group/message: %q, %q, %v", h.group, h.record.Message, h.attrs)
 	}
-	check := func(attr slog.Attr) {
-		t.Helper()
-		if attr.Key != `group\r\n` {
-			t.Fatal(attr)
-		}
-		children := attr.Value.Group()
-		if children[0].Key != `key\r\n` || children[0].Value.String() != `text\r\n` || children[2].Value.Any().(fmt.Stringer).String() != `id\r\n` || children[3].Value.String() != `lazy\r\nvalue` || children[4].Value.Int64() != 42 {
-			t.Fatalf("unsafe grouped attributes: %v", children)
-		}
-		logged, ok := children[1].Value.Any().(error)
-		var typed *diagnosticError
-		if !ok || logged.Error() != `provider: cause\r\nFORGED` || !errors.Is(logged, cause) || !errors.As(logged, &typed) || typed != cause {
-			t.Fatalf("logged error lost sanitized text or cause: %v", children[1])
-		}
-	}
-	check(h.attrs[0])
-	h.record.Attrs(func(attr slog.Attr) bool { check(attr); return true })
+	assertSanitizedGroup(t, h.attrs[0], cause)
+	h.record.Attrs(func(attr slog.Attr) bool { assertSanitizedGroup(t, attr, cause); return true })
 	if attrs[0].Key != "group\r\n" || attrs[0].Value.Group()[0].Value.String() != "text\r\n" {
 		t.Fatal("caller attributes were mutated")
 	}
@@ -114,10 +100,7 @@ func TestHandlerLogsJoinedErrorsWithVisibleSeparator(t *testing.T) {
 	h.record.Attrs(func(attr slog.Attr) bool {
 		if attr.Key == "error" {
 			found = true
-			logged, ok := attr.Value.Any().(error)
-			if !ok || logged.Error() != `provider failed\ncleanup timed out` || !errors.Is(logged, provider) || !errors.Is(logged, cleanup) {
-				t.Fatalf("joined error lost its separator or causes: %v", attr.Value)
-			}
+			assertSanitizedJoinedError(t, attr, provider, cleanup)
 		}
 		return true
 	})
@@ -126,17 +109,19 @@ func TestHandlerLogsJoinedErrorsWithVisibleSeparator(t *testing.T) {
 	}
 }
 
+type loggedStringerCase struct {
+	name  string
+	value any
+	want  string
+}
+
 func TestHandlerPreservesStringerJSONValues(t *testing.T) {
 	const uuidText = "acb94783-78c1-43df-b740-a3d5746189e1"
 	id, err := concepts.ParseUUID(uuidText)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name  string
-		value any
-		want  string
-	}{
+	for _, tc := range []loggedStringerCase{
 		{"UUID", id, uuidText},
 		{"control characters", diagnosticValue("id\r\nFORGED\t\x00"), `id\r\nFORGED\t\x00`},
 	} {
@@ -168,13 +153,51 @@ func TestHandlerPreservesMetadataContextAndHostFailure(t *testing.T) {
 	if err := handler.Handle(ctx, record); !errors.Is(err, failure) {
 		t.Fatalf("host error = %v", err)
 	}
-	if h.ctx != ctx || h.record.Time != record.Time || h.record.Level != record.Level || h.record.PC != record.PC {
-		t.Fatal("record metadata or context changed")
-	}
+	assertPreservedLogMetadata(t, ctx, h, record)
 	record.Attrs(func(attr slog.Attr) bool {
 		if attr.Value.String() != "text\n" {
 			t.Fatal("caller record was mutated")
 		}
 		return true
 	})
+}
+
+func assertSanitizedGroup(t *testing.T, attr slog.Attr, cause *diagnosticError) {
+	t.Helper()
+	if attr.Key != `group\r\n` {
+		t.Fatal(attr)
+	}
+	children := attr.Value.Group()
+	switch {
+	case children[0].Key != `key\r\n`, children[0].Value.String() != `text\r\n`, children[2].Value.Any().(fmt.Stringer).String() != `id\r\n`, children[3].Value.String() != `lazy\r\nvalue`, children[4].Value.Int64() != 42:
+		t.Fatalf("unsafe grouped attributes: %v", children)
+	}
+	assertSanitizedGroupError(t, children[1], cause)
+}
+
+func assertSanitizedGroupError(t *testing.T, attr slog.Attr, cause *diagnosticError) {
+	t.Helper()
+	logged, ok := attr.Value.Any().(error)
+	var typed *diagnosticError
+	switch {
+	case !ok, logged.Error() != `provider: cause\r\nFORGED`, !errors.Is(logged, cause), !errors.As(logged, &typed), typed != cause:
+		t.Fatalf("logged error lost sanitized text or cause: %v", attr)
+	}
+}
+
+func assertSanitizedJoinedError(t *testing.T, attr slog.Attr, provider, cleanup error) {
+	t.Helper()
+	logged, ok := attr.Value.Any().(error)
+	switch {
+	case !ok, logged.Error() != `provider failed\ncleanup timed out`, !errors.Is(logged, provider), !errors.Is(logged, cleanup):
+		t.Fatalf("joined error lost its separator or causes: %v", attr.Value)
+	}
+}
+
+func assertPreservedLogMetadata(t *testing.T, ctx context.Context, h *captureHandler, record slog.Record) {
+	t.Helper()
+	switch {
+	case h.ctx != ctx, h.record.Time != record.Time, h.record.Level != record.Level, h.record.PC != record.PC:
+		t.Fatal("record metadata or context changed")
+	}
 }

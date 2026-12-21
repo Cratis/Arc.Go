@@ -34,15 +34,17 @@ type typedJoinFailure struct{ cause error }
 func (e *typedJoinFailure) Error() string { return "typed join failure" }
 func (e *typedJoinFailure) Unwrap() error { return e.cause }
 
+type priorJoinDiagnosticCase struct {
+	name  string
+	first func() error
+	want  error
+	panic bool
+}
+
 func TestResourceJoinRetainsPriorDiagnosticsWithoutWaitErrors(t *testing.T) {
 	failure := errors.New("cleanup domain failure")
 	typed := &typedJoinFailure{cause: errors.Join(failure, context.DeadlineExceeded)}
-	for _, tc := range []struct {
-		name  string
-		first func() error
-		want  error
-		panic bool
-	}{
+	for _, tc := range []priorJoinDiagnosticCase{
 		{name: "plain timeout", first: func() error { return context.DeadlineExceeded }},
 		{name: "mixed failure", first: func() error { return errors.Join(failure, context.DeadlineExceeded) }, want: failure},
 		{name: "typed mixed failure", first: func() error { return typed }, want: typed},
@@ -54,25 +56,12 @@ func TestResourceJoinRetainsPriorDiagnosticsWithoutWaitErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			first := scope.Close(context.Background())
-			var pending *execution.PendingScopeError
-			if !errors.Is(first, execution.ErrScopeJoinPending) || !errors.As(first, &pending) || pending.Scope() != scope {
-				t.Fatal("missing pending owner", first)
-			}
+			requirePendingResourceJoin(t, scope)
 			for range 2 {
 				err = scope.Close(context.Background())
-				if (!tc.panic && !errors.Is(err, tc.want)) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, execution.ErrScopeJoinPending) {
-					t.Fatal("lost failure or retained provisional wait", err)
-				}
-				var diagnostic *execution.PanicError
-				if errors.As(err, &diagnostic) != tc.panic {
-					t.Fatal("panic diagnostic lost", err)
-				}
+				assertRetainedJoinDiagnostic(t, err, tc)
 				if tc.want == typed {
-					var got *typedJoinFailure
-					if !errors.As(err, &got) || got != typed || !errors.Is(err, failure) {
-						t.Fatal("typed mixed failure lost", err)
-					}
+					assertTypedJoinFailure(t, err, typed, failure)
 				}
 			}
 			if h.closes != 1 || h.joins != 2 {
@@ -91,10 +80,7 @@ func TestReturnedResourceJoinPanicDiagnosticCertifiesCompletion(t *testing.T) {
 	}
 	for range 2 {
 		err = scope.Close(context.Background())
-		var diagnostic *execution.PanicError
-		if !errors.Is(err, failure) || !errors.As(err, &diagnostic) || diagnostic != failure || errors.Is(err, execution.ErrScopeJoinPending) {
-			t.Fatal("returned diagnostic mistaken for unknown completion", err)
-		}
+		assertCompletedJoinPanic(t, err, failure)
 	}
 	if h.closes != 1 || h.joins != 1 {
 		t.Fatalf("closes/joins = %d/%d", h.closes, h.joins)
@@ -135,12 +121,7 @@ func TestResourceJoinResumesWithoutRepeatingDisposal(t *testing.T) {
 			t.Fatal("admission reopened", err)
 		}
 		close(h.ready)
-		if err := scope.Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := scope.Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+		assertResourceJoinResumed(t, scope)
 		if h.closes.Load() != 1 || h.joins.Load() != 2 {
 			t.Fatalf("closes/joins = %d/%d", h.closes.Load(), h.joins.Load())
 		}
@@ -182,12 +163,68 @@ func TestResourceJoinPreservesInitiationFailureAlongsideTimeout(t *testing.T) {
 		close(h.ready)
 		for range 2 {
 			err := scope.Close(context.Background())
-			if !errors.Is(err, failure) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, execution.ErrScopeJoinPending) {
-				t.Fatal(err)
-			}
+			assertDisposalFailureWithoutWaitError(t, err, failure)
 		}
 		if h.closes.Load() != 1 || h.joins.Load() != 2 {
 			t.Fatal("repeated disposal")
 		}
 	})
+}
+
+func requirePendingResourceJoin(t *testing.T, scope *execution.Scope) {
+	t.Helper()
+	first := scope.Close(context.Background())
+	var pending *execution.PendingScopeError
+	switch {
+	case !errors.Is(first, execution.ErrScopeJoinPending), !errors.As(first, &pending), pending.Scope() != scope:
+		t.Fatal("missing pending owner", first)
+	}
+}
+
+func assertRetainedJoinDiagnostic(t *testing.T, err error, tc priorJoinDiagnosticCase) {
+	t.Helper()
+	switch {
+	case (!tc.panic && !errors.Is(err, tc.want)), errors.Is(err, context.DeadlineExceeded), errors.Is(err, execution.ErrScopeJoinPending):
+		t.Fatal("lost failure or retained provisional wait", err)
+	}
+	var diagnostic *execution.PanicError
+	if errors.As(err, &diagnostic) != tc.panic {
+		t.Fatal("panic diagnostic lost", err)
+	}
+}
+
+func assertTypedJoinFailure(t *testing.T, err error, typed *typedJoinFailure, failure error) {
+	t.Helper()
+	var got *typedJoinFailure
+	switch {
+	case !errors.As(err, &got), got != typed, !errors.Is(err, failure):
+		t.Fatal("typed mixed failure lost", err)
+	}
+}
+
+func assertCompletedJoinPanic(t *testing.T, err error, failure *execution.PanicError) {
+	t.Helper()
+	var diagnostic *execution.PanicError
+	switch {
+	case !errors.Is(err, failure), !errors.As(err, &diagnostic), diagnostic != failure, errors.Is(err, execution.ErrScopeJoinPending):
+		t.Fatal("returned diagnostic mistaken for unknown completion", err)
+	}
+}
+
+func assertResourceJoinResumed(t *testing.T, scope *execution.Scope) {
+	t.Helper()
+	if err := scope.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertDisposalFailureWithoutWaitError(t *testing.T, err, failure error) {
+	t.Helper()
+	switch {
+	case !errors.Is(err, failure), errors.Is(err, context.DeadlineExceeded), errors.Is(err, execution.ErrScopeJoinPending):
+		t.Fatal(err)
+	}
 }

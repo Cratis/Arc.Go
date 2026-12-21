@@ -193,7 +193,8 @@ func TestGraphValidatesEmbeddedNodeBeforePromotedChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	results, err := graph.Validate(t.Context(), nil, struct{ EmbeddedGraphModel }{})
-	if err != nil || !reflect.DeepEqual(order, []string{"embedded", "concept"}) || len(results) != 1 || !reflect.DeepEqual(results[0].Members, []string{"address"}) {
+	switch {
+	case err != nil, !reflect.DeepEqual(order, []string{"embedded", "concept"}), len(results) != 1, !reflect.DeepEqual(results[0].Members, []string{"address"}):
 		t.Fatalf("order/results/error = %v/%v/%v", order, results, err)
 	}
 }
@@ -224,24 +225,30 @@ func TestGraphFailurePathsAndSafeInvocation(t *testing.T) {
 		func(context.Context, email) ([]validation.Result, error) { return nil, cause },
 		func(context.Context, email) ([]validation.Result, error) { panic("secret") },
 	} {
-		var registry validation.Registry
-		if err := validation.RegisterConcept(&registry, callback); err != nil {
-			t.Fatal(err)
-		}
-		graph, err := registry.Build()
-		if err != nil {
-			t.Fatal(err)
-		}
-		results, err := graph.Validate(t.Context(), nil, struct {
-			Email email `json:"email"`
-		}{})
-		classified := pipeline.Classify(err)
-		if len(results) != 0 || len(classified.Findings) != 1 || len(classified.Exceptions) != 0 || !reflect.DeepEqual(classified.Findings[0].Members, []string{"email"}) {
-			t.Fatalf("results=%v classified=%+v err=%v", results, classified, err)
-		}
-		if classified.Findings[0].Reason == validation.ValidatorFailed && classified.Findings[0].Message != "The value could not be validated." {
-			t.Fatal("unsafe finding")
-		}
+		assertGraphFailurePath(t, callback)
+	}
+}
+
+func assertGraphFailurePath(t *testing.T, callback validation.ValidatorFunc[email]) {
+	t.Helper()
+	var registry validation.Registry
+	if err := validation.RegisterConcept(&registry, callback); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := registry.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := graph.Validate(t.Context(), nil, struct {
+		Email email `json:"email"`
+	}{})
+	classified := pipeline.Classify(err)
+	switch {
+	case len(results) != 0, len(classified.Findings) != 1, len(classified.Exceptions) != 0, !reflect.DeepEqual(classified.Findings[0].Members, []string{"email"}):
+		t.Fatalf("results=%v classified=%+v err=%v", results, classified, err)
+	}
+	if classified.Findings[0].Reason == validation.ValidatorFailed && classified.Findings[0].Message != "The value could not be validated." {
+		t.Fatal("unsafe finding")
 	}
 }
 

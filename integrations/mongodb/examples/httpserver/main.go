@@ -27,8 +27,7 @@ import (
 )
 
 func run(ctx context.Context, uri, secret, tenantText string) (err error) {
-	parsed, parseErr := url.Parse(uri)
-	if parseErr != nil || parsed.Scheme != "mongodb" || parsed.Hostname() != "127.0.0.1" || len(secret) < 32 || tenantText == "" {
+	if !validDemoOptions(uri, secret, tenantText) {
 		return errors.New("this local demo requires a loopback MongoDB URI, a secret of at least 32 bytes and an explicit tenant")
 	}
 	tenant, err := tenancy.ParseID(tenantText)
@@ -50,16 +49,7 @@ func run(ctx context.Context, uri, secret, tenantText string) (err error) {
 	if err != nil {
 		return err
 	}
-	authenticate := authentication.HandlerFunc(func(_ context.Context, request *http.Request) (authentication.Result, error) {
-		credential := request.Header.Get("Authorization")
-		if credential == "" {
-			return authentication.Anonymous(), nil
-		}
-		if subtle.ConstantTimeCompare([]byte(credential), []byte("Bearer "+secret)) != 1 {
-			return authentication.Failed("invalid local-demo credential"), nil
-		}
-		return authentication.Authenticated(identity.NewPrincipal(identity.PrincipalData{ID: "reader", AuthenticationType: "local-demo-secret"}))
-	})
+	authenticate := localDemoAuthenticator(secret)
 	resolver, err := tenancy.NewResolver(tenancy.Options{Strategy: tenancy.Fixed, FixedID: tenant})
 	if err != nil {
 		return err
@@ -74,6 +64,27 @@ func run(ctx context.Context, uri, secret, tenantText string) (err error) {
 	// Run joins Arc requests before returning; only then does the client defer
 	// disconnect the application-owned driver client.
 	return app.Run(ctx, "127.0.0.1:8080")
+}
+
+func validDemoOptions(uri, secret, tenantText string) bool {
+	parsed, err := url.Parse(uri)
+	if err != nil || parsed.Scheme != "mongodb" {
+		return false
+	}
+	return parsed.Hostname() == "127.0.0.1" && len(secret) >= 32 && tenantText != ""
+}
+
+func localDemoAuthenticator(secret string) authentication.HandlerFunc {
+	return func(_ context.Context, request *http.Request) (authentication.Result, error) {
+		credential := request.Header.Get("Authorization")
+		if credential == "" {
+			return authentication.Anonymous(), nil
+		}
+		if subtle.ConstantTimeCompare([]byte(credential), []byte("Bearer "+secret)) != 1 {
+			return authentication.Failed("invalid local-demo credential"), nil
+		}
+		return authentication.Authenticated(identity.NewPrincipal(identity.PrincipalData{ID: "reader", AuthenticationType: "local-demo-secret"}))
+	}
 }
 
 func main() {

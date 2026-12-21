@@ -34,28 +34,14 @@ func subscribe(t *testing.T, s *streaming.Subscriptions, id string, r *streaming
 }
 
 func TestRevisionLexicalRangeAndNullableDTO(t *testing.T) {
-	for _, token := range []string{`1`, `9007199254740991`} {
-		var envelope struct {
-			Revision *streaming.Revision `json:"revision,omitempty"`
-		}
-		if err := json.Unmarshal([]byte(`{"revision":`+token+`}`), &envelope); err != nil || envelope.Revision == nil || !envelope.Revision.Valid() {
-			t.Fatalf("%s: %+v %v", token, envelope, err)
-		}
-	}
+	assertValidRevisionEnvelopes(t)
 	for _, token := range []string{`0`, `-1`, `1.0`, `1e0`, `"1"`, `true`, `9007199254740992`, `18446744073709551616`, `01`, `+1`} {
 		var r streaming.Revision
 		if err := json.Unmarshal([]byte(token), &r); err == nil {
 			t.Fatalf("accepted %s", token)
 		}
 	}
-	for _, body := range []string{`{}`, `{"revision":null}`} {
-		var envelope struct {
-			Revision *streaming.Revision `json:"revision,omitempty"`
-		}
-		if err := json.Unmarshal([]byte(body), &envelope); err != nil || envelope.Revision != nil {
-			t.Fatalf("legacy %s: %v", body, err)
-		}
-	}
+	assertLegacyRevisionEnvelopes(t)
 	for _, r := range []streaming.Revision{0, streaming.MaxRevision + 1} {
 		if _, err := json.Marshal(r); !errors.Is(err, streaming.ErrRevision) {
 			t.Fatal(err)
@@ -68,22 +54,9 @@ func TestUnsubscribeBeforeDelayedSubscribeAndEqualRevision(t *testing.T) {
 	if err := s.Unsubscribe("q", revision(2)); err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range []*streaming.Revision{nil, revision(1), revision(2)} {
-		o, _, err := s.Subscribe("q", r)
-		if err != nil || o != nil {
-			t.Fatalf("stale subscribe %v %v", o, err)
-		}
-	}
+	assertDelayedSubscribesRejected(t, s)
 	o := subscribe(t, s, "q", revision(3))
-	if err := s.Unsubscribe("q", revision(2)); err != nil || !s.Owns(o) {
-		t.Fatal("stale unsubscribe changed owner")
-	}
-	if err := s.Unsubscribe("q", revision(3)); err != nil || s.Owns(o) || !errors.Is(o.Context().Err(), context.Canceled) {
-		t.Fatal("equal unsubscribe did not cancel")
-	}
-	if err := s.Unsubscribe("q", revision(3)); err != nil {
-		t.Fatal(err)
-	}
+	assertRevisionUnsubscribeOrdering(t, s, o)
 	s.Joined(o)
 	ids, operations := s.Counts()
 	if ids != 1 || operations != 0 {
@@ -98,22 +71,8 @@ func TestUnsubscribeBeforeDelayedSubscribeAndEqualRevision(t *testing.T) {
 func TestLegacyUpgradeAndLateCompletionCannotAffectSuccessor(t *testing.T) {
 	s := states(t, streaming.SubscriptionOptions{})
 	legacy := subscribe(t, s, "q", nil)
-	upgrade, replaced, err := s.Subscribe("q", revision(1))
-	if err != nil || replaced != legacy || upgrade == nil || s.Owns(legacy) || !s.Owns(upgrade) {
-		t.Fatal("upgrade did not replace temporary legacy owner")
-	}
-	if !errors.Is(legacy.Context().Err(), context.Canceled) {
-		t.Fatal("replaced legacy worker not canceled")
-	}
-	for _, r := range []*streaming.Revision{nil, revision(1)} {
-		o, _, err := s.Subscribe("q", r)
-		if err != nil || o != nil {
-			t.Fatal("legacy/duplicate replaced revision owner")
-		}
-	}
-	if err := s.Unsubscribe("q", nil); err != nil || !s.Owns(upgrade) {
-		t.Fatal("legacy unsubscribe overrode aware owner")
-	}
+	upgrade := requireLegacyUpgrade(t, s, legacy)
+	assertRevisionOwnerRejectsLegacyChanges(t, s, upgrade)
 	s.Terminate(legacy)
 	s.Joined(legacy)
 	if !s.Owns(upgrade) {
@@ -131,10 +90,7 @@ func TestLegacyUpgradeAndLateCompletionCannotAffectSuccessor(t *testing.T) {
 func TestLegacyReplacementReturnsWriterFenceOwner(t *testing.T) {
 	s := states(t, streaming.SubscriptionOptions{})
 	first := subscribe(t, s, "q", nil)
-	next, fence, err := s.Subscribe("q", nil)
-	if err != nil || next == nil || fence != first || next == first || s.Owns(first) {
-		t.Fatal("legacy replacement lost token fence")
-	}
+	next := requireLegacyFenceReplacement(t, s, first)
 	s.Joined(first)
 	if !s.Owns(next) {
 		t.Fatal("legacy completion affected replacement")
@@ -201,14 +157,7 @@ func TestDrainJoinsOpeningActiveAndRetiredTokens(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, o := range []*streaming.Operation{first, second, other} {
-			if s.Owns(o) || !errors.Is(o.Context().Err(), context.Canceled) {
-				t.Fatal("drain left admitted worker")
-			}
-			select {
-			case <-o.Done():
-				t.Fatal("drain claimed cleanup joined")
-			default:
-			}
+			assertDrainedOperationAwaitingJoin(t, s, o)
 		}
 		for _, o := range list {
 			s.Joined(o)
@@ -244,28 +193,8 @@ func TestConnectionOwnershipUsesStableSubjectAndTenantPresence(t *testing.T) {
 	if err != nil || !owner.Equal(same) {
 		t.Fatal("mutable display/adapter name changed subject ownership")
 	}
-	for _, changed := range []context.Context{
-		identity.WithPrincipal(context.Background(), identity.System()),
-		identity.WithPrincipal(context.Background(), identity.Principal{}),
-		tenancy.WithTenant(ctx, tenancy.ID{}),
-		tenancy.WithTenant(ctx, tenancy.Default()),
-	} {
-		other, err := streaming.NewConnectionOwner(changed, "anonymous evidence")
-		if err != nil || owner.Equal(other) {
-			t.Fatal("wrong subject/authentication/tenant accepted")
-		}
-	}
-	anonymous, err := streaming.NewConnectionOwner(context.Background(), "cookie1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrong, err := streaming.NewConnectionOwner(context.Background(), "cookie2")
-	if err != nil || anonymous.Equal(wrong) {
-		t.Fatal("anonymous owners conflated")
-	}
-	if _, err := streaming.NewConnectionOwner(context.Background(), ""); err == nil {
-		t.Fatal("missing evidence accepted")
-	}
+	assertOtherSubjectsAndTenantsDenied(t, ctx, owner)
+	assertAnonymousConnectionEvidence(t)
 }
 
 func FuzzRevision(f *testing.F) {
@@ -289,4 +218,131 @@ func FuzzRevision(f *testing.F) {
 			t.Fatal("revision roundtrip")
 		}
 	})
+}
+
+type revisionEnvelope struct {
+	Revision *streaming.Revision `json:"revision,omitempty"`
+}
+
+func assertValidRevisionEnvelopes(t *testing.T) {
+	t.Helper()
+	for _, token := range []string{`1`, `9007199254740991`} {
+		var envelope revisionEnvelope
+		switch err := json.Unmarshal([]byte(`{"revision":`+token+`}`), &envelope); {
+		case err != nil, envelope.Revision == nil, !envelope.Revision.Valid():
+			t.Fatalf("%s: %+v %v", token, envelope, err)
+		}
+	}
+}
+
+func assertLegacyRevisionEnvelopes(t *testing.T) {
+	t.Helper()
+	for _, body := range []string{`{}`, `{"revision":null}`} {
+		var envelope revisionEnvelope
+		if err := json.Unmarshal([]byte(body), &envelope); err != nil || envelope.Revision != nil {
+			t.Fatalf("legacy %s: %v", body, err)
+		}
+	}
+}
+
+func assertDelayedSubscribesRejected(t *testing.T, s *streaming.Subscriptions) {
+	t.Helper()
+	for _, r := range []*streaming.Revision{nil, revision(1), revision(2)} {
+		o, _, err := s.Subscribe("q", r)
+		if err != nil || o != nil {
+			t.Fatalf("stale subscribe %v %v", o, err)
+		}
+	}
+}
+
+func assertRevisionUnsubscribeOrdering(t *testing.T, s *streaming.Subscriptions, o *streaming.Operation) {
+	t.Helper()
+	if err := s.Unsubscribe("q", revision(2)); err != nil || !s.Owns(o) {
+		t.Fatal("stale unsubscribe changed owner")
+	}
+	switch err := s.Unsubscribe("q", revision(3)); {
+	case err != nil, s.Owns(o), !errors.Is(o.Context().Err(), context.Canceled):
+		t.Fatal("equal unsubscribe did not cancel")
+	}
+	if err := s.Unsubscribe("q", revision(3)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireLegacyUpgrade(t *testing.T, s *streaming.Subscriptions, legacy *streaming.Operation) *streaming.Operation {
+	t.Helper()
+	upgrade, replaced, err := s.Subscribe("q", revision(1))
+	switch {
+	case err != nil, replaced != legacy, upgrade == nil, s.Owns(legacy), !s.Owns(upgrade):
+		t.Fatal("upgrade did not replace temporary legacy owner")
+	}
+	if !errors.Is(legacy.Context().Err(), context.Canceled) {
+		t.Fatal("replaced legacy worker not canceled")
+	}
+	return upgrade
+}
+
+func assertRevisionOwnerRejectsLegacyChanges(t *testing.T, s *streaming.Subscriptions, upgrade *streaming.Operation) {
+	t.Helper()
+	for _, r := range []*streaming.Revision{nil, revision(1)} {
+		o, _, err := s.Subscribe("q", r)
+		if err != nil || o != nil {
+			t.Fatal("legacy/duplicate replaced revision owner")
+		}
+	}
+	if err := s.Unsubscribe("q", nil); err != nil || !s.Owns(upgrade) {
+		t.Fatal("legacy unsubscribe overrode aware owner")
+	}
+}
+
+func requireLegacyFenceReplacement(t *testing.T, s *streaming.Subscriptions, first *streaming.Operation) *streaming.Operation {
+	t.Helper()
+	next, fence, err := s.Subscribe("q", nil)
+	switch {
+	case err != nil, next == nil, fence != first, next == first, s.Owns(first):
+		t.Fatal("legacy replacement lost token fence")
+	}
+	return next
+}
+
+func assertOtherSubjectsAndTenantsDenied(t *testing.T, ctx context.Context, owner streaming.ConnectionOwner) {
+	t.Helper()
+	for _, changed := range []context.Context{
+		identity.WithPrincipal(context.Background(), identity.System()),
+		identity.WithPrincipal(context.Background(), identity.Principal{}),
+		tenancy.WithTenant(ctx, tenancy.ID{}),
+		tenancy.WithTenant(ctx, tenancy.Default()),
+	} {
+		other, err := streaming.NewConnectionOwner(changed, "anonymous evidence")
+		if err != nil || owner.Equal(other) {
+			t.Fatal("wrong subject/authentication/tenant accepted")
+		}
+	}
+}
+
+func assertAnonymousConnectionEvidence(t *testing.T) {
+	t.Helper()
+	anonymous, err := streaming.NewConnectionOwner(context.Background(), "cookie1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, err := streaming.NewConnectionOwner(context.Background(), "cookie2")
+	if err != nil || anonymous.Equal(wrong) {
+		t.Fatal("anonymous owners conflated")
+	}
+	if _, err := streaming.NewConnectionOwner(context.Background(), ""); err == nil {
+		t.Fatal("missing evidence accepted")
+	}
+}
+
+func assertDrainedOperationAwaitingJoin(t *testing.T, s *streaming.Subscriptions, o *streaming.Operation) {
+	t.Helper()
+	if s.Owns(o) || !errors.Is(o.Context().Err(), context.Canceled) {
+		t.Fatal("drain left admitted worker")
+	}
+	select {
+	case <-o.Done():
+		t.Fatal("drain claimed cleanup joined")
+	default:
+	}
 }

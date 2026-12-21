@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/cratis/arc.go/metadata"
@@ -98,81 +97,74 @@ func readProfile(path string) (ApplicationProfile, error) {
 }
 
 func validateProfile(profile ApplicationProfile) error {
-	if profile.FormatVersion != GraphVersion && profile.FormatVersion != ContractGraphVersion {
+	if err := validateProfileVersion(profile); err != nil {
+		return err
+	}
+	if err := validateProfileOutputs(profile); err != nil {
+		return err
+	}
+	if err := validateContractProfile(profile); err != nil {
+		return err
+	}
+	if err := validateProfileClient(profile); err != nil {
+		return err
+	}
+	return validateProfileImports(profile)
+}
+
+func validateProfileVersion(profile ApplicationProfile) error {
+	if !hasSupportedProfileVersion(profile) {
 		return fmt.Errorf("unsupported generator configuration format %d", profile.FormatVersion)
 	}
-	if profile.FormatVersion == GraphVersion && (profile.OpenAPI != nil || profile.Server != nil || len(profile.WireSchemas) > 0 || len(profile.ResponseFields) > 0) {
+	if profile.FormatVersion == GraphVersion && hasContractAssertions(profile) {
 		return fmt.Errorf("server/OpenAPI/schema assertions require explicit profile formatVersion 2")
 	}
 	if profile.FormatVersion == GraphVersion && profile.Screenplay != nil {
 		return fmt.Errorf("screenplay export requires explicit profile formatVersion 2 for exact scalar descriptors")
 	}
-	if profile.OpenAPI != nil {
-		if err := validateArtifactOut("openapi", profile.OpenAPI.Out, ".json"); err != nil {
-			return err
-		}
-	}
-	if profile.Screenplay != nil {
-		if err := validateArtifactOut("screenplay", profile.Screenplay.Out, ".play"); err != nil {
-			return err
-		}
-	}
-	if err := validateContractProfile(profile); err != nil {
-		return err
-	}
+	return nil
+}
+
+func hasSupportedProfileVersion(profile ApplicationProfile) bool {
+	return profile.FormatVersion == GraphVersion || profile.FormatVersion == ContractGraphVersion
+}
+
+func hasContractAssertions(profile ApplicationProfile) bool {
+	return profile.OpenAPI != nil || profile.Server != nil || len(profile.WireSchemas) > 0 || len(profile.ResponseFields) > 0
+}
+
+func validateProfileClient(profile ApplicationProfile) error {
 	if profile.Name == "" {
 		return fmt.Errorf("generator profile requires a stable name")
 	}
-	if profile.TypeScript.ClientVersion != "" && profile.TypeScript.ClientVersion != "22.48.2" {
+	if !hasSupportedClientVersion(profile.TypeScript) {
 		return fmt.Errorf("unsupported frontend compatibility profile %q", profile.TypeScript.ClientVersion)
 	}
-	if profile.routeOptions().SegmentsToSkip < 0 || profile.TypeScript.SegmentsToSkip != nil && *profile.TypeScript.SegmentsToSkip < 0 {
+	if hasNegativeSegmentStripping(profile) {
 		return fmt.Errorf("namespace segment stripping must not be negative")
 	}
-	seen := map[string]bool{}
-	for _, root := range profile.TypeScript.NamespaceRoots {
-		if root.Namespace == "" || seen[root.Namespace] || !safeRelative(root.Folder) {
-			return fmt.Errorf("duplicate or unsafe namespace root %q", root.Namespace)
-		}
-		seen[root.Namespace] = true
-	}
+	return validateNamespaceRoots(profile.TypeScript.NamespaceRoots)
+}
+
+func hasSupportedClientVersion(profile TypeScriptProfile) bool {
+	return profile.ClientVersion == "" || profile.ClientVersion == "22.48.2"
+}
+
+func hasNegativeSegmentStripping(profile ApplicationProfile) bool {
+	return profile.routeOptions().SegmentsToSkip < 0 || profile.TypeScript.SegmentsToSkip != nil && *profile.TypeScript.SegmentsToSkip < 0
+}
+
+func validateProfileImports(profile ApplicationProfile) error {
 	for _, mapping := range profile.Imports {
-		if mapping.Type == "" || mapping.Constructor == "" || mapping.Module == "" || strings.ContainsAny(mapping.Module, "\n\r'\"\\") {
+		if mapping.isIncompleteOrUnsafe() {
 			return fmt.Errorf("incomplete or unsafe import mapping")
 		}
 	}
 	return nil
 }
 
-// validateArtifactOut accepts an empty location (supplied later by a flag) or
-// a safe module-relative file with the artifact's suffix. Absolute flag values
-// are made module-relative by Generate before this check.
-func validateArtifactOut(kind, out, suffix string) error {
-	if out == "" {
-		return nil
-	}
-	base := filepath.Base(out)
-	if !strings.HasSuffix(out, suffix) || base == suffix || base == manifestName || base == journalName || !safeRelative(out) {
-		return fmt.Errorf("%s output %q must be a safe module-relative %s file", kind, out, suffix)
-	}
-	return nil
-}
-
-func safeRelative(path string) bool {
-	if path == "" {
-		return true
-	}
-	if filepath.IsAbs(path) || strings.ContainsAny(path, "\\:\x00\n\r<>|?*") {
-		return false
-	}
-	for _, segment := range strings.Split(filepath.ToSlash(path), "/") {
-		base := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
-		reserved := base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9'
-		if segment == ".." || segment == "." || segment == "" || strings.TrimRight(segment, " .") != segment || reserved {
-			return false
-		}
-	}
-	return true
+func (mapping ImportMapping) isIncompleteOrUnsafe() bool {
+	return mapping.Type == "" || mapping.Constructor == "" || mapping.Module == "" || strings.ContainsAny(mapping.Module, "\n\r'\"\\")
 }
 
 func (profile ApplicationProfile) routeOptions() metadata.Options {

@@ -112,10 +112,14 @@ func mergeCompletion(a, b CompletionReport) CompletionReport {
 	if b.Disposition == NoPersistedWork || a == b {
 		return a
 	}
-	if a.Disposition == MixedCommit || b.Disposition == MixedCommit || a.Disposition == Committed || b.Disposition == Committed {
+	if observedPersistence(a.Disposition) || observedPersistence(b.Disposition) {
 		return CompletionReport{Disposition: MixedCommit}
 	}
 	return CompletionReport{Disposition: OutcomeUnknown}
+}
+
+func observedPersistence(disposition CommitDisposition) bool {
+	return disposition == MixedCommit || disposition == Committed
 }
 
 func (f *frame) completionReport() CompletionReport {
@@ -145,7 +149,7 @@ func (f *frame) completeTerminal(ctx context.Context, participant DeferredCommit
 	// A failed attempt without its own observation is uncertain. An observation
 	// made inside this Complete survives a later panic/cancellation. Observations
 	// from earlier attempts cannot establish this attempt's outcome.
-	if (!returned || (err != nil && report.Disposition == NoPersistedWork)) && f.owner.reports == reportsBefore {
+	if completionUnobserved(returned, report, err) && f.owner.reports == reportsBefore {
 		report.Disposition = OutcomeUnknown
 	}
 	f.owner.report = mergeCompletion(f.owner.report, report)
@@ -153,7 +157,15 @@ func (f *frame) completeTerminal(ctx context.Context, participant DeferredCommit
 	finalReport := f.owner.report
 	f.owner.mu.Unlock()
 	f.fail(err, false)
-	if f.result.IsSuccess() && finalReport.Disposition != NoPersistedWork && finalReport.Disposition != Committed {
+	if f.result.IsSuccess() && commitUnconfirmed(finalReport.Disposition) {
 		f.fail(ErrCommitNotConfirmed, false)
 	}
+}
+
+func completionUnobserved(returned bool, report CompletionReport, err error) bool {
+	return !returned || (err != nil && report.Disposition == NoPersistedWork)
+}
+
+func commitUnconfirmed(disposition CommitDisposition) bool {
+	return disposition != NoPersistedWork && disposition != Committed
 }

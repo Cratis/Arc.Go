@@ -72,11 +72,19 @@ func TestAvailabilityRefusesWhatIsNotOfferedAndOpensWhenGranted(t *testing.T) {
 	a := availableApp(t, memory, memory)
 
 	status, body := post(a, "/dock")
-	if status != 403 || body["isAuthorized"] != false || body["authorizationFailureReason"] != "NotAvailable" {
-		t.Fatal(status, body)
-	}
+	assertAvailabilityDockRefusal(t, status, body)
 	memory.GrantToSystem("Plus")
 	if status, body = post(a, "/dock"); status != 200 || body["isSuccess"] != true {
+		t.Fatal(status, body)
+	}
+}
+
+func assertAvailabilityDockRefusal(t *testing.T, status int, body map[string]any) {
+	t.Helper()
+	if status != 403 || body["isAuthorized"] != false {
+		t.Fatal(status, body)
+	}
+	if body["authorizationFailureReason"] != "NotAvailable" {
 		t.Fatal(status, body)
 	}
 }
@@ -105,7 +113,15 @@ func TestAvailabilityThatCannotBeDecidedIsRetryableAndNeverADenial(t *testing.T)
 	memory := availability.NewInMemory()
 	a := availableApp(t, memory, failingAudiences{})
 	status, body := post(a, "/dock")
-	if status != 503 || body["isRetryable"] != true || body["isAuthorized"] != true || body["isSuccess"] != false {
+	assertAvailabilityRetryableResponse(t, status, body)
+}
+
+func assertAvailabilityRetryableResponse(t *testing.T, status int, body map[string]any) {
+	t.Helper()
+	if status != 503 || body["isRetryable"] != true {
+		t.Fatal(status, body)
+	}
+	if body["isAuthorized"] != true || body["isSuccess"] != false {
 		t.Fatal(status, body)
 	}
 }

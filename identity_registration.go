@@ -68,10 +68,8 @@ func providerName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\r\n\x00")
 }
 func (b *Builder) selectDetails() (detailsRegistration, error) {
-	for _, r := range b.details {
-		if err := checkProviderKeys(b.options.DependencyCatalog, r.keys); err != nil {
-			return r, err
-		}
+	if invalid, err := b.validateDetailsRegistrations(); err != nil {
+		return invalid, err
 	}
 	selected := b.options.Identity.DetailsProvider
 	if selected == "" && len(b.details) > 1 {
@@ -79,10 +77,7 @@ func (b *Builder) selectDetails() (detailsRegistration, error) {
 	}
 	for _, r := range b.details {
 		if selected == "" || selected == r.name {
-			if err := checkProviderKeys(b.options.DependencyCatalog, r.keys); err != nil {
-				return r, err
-			}
-			return r, nil
+			return r, checkProviderKeys(b.options.DependencyCatalog, r.keys)
 		}
 	}
 	if selected != "" {
@@ -94,9 +89,22 @@ func (b *Builder) selectDetails() (detailsRegistration, error) {
 		}))
 	}}, nil
 }
+
+func (b *Builder) validateDetailsRegistrations() (detailsRegistration, error) {
+	for _, r := range b.details {
+		if err := checkProviderKeys(b.options.DependencyCatalog, r.keys); err != nil {
+			return r, err
+		}
+	}
+	return detailsRegistration{}, nil
+}
+
 func checkProviderKeys(catalog di.Catalog, keys []di.Key) error {
 	for _, key := range keys {
-		if key.Type() == nil || nilValue(catalog) || !catalog.Contains(key) {
+		if key.Type() == nil {
+			return ErrInvalidOptions
+		}
+		if nilValue(catalog) || !catalog.Contains(key) {
 			return ErrInvalidOptions
 		}
 	}

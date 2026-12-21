@@ -96,114 +96,183 @@ func NewActionHandler[T any](action func(context.Context, T) (ActionResult, erro
 	// Only the existing bounded publication primitive is used. This value is
 	// never built or activated and cannot run a command/query pipeline.
 	publisher := &Application{options: normalized}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		id := correlation.FromContext(r.Context())
-		if len(r.URL.RawQuery) > normalized.HTTP.MaxQueryBytes {
-			publisher.publish(w, r, http.StatusBadRequest, commands.InvalidBody(id))
-			return
-		}
-		body, status, err := httptransport.ReadBody(w, r, normalized.HTTP.MaxBodyBytes)
+	handler := actionHandler[T]{action: action, options: options, bind: bind, publisher: publisher}
+	return http.HandlerFunc(handler.serveHTTP), nil
+}
+
+type actionHandler[T any] struct {
+	action    func(context.Context, T) (ActionResult, error)
+	options   ActionOptions[T]
+	bind      func([]byte, T) (T, error)
+	publisher *Application
+}
+
+type actionExecution struct {
+	output   ActionResult
+	findings []validation.Result
+}
+
+func (h *actionHandler[T]) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	id := correlation.FromContext(r.Context())
+	body, ok := h.readBody(w, r, id)
+	if !ok {
+		return
+	}
+	var execution actionExecution
+	err := boundary.Call(r.Context(), func(ctx context.Context) error {
+		return h.execute(ctx, r, body, &execution)
+	})
+	result := execution.result(id, err)
+	if result.IsSuccess() && !nilValue(execution.output.Raw) {
+		execution.output.Raw.ServeHTTP(w, r)
+		return
+	}
+	h.publisher.publish(w, r, result.StatusCode(), result)
+}
+
+func (h *actionHandler[T]) readBody(w http.ResponseWriter, r *http.Request, id correlation.ID) ([]byte, bool) {
+	limits := h.publisher.options.HTTP
+	if len(r.URL.RawQuery) > limits.MaxQueryBytes {
+		h.publisher.publish(w, r, http.StatusBadRequest, commands.InvalidBody(id))
+		return nil, false
+	}
+	body, status, err := httptransport.ReadBody(w, r, limits.MaxBodyBytes)
+	if err != nil {
+		h.publisher.publish(w, r, status, commands.InvalidBody(id))
+		return nil, false
+	}
+	return body, true
+}
+
+func (h *actionHandler[T]) execute(ctx context.Context, r *http.Request, body []byte, execution *actionExecution) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	input, err := h.bindInput(r, body)
+	if err != nil {
+		return err
+	}
+	execution.findings, err = h.validateInput(ctx, r, input)
+	if err != nil {
+		return err
+	}
+	if len(execution.findings) != 0 || strings.HasSuffix(strings.ToLower(r.URL.Path), "/validate") {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return h.invoke(ctx, r, input, execution)
+}
+
+func (h *actionHandler[T]) bindInput(r *http.Request, body []byte) (T, error) {
+	var request T
+	if h.options.FromRequest != nil {
+		var err error
+		request, err = h.options.FromRequest(r)
 		if err != nil {
-			publisher.publish(w, r, status, commands.InvalidBody(id))
-			return
+			return request, err
 		}
-		var output ActionResult
-		var findings []validation.Result
-		err = boundary.Call(r.Context(), func(ctx context.Context) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			var request T
-			if options.FromRequest != nil {
-				var err error
-				request, err = options.FromRequest(r)
-				if err != nil {
-					return err
-				}
-			}
-			input, err := bind(body, request)
-			if err != nil {
-				return &commands.DecodeError{Cause: err}
-			}
-			if options.Validate != nil {
-				found, validateErr := options.Validate(ctx, input)
-				// Normalize before returning an infrastructure error so the
-				// configured severity policy still classifies the partial findings.
-				var severityErr error
-				findings, severityErr = actionFindings(found, options.TreatWarningsAsErrors, r)
-				if validateErr != nil {
-					if severityErr != nil {
-						return errors.Join(validateErr, severityErr)
-					}
-					return validateErr
-				}
-				if severityErr != nil {
-					return severityErr
-				}
-			}
-			if len(findings) != 0 || strings.HasSuffix(strings.ToLower(r.URL.Path), "/validate") {
-				return nil
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			output, err = action(ctx, input)
-			extra, severityErr := actionFindings(output.ValidationResults, options.TreatWarningsAsErrors, r)
-			if severityErr != nil {
-				// Fail closed: neither the response nor a private Raw handler is published.
-				output = ActionResult{}
-				return errors.Join(err, severityErr)
-			}
-			findings = append(findings, extra...)
-			if err == nil && output.Raw != nil && !nilValue(output.Response) {
-				return ErrInvalidOptions
-			}
-			return err
-		})
-		result := commands.NewResult(commands.Details{CorrelationID: id, Authorized: true, ValidationResults: findings}, serialization.Some(output.Response))
-		if err != nil {
-			failure := commands.FromError[commands.NoResponse](id, err)
-			// An error with no classified findings is still a failure. Never
-			// publish its response or invoke Raw merely because classification
-			// produced a successful-looking fragment.
-			if failure.IsSuccess() {
-				failure = commands.NewResult(commands.Details{
-					CorrelationID: id, Authorized: true,
-					ExceptionMessages: []string{boundary.InternalErrorMessage},
-				}, serialization.Optional[commands.NoResponse]{})
-			}
-			result = commands.Merge(result, failure)
-		}
-		if result.IsSuccess() && !nilValue(output.Raw) {
-			output.Raw.ServeHTTP(w, r)
-			return
-		}
-		publisher.publish(w, r, result.StatusCode(), result)
-	}), nil
+	}
+	input, err := h.bind(body, request)
+	if err != nil {
+		return input, &commands.DecodeError{Cause: err}
+	}
+	return input, nil
+}
+
+func (h *actionHandler[T]) validateInput(ctx context.Context, r *http.Request, input T) ([]validation.Result, error) {
+	if h.options.Validate == nil {
+		return nil, nil
+	}
+	found, validateErr := h.options.Validate(ctx, input)
+	// Normalize before returning an infrastructure error so the
+	// configured severity policy still classifies the partial findings.
+	findings, severityErr := actionFindings(found, h.options.TreatWarningsAsErrors, r)
+	if validateErr == nil {
+		return findings, severityErr
+	}
+	if severityErr != nil {
+		return findings, errors.Join(validateErr, severityErr)
+	}
+	return findings, validateErr
+}
+
+func (h *actionHandler[T]) invoke(ctx context.Context, r *http.Request, input T, execution *actionExecution) error {
+	var err error
+	execution.output, err = h.action(ctx, input)
+	extra, severityErr := actionFindings(execution.output.ValidationResults, h.options.TreatWarningsAsErrors, r)
+	if severityErr != nil {
+		// Fail closed: neither the response nor a private Raw handler is published.
+		execution.output = ActionResult{}
+		return errors.Join(err, severityErr)
+	}
+	execution.findings = append(execution.findings, extra...)
+	if err == nil && conflictingActionOutput(execution.output) {
+		return ErrInvalidOptions
+	}
+	return err
+}
+
+func conflictingActionOutput(output ActionResult) bool {
+	return output.Raw != nil && !nilValue(output.Response)
+}
+
+func (e actionExecution) result(id correlation.ID, err error) commands.Result[any] {
+	result := commands.NewResult(commands.Details{CorrelationID: id, Authorized: true, ValidationResults: e.findings}, serialization.Some(e.output.Response))
+	if err == nil {
+		return result
+	}
+	failure := commands.FromError[commands.NoResponse](id, err)
+	// An error with no classified findings is still a failure. Never
+	// publish its response or invoke Raw merely because classification
+	// produced a successful-looking fragment.
+	if failure.IsSuccess() {
+		failure = commands.NewResult(commands.Details{
+			CorrelationID: id, Authorized: true,
+			ExceptionMessages: []string{boundary.InternalErrorMessage},
+		}, serialization.Optional[commands.NoResponse]{})
+	}
+	return commands.Merge(result, failure)
 }
 
 func actionFindings(findings []validation.Result, warnings bool, r *http.Request) ([]validation.Result, error) {
 	// Validate the whole set before filtering: an unsupported severity must never
 	// be silently dropped by a policy that would not have retained it.
-	for _, finding := range findings {
-		if finding.Severity < validation.Unknown || finding.Severity > validation.Error {
-			return nil, &validation.InvocationError{Cause: validation.ErrInvalidSeverity}
-		}
+	if err := validateActionSeverities(findings); err != nil {
+		return nil, err
 	}
-	ignore := headerValues(r.Header, "X-Ignore-Warnings")
-	if len(ignore) == 1 && strings.EqualFold(strings.TrimSpace(ignore[0]), "true") {
+	if ignoreActionWarnings(r) {
 		warnings = false
 	}
 	var retained []validation.Result
 	for _, finding := range findings {
-		if finding.Severity == validation.Error || warnings && finding.Severity >= validation.Warning {
+		if actionSeverityBlocks(finding.Severity, warnings) {
 			retained = append(retained, finding.Clone())
 		}
 	}
 	return retained, nil
+}
+
+func validateActionSeverities(findings []validation.Result) error {
+	for _, finding := range findings {
+		if finding.Severity < validation.Unknown || finding.Severity > validation.Error {
+			return &validation.InvocationError{Cause: validation.ErrInvalidSeverity}
+		}
+	}
+	return nil
+}
+
+func ignoreActionWarnings(r *http.Request) bool {
+	ignore := headerValues(r.Header, "X-Ignore-Warnings")
+	return len(ignore) == 1 && strings.EqualFold(strings.TrimSpace(ignore[0]), "true")
+}
+
+func actionSeverityBlocks(severity validation.Severity, warnings bool) bool {
+	return severity == validation.Error || warnings && severity >= validation.Warning
 }

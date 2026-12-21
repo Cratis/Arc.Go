@@ -38,7 +38,13 @@ func openWireWS(t *testing.T, server *httptest.Server, path string, headers http
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	r, err := http.NewRequest("GET", server.URL+path, nil)
+	reader, response := requireWireWSUpgradeHeaders(t, conn, server.URL+path, headers)
+	return &wireWSClient{conn, reader}, response
+}
+
+func requireWireWSUpgradeHeaders(t *testing.T, conn net.Conn, endpoint string, headers http.Header) (*bufio.Reader, *http.Response) {
+	t.Helper()
+	r, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,10 +64,13 @@ func openWireWS(t *testing.T, server *httptest.Server, path string, headers http
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode == 101 && (response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" || response.Header.Get("Sec-WebSocket-Extensions") != "") {
-		t.Fatal(response.Header)
+	if response.StatusCode == 101 {
+		switch {
+		case response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", response.Header.Get("Sec-WebSocket-Extensions") != "":
+			t.Fatal(response.Header)
+		}
 	}
-	return &wireWSClient{conn, reader}, response
+	return reader, response
 }
 
 func (c *wireWSClient) frame(t *testing.T, opcode byte, fin bool, body []byte) {
@@ -100,50 +109,12 @@ func (c *wireWSClient) read(t *testing.T) (map[string]any, error) {
 	t.Helper()
 	var message []byte
 	for {
-		var head [2]byte
-		if _, err := io.ReadFull(c.reader, head[:]); err != nil {
+		flags, body, err := c.readWireWSDataFrame(t)
+		if err != nil {
 			return nil, err
 		}
-		if head[0]&0x70 != 0 || head[1]&0x80 != 0 {
-			t.Fatal("compression/masking on server frame", head)
-		}
-		length := uint64(head[1] & 0x7f)
-		if length == 126 {
-			var b [2]byte
-			if _, err := io.ReadFull(c.reader, b[:]); err != nil {
-				return nil, err
-			}
-			length = uint64(binary.BigEndian.Uint16(b[:]))
-		}
-		if length == 127 {
-			var b [8]byte
-			if _, err := io.ReadFull(c.reader, b[:]); err != nil {
-				return nil, err
-			}
-			length = binary.BigEndian.Uint64(b[:])
-		}
-		if length > 1<<20 {
-			t.Fatal("unbounded test input", length)
-		}
-		body := make([]byte, int(length))
-		if _, err := io.ReadFull(c.reader, body); err != nil {
-			return nil, err
-		}
-		switch head[0] & 15 {
-		case 8:
-			c.frame(t, 8, true, body)
-			return nil, io.EOF
-		case 9:
-			c.frame(t, 10, true, body)
-			continue
-		case 10:
-			continue
-		case 0, 1:
-			message = append(message, body...)
-		default:
-			return nil, fmt.Errorf("unexpected server opcode %d", head[0]&15)
-		}
-		if head[0]&0x80 != 0 {
+		message = append(message, body...)
+		if flags&0x80 != 0 {
 			break
 		}
 	}
@@ -153,6 +124,80 @@ func (c *wireWSClient) read(t *testing.T) (map[string]any, error) {
 	}
 	return result, nil
 }
+func (c *wireWSClient) readWireWSDataFrame(t *testing.T) (byte, []byte, error) {
+	t.Helper()
+	for {
+		flags, body, err := c.readWireWSFrame(t)
+		if err != nil {
+			return 0, nil, err
+		}
+		opcode := flags & 15
+		switch opcode {
+		case 0, 1:
+			return flags, body, nil
+		}
+		if err := c.handleWireWSControlFrame(t, opcode, body); err != nil {
+			return 0, nil, err
+		}
+	}
+}
+
+func (c *wireWSClient) handleWireWSControlFrame(t *testing.T, opcode byte, body []byte) error {
+	t.Helper()
+	switch opcode {
+	case 8:
+		c.frame(t, 8, true, body)
+		return io.EOF
+	case 9:
+		c.frame(t, 10, true, body)
+		return nil
+	case 10:
+		return nil
+	default:
+		return fmt.Errorf("unexpected server opcode %d", opcode)
+	}
+}
+
+func (c *wireWSClient) readWireWSFrame(t *testing.T) (byte, []byte, error) {
+	t.Helper()
+	var head [2]byte
+	if _, err := io.ReadFull(c.reader, head[:]); err != nil {
+		return 0, nil, err
+	}
+	if head[0]&0x70 != 0 || head[1]&0x80 != 0 {
+		t.Fatal("compression/masking on server frame", head)
+	}
+	length, err := readWireWSFrameLength(c.reader, head[1])
+	if err != nil {
+		return 0, nil, err
+	}
+	if length > 1<<20 {
+		t.Fatal("unbounded test input", length)
+	}
+	body := make([]byte, int(length))
+	if _, err := io.ReadFull(c.reader, body); err != nil {
+		return 0, nil, err
+	}
+	return head[0], body, nil
+}
+
+func readWireWSFrameLength(reader *bufio.Reader, flags byte) (uint64, error) {
+	var size [8]byte
+	var encoded []byte
+	switch length := uint64(flags & 0x7f); length {
+	case 126:
+		encoded = size[6:] // Right-align the 16-bit length in the zeroed buffer.
+	case 127:
+		encoded = size[:]
+	default:
+		return length, nil
+	}
+	if _, err := io.ReadFull(reader, encoded); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(size[:]), nil
+}
+
 func (c *wireWSClient) message(t *testing.T) map[string]any {
 	t.Helper()
 	message, err := c.read(t)

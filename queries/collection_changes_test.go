@@ -127,50 +127,65 @@ func FuzzCollectionChanges(f *testing.F) {
 		if err != nil {
 			return
 		}
-		encoded, err := changes.MarshalJSON()
-		if err != nil || !json.Valid(encoded) {
-			t.Fatalf("invalid change-set: %s, %v", encoded, err)
-		}
-		shape, err := compileCollection(reflect.TypeFor[[]changeItem](), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		previous, err := shape.freeze(old)
-		if err != nil {
-			t.Fatal(err)
-		}
-		current, err := shape.freeze(next)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// On the identity path, applying a computed delta reconstructs the keyed snapshot.
-		if old == nil {
-			return
-		}
-		items, _ := indexItems(previous, true)
-		for _, group := range []struct {
-			items  []any
-			remove bool
-		}{{changes.Removed, true}, {changes.Added, false}, {changes.Replaced, false}} {
-			for _, raw := range group.items {
-				var item changeItem
-				if err := json.Unmarshal(raw.(json.RawMessage), &item); err != nil {
-					t.Fatal(err)
-				}
-				key, err := identityKey(item.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if group.remove {
-					delete(items, key)
-				} else {
-					items[key] = raw.(json.RawMessage)
-				}
-			}
-		}
-		want, _ := indexItems(current, true)
-		if !reflect.DeepEqual(items, want) {
-			t.Fatalf("delta does not reconstruct identity snapshot")
-		}
+		assertValidChangeSetJSON(t, changes)
+		assertDeltaReconstructsCollection(t, changes, old, next)
 	})
+}
+
+func assertValidChangeSetJSON(t *testing.T, changes *ChangeSet) {
+	t.Helper()
+	encoded, err := changes.MarshalJSON()
+	if err != nil || !json.Valid(encoded) {
+		t.Fatalf("invalid change-set: %s, %v", encoded, err)
+	}
+}
+
+func assertDeltaReconstructsCollection(t *testing.T, changes *ChangeSet, old, next []changeItem) {
+	t.Helper()
+	shape, err := compileCollection(reflect.TypeFor[[]changeItem](), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := shape.freeze(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := shape.freeze(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On the identity path, applying a computed delta reconstructs the keyed snapshot.
+	if old == nil {
+		return
+	}
+	items, _ := indexItems(previous, true)
+	for _, group := range []struct {
+		items  []any
+		remove bool
+	}{{changes.Removed, true}, {changes.Added, false}, {changes.Replaced, false}} {
+		applyCollectionDeltaGroup(t, items, group.items, group.remove)
+	}
+	want, _ := indexItems(current, true)
+	if !reflect.DeepEqual(items, want) {
+		t.Fatalf("delta does not reconstruct identity snapshot")
+	}
+}
+
+func applyCollectionDeltaGroup(t *testing.T, items map[string]json.RawMessage, entries []any, remove bool) {
+	t.Helper()
+	for _, raw := range entries {
+		var item changeItem
+		if err := json.Unmarshal(raw.(json.RawMessage), &item); err != nil {
+			t.Fatal(err)
+		}
+		key, err := identityKey(item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if remove {
+			delete(items, key)
+		} else {
+			items[key] = raw.(json.RawMessage)
+		}
+	}
 }

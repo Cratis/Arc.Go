@@ -47,46 +47,48 @@ func (r *Registry) RegisterReadModel(m ModelRegistration) error {
 	if _, ok := r.models[m.typ]; ok {
 		return ErrDuplicate
 	}
+	model, err := r.inspectReadModel(m)
+	if err != nil {
+		return err
+	}
+	m.model = model
+	r.models[m.typ] = m
+	return nil
+}
+
+func (r *Registry) inspectReadModel(m ModelRegistration) (metadata.Model, error) {
 	// Reinspect defaults at the actual composition namespace; explicit options win.
 	base, err := metadata.InspectModel(m.typ, r.options.Namespace)
 	if err != nil {
-		return err
+		return metadata.Model{}, err
 	}
 	base.Kind = metadata.ReadModel
 	c := modelOptions{model: base, seen: map[string]bool{}}
 	for _, o := range m.options {
 		if err := o.applyModel(&c); err != nil {
-			return err
+			return metadata.Model{}, err
 		}
 	}
-	if err := c.model.Validate(); err != nil {
-		return err
-	}
-	m.model = c.model
-	r.models[m.typ] = m
-	return nil
+	return c.model, c.model.Validate()
 }
 
 // RegisterQuery installs a typed adapter. Constructors and callbacks are never run.
 func (r *Registry) RegisterQuery(q Registration) error {
-	if r == nil || q.invoke == nil || q.bind == nil {
+	if r == nil {
+		return ErrInvalidRegistration
+	}
+	if q.invoke == nil || q.bind == nil {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
 		return ErrFrozen
 	}
 	q.descriptor = copyDescriptor(q.descriptor)
-	if !q.descriptorSet {
-		model, err := metadata.InspectModel(q.modelType, r.options.Namespace)
-		if err != nil {
-			return err
-		}
-		q.descriptor.ReadModel = model.Type
+	if err := r.defaultQueryReadModel(&q); err != nil {
+		return err
 	}
-	for _, old := range r.registrations {
-		if old.modelType == q.modelType && old.descriptor.Name == q.descriptor.Name || old.descriptor.Identity() == q.descriptor.Identity() {
-			return &RegistrationError{q.descriptor.Identity(), ErrDuplicate}
-		}
+	if r.hasQueryConflict(q) {
+		return &RegistrationError{q.descriptor.Identity(), ErrDuplicate}
 	}
 	if err := r.validateDescriptor(q.descriptor); err != nil {
 		return err
@@ -94,6 +96,31 @@ func (r *Registry) RegisterQuery(q Registration) error {
 	r.registrations = append(r.registrations, q)
 	return nil
 }
+
+func (r *Registry) defaultQueryReadModel(q *Registration) error {
+	if q.descriptorSet {
+		return nil
+	}
+	model, err := metadata.InspectModel(q.modelType, r.options.Namespace)
+	if err != nil {
+		return err
+	}
+	q.descriptor.ReadModel = model.Type
+	return nil
+}
+
+func (r *Registry) hasQueryConflict(q Registration) bool {
+	for _, old := range r.registrations {
+		if old.modelType == q.modelType && old.descriptor.Name == q.descriptor.Name {
+			return true
+		}
+		if old.descriptor.Identity() == q.descriptor.Identity() {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Registry) validateDescriptor(d metadata.Query) error {
 	// The existing resolver remains the sole route-validation algorithm.
 	_, err := metadata.Resolve(metadata.Catalog{Version: metadata.Version, Queries: []metadata.Query{d}}, metadata.DefaultOptions())

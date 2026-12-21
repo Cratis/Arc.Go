@@ -16,11 +16,42 @@ import (
 
 func TestScopedPoliciesAreLazyAndAllRolesPrecedeFactories(t *testing.T) {
 	var registry authorization.Registry
-	calls := 0
-	var retained *execution.Scope
-	err := authorization.RegisterPolicy(&registry, "scoped", func(ctx context.Context, scope *execution.Scope) (authorization.PolicyFunc, error) {
-		calls++
-		retained = scope
+	factory := registerObservedScopedPolicy(t, &registry)
+	declaration := &metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "scoped"}, {Roles: []string{"Editor"}}}}
+	e := build(t, &registry, catalog(declaration), authorization.Options{})
+	if factory.calls != 0 {
+		t.Fatal("factory ran in Build")
+	}
+	for _, roles := range [][]string{nil, {"Editor"}} {
+		ctx := identity.WithPrincipal(t.Context(), identity.System(roles...))
+		p := prepareScopedPolicyTest(t, ctx, e)
+		scope := openScopedPolicyTestScope(t, ctx)
+		decision, err := p.EvaluateScoped(ctx, scope, "input")
+		if err != nil || decision.IsAllowed() != (len(roles) > 0) {
+			t.Fatalf("decision = %v, %v", decision, err)
+		}
+		if len(roles) == 0 && factory.calls != 0 {
+			t.Fatal("factory before role denial")
+		}
+		if len(roles) > 0 {
+			assertScopedPolicyFactoryLifetime(t, ctx, factory.calls, factory.retained)
+			assertScopedPolicyRequiresScope(t, ctx, p)
+		}
+		closeScopedPolicyTestScope(t, ctx, scope)
+	}
+}
+
+type scopedPolicyFactoryObservation struct {
+	calls    int
+	retained *execution.Scope
+}
+
+func registerObservedScopedPolicy(t *testing.T, registry *authorization.Registry) *scopedPolicyFactoryObservation {
+	t.Helper()
+	observed := &scopedPolicyFactoryObservation{}
+	err := authorization.RegisterPolicy(registry, "scoped", func(ctx context.Context, scope *execution.Scope) (authorization.PolicyFunc, error) {
+		observed.calls++
+		observed.retained = scope
 		if !errors.Is(scope.Close(ctx), execution.ErrScopeView) {
 			t.Error("owning policy scope")
 		}
@@ -34,39 +65,20 @@ func TestScopedPoliciesAreLazyAndAllRolesPrecedeFactories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	declaration := &metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "scoped"}, {Roles: []string{"Editor"}}}}
-	e := build(t, &registry, catalog(declaration), authorization.Options{})
-	if calls != 0 {
-		t.Fatal("factory ran in Build")
+	return observed
+}
+
+func assertScopedPolicyRequiresScope(t *testing.T, ctx context.Context, p authorization.Prepared) {
+	t.Helper()
+	if decision, err := p.Evaluate(ctx, nil); decision.IsAllowed() || !errors.Is(err, authorization.ErrScopeRequired) {
+		t.Fatal("direct scoped policy silently skipped", err)
 	}
-	for _, roles := range [][]string{nil, {"Editor"}} {
-		ctx := identity.WithPrincipal(t.Context(), identity.System(roles...))
-		p, err := e.Prepare(ctx, create)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scope, err := execution.OpenScope(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		decision, err := p.EvaluateScoped(ctx, scope, "input")
-		if err != nil || decision.IsAllowed() != (len(roles) > 0) {
-			t.Fatalf("decision = %v, %v", decision, err)
-		}
-		if len(roles) == 0 && calls != 0 {
-			t.Fatal("factory before role denial")
-		}
-		if len(roles) > 0 {
-			if calls != 1 || !errors.Is(retained.CheckContext(ctx), execution.ErrScopeExpired) {
-				t.Fatal("factory lifetime")
-			}
-			if decision, err := p.Evaluate(ctx, nil); decision.IsAllowed() || !errors.Is(err, authorization.ErrScopeRequired) {
-				t.Fatal("direct scoped policy silently skipped", err)
-			}
-		}
-		if err := scope.Close(ctx); err != nil {
-			t.Fatal(err)
-		}
+}
+
+func assertScopedPolicyFactoryLifetime(t *testing.T, ctx context.Context, calls int, retained *execution.Scope) {
+	t.Helper()
+	if calls != 1 || !errors.Is(retained.CheckContext(ctx), execution.ErrScopeExpired) {
+		t.Fatal("factory lifetime")
 	}
 }
 
@@ -90,32 +102,47 @@ func TestScopedPolicyNilPanicFailureAndGuestOptIn(t *testing.T) {
 			}
 			e := build(t, &registry, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "p"}}}), authorization.Options{})
 			ctx := t.Context()
-			p, err := e.Prepare(ctx, create)
-			if err != nil {
-				t.Fatal(err)
-			}
-			scope, err := execution.OpenScope(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			p := prepareScopedPolicyTest(t, ctx, e)
+			scope := openScopedPolicyTestScope(t, ctx)
 			d, err := p.EvaluateScoped(ctx, scope, nil)
 			if d.IsAllowed() || err == nil {
 				t.Fatal("failure allowed")
 			}
-			if tc.want != nil && !errors.Is(err, tc.want) {
-				t.Fatal(err)
-			}
-			if tc.want == nil {
-				var panicError *execution.PanicError
-				if !errors.As(err, &panicError) {
-					t.Fatal(err)
-				}
-			}
-			if err := scope.Close(ctx); err != nil {
-				t.Fatal(err)
-			}
+			assertScopedPolicyFailureCause(t, err, tc.want)
+			closeScopedPolicyTestScope(t, ctx, scope)
 		})
 	}
+}
+
+func assertScopedPolicyFailureCause(t *testing.T, err, want error) {
+	t.Helper()
+	if want != nil && !errors.Is(err, want) {
+		t.Fatal(err)
+	}
+	if want == nil {
+		var panicError *execution.PanicError
+		if !errors.As(err, &panicError) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func prepareScopedPolicyTest(t *testing.T, ctx context.Context, e *authorization.Evaluator) authorization.Prepared {
+	t.Helper()
+	p, err := e.Prepare(ctx, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func openScopedPolicyTestScope(t *testing.T, ctx context.Context) *execution.Scope {
+	t.Helper()
+	scope, err := execution.OpenScope(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scope
 }
 
 func TestEvaluatorCatalogCompatibilityChecksFrozenContent(t *testing.T) {
@@ -153,17 +180,16 @@ func TestScopedPoliciesRejectMismatchedScopeBeforeFactory(t *testing.T) {
 	}
 	e := build(t, &registry, catalog(&metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "p"}}}), authorization.Options{})
 	ctx := t.Context()
-	p, err := e.Prepare(ctx, create)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope, err := execution.OpenScope(identity.WithPrincipal(ctx, identity.Principal{}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := prepareScopedPolicyTest(t, ctx, e)
+	scope := openScopedPolicyTestScope(t, identity.WithPrincipal(ctx, identity.Principal{}))
 	if _, err := p.EvaluateScoped(ctx, scope, nil); !errors.Is(err, execution.ErrIdentityChanged) {
 		t.Fatal(err)
 	}
+	closeScopedPolicyTestScope(t, ctx, scope)
+}
+
+func closeScopedPolicyTestScope(t *testing.T, ctx context.Context, scope *execution.Scope) {
+	t.Helper()
 	if err := scope.Close(ctx); err != nil {
 		t.Fatal(err)
 	}

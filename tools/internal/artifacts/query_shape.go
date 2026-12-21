@@ -25,17 +25,7 @@ func classifyQueryShape(model, output types.Type) (queryShape, bool) {
 		shape.nullable = true
 		return shape, types.Identical(types.Unalias(ptr.Elem()), model)
 	}
-	switch t := output.(type) {
-	case *types.Slice:
-		shape.element = t.Elem()
-	case *types.Array:
-		shape.element = t.Elem()
-	case *types.Named:
-		if (namedType(t, runtimePath+"/queries", "Page") || namedType(t, runtimePath+"/queries", "ObservedCollection")) && t.TypeArgs().Len() == 1 {
-			shape.element = t.TypeArgs().At(0)
-			shape.paged = namedType(t, runtimePath+"/queries", "Page")
-		}
-	}
+	shape.element, shape.paged = queryOutputCollection(output)
 	if shape.element == nil {
 		return shape, false
 	}
@@ -45,6 +35,24 @@ func classifyQueryShape(model, output types.Type) (queryShape, bool) {
 		elem = types.Unalias(ptr.Elem())
 	}
 	return shape, types.Identical(elem, model)
+}
+
+func queryOutputCollection(output types.Type) (element types.Type, paged bool) {
+	if elem, ok := queryCollectionElement(output); ok {
+		return elem, false
+	}
+	named, ok := output.(*types.Named)
+	if !ok || named.TypeArgs().Len() != 1 {
+		return nil, false
+	}
+	switch {
+	case namedType(named, runtimePath+"/queries", "Page"):
+		return named.TypeArgs().At(0), true
+	case namedType(named, runtimePath+"/queries", "ObservedCollection"):
+		return named.TypeArgs().At(0), false
+	default:
+		return nil, false
+	}
 }
 
 func queryCandidate(model, output types.Type) bool {
@@ -61,25 +69,49 @@ func sourceEmission(output types.Type) (types.Type, bool, error) {
 	if ptr, ok := base.(*types.Pointer); ok {
 		pointer, base = true, types.Unalias(ptr.Elem())
 	}
-	named, ok := base.(*types.Named)
-	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != runtimePath+"/observable" {
+	named, recognized := asObservableDeclaration(base)
+	if !recognized {
 		return nil, false, nil
 	}
-	name := named.Obj().Name()
-	if name != "Source" && name != "CurrentSource" && name != "State" && name != "Subject" {
-		return nil, false, nil
-	}
-	if named.TypeArgs().Len() != 1 || pointer != (name == "State" || name == "Subject") {
+	if named.TypeArgs().Len() != 1 || pointer != observableDeclarationRequiresPointer(named.Obj().Name()) {
 		return nil, true, fmt.Errorf("unsupported observable declaration: use Source[O], CurrentSource[O], *State[O] or *Subject[O]")
 	}
 	emission := named.TypeArgs().At(0)
-	source := named.Obj().Pkg().Scope().Lookup("Source")
+	if err := validateObservableSourceAssignment(declared, emission, named.Obj().Pkg()); err != nil {
+		return nil, true, err
+	}
+	return emission, true, nil
+}
+
+func asObservableDeclaration(base types.Type) (*types.Named, bool) {
+	named, ok := base.(*types.Named)
+	if !ok {
+		return nil, false
+	}
+	pkg := named.Obj().Pkg()
+	if pkg == nil || pkg.Path() != runtimePath+"/observable" {
+		return nil, false
+	}
+	switch named.Obj().Name() {
+	case "Source", "CurrentSource", "State", "Subject":
+		return named, true
+	default:
+		return nil, false
+	}
+}
+
+func observableDeclarationRequiresPointer(name string) bool {
+	return name == "State" || name == "Subject"
+}
+
+func validateObservableSourceAssignment(declared, emission types.Type, pkg *types.Package) error {
+	source := pkg.Scope().Lookup("Source")
 	if source == nil {
-		return nil, true, fmt.Errorf("observable.Source is unavailable")
+		return fmt.Errorf("observable.Source is unavailable")
 	}
 	target, err := types.Instantiate(nil, source.Type(), []types.Type{emission}, true)
 	if err != nil || !types.AssignableTo(declared, target) {
-		return nil, true, fmt.Errorf("observable declaration is not assignable to Source[O]")
+		return fmt.Errorf("observable declaration is not assignable to Source[O]")
 	}
-	return emission, true, nil
+	return nil
 }

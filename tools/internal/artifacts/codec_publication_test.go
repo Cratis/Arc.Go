@@ -50,26 +50,37 @@ func TestTraversalCodecProductionCLIRefusesBeforeAnyPublication(t *testing.T) {
 					tidyConsumer(t, dir)
 				}
 			}
-			seed := outputInventory(t, dir)
-			adapter, proxy, manifest := false, false, false
-			for path := range seed {
-				adapter = adapter || filepath.Base(path) == Filename
-				proxy = proxy || strings.HasSuffix(path, ".ts")
-				manifest = manifest || filepath.Base(path) == ".arc-gen-manifest.json"
-			}
-			if !adapter || !proxy || !manifest {
-				t.Fatal("seed did not publish all owned output families")
-			}
+			assertCodecPublicationSeed(t, outputInventory(t, dir))
 			// Inventory the complete consumer after the intentional source edit,
 			// not just selected generated files. Refusal must create/delete nothing.
 			put(t, inputPath, codecCommandSource("type Opaque struct { Exported string }"+traversalCodecPanicMethod, "Opaque"))
-			before := outputInventory(t, dir)
-			for _, check := range []bool{false, true} {
-				if output, err := cli(check); err == nil || !bytes.Contains(output, []byte("opaque custom codec")) || !bytes.Contains(output, []byte("MarshalJSONWith")) {
-					t.Fatalf("generation/check=%v accepted opaque hook: %v\n%s", check, err, output)
-				}
-				assertOutputInventory(t, dir, before)
-			}
+			assertCodecPublicationRefuses(t, dir, cli)
 		})
+	}
+}
+
+func assertCodecPublicationSeed(t *testing.T, seed map[string]string) {
+	t.Helper()
+	adapter, proxy, manifest := false, false, false
+	for path := range seed {
+		adapter = adapter || filepath.Base(path) == Filename
+		proxy = proxy || strings.HasSuffix(path, ".ts")
+		manifest = manifest || filepath.Base(path) == ".arc-gen-manifest.json"
+	}
+	switch {
+	case !adapter, !proxy, !manifest:
+		t.Fatal("seed did not publish all owned output families")
+	}
+}
+
+func assertCodecPublicationRefuses(t *testing.T, dir string, cli func(bool) ([]byte, error)) {
+	t.Helper()
+	before := outputInventory(t, dir)
+	for _, check := range []bool{false, true} {
+		switch output, err := cli(check); {
+		case err == nil, !bytes.Contains(output, []byte("opaque custom codec")), !bytes.Contains(output, []byte("MarshalJSONWith")):
+			t.Fatalf("generation/check=%v accepted opaque hook: %v\n%s", check, err, output)
+		}
+		assertOutputInventory(t, dir, before)
 	}
 }

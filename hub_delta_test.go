@@ -5,6 +5,7 @@ package arc_test
 
 import (
 	"context"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
@@ -21,13 +22,19 @@ type HubDeltaItem struct {
 
 func assertHubCollection(t *testing.T, message map[string]any, mode string, first bool) {
 	t.Helper()
-	if message["type"] != "QueryResult" || message["queryId"] != "q" || message["revision"] != float64(1) {
+	switch {
+	case message["type"] != "QueryResult", message["queryId"] != "q", message["revision"] != float64(1):
 		t.Fatal(message)
 	}
 	payload := message["payload"].(map[string]any)
 	if payload["isSuccess"] != true {
 		t.Fatal(payload)
 	}
+	assertHubDeltaPayload(t, payload, mode, first)
+}
+
+func assertHubDeltaPayload(t *testing.T, payload map[string]any, mode string, first bool) {
+	t.Helper()
 	wantData := first || mode != "delta"
 	if _, present := payload["data"]; present != wantData {
 		t.Fatalf("data presence mode %s first %v: %v", mode, first, payload)
@@ -39,6 +46,11 @@ func assertHubCollection(t *testing.T, message map[string]any, mode string, firs
 	if !wantChanges {
 		return
 	}
+	assertHubDeltaChangeSet(t, payload, first)
+}
+
+func assertHubDeltaChangeSet(t *testing.T, payload map[string]any, first bool) {
+	t.Helper()
 	want := map[string]any{"added": []any{}, "replaced": []any{}, "removed": []any{}}
 	if first {
 		want["added"] = []any{map[string]any{"id": "a", "title": "old"}, map[string]any{"id": "b", "title": "gone"}}
@@ -70,31 +82,7 @@ func TestHubCollectionTransferModesOnBothRealTransports(t *testing.T) {
 				}
 				a, server := startSSEServer(t, b, false)
 				request := map[string]any{"queryName": a.Catalog().Queries[0].Identity(), "transferMode": mode}
-				var read func() map[string]any
-				var replace func()
-				if transport == "sse" {
-					client := openTestHub(t, server, nil)
-					client.control(t, "/subscribe", "q", 1, request, nil, 200)
-					read = func() map[string]any { return readSSEResult(t, client.reader) }
-					replace = func() {
-						client.control(t, "/unsubscribe", "q", 1, nil, nil, 200)
-						client.control(t, "/subscribe", "q", 2, request, nil, 200)
-					}
-				} else {
-					client, response := openWireWS(t, server, wsHub, nil)
-					if response.StatusCode != 101 {
-						t.Fatal(response.StatusCode)
-					}
-					if message := client.message(t); message["type"] != "Connected" {
-						t.Fatal(message)
-					}
-					client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": 1, "payload": request})
-					read = func() map[string]any { return client.message(t) }
-					replace = func() {
-						client.send(t, map[string]any{"type": "Unsubscribe", "queryId": "q", "revision": 1})
-						client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": 2, "payload": request})
-					}
-				}
+				read, replace := subscribeHubDelta(t, server, transport, request)
 				assertHubCollection(t, read(), mode, true)
 				if err := state.Publish(t.Context(), []HubDeltaItem{{ID: "a", Title: "changed"}, {ID: "c", Title: "new"}}); err != nil {
 					t.Fatal(err)
@@ -102,12 +90,45 @@ func TestHubCollectionTransferModesOnBothRealTransports(t *testing.T) {
 				assertHubCollection(t, read(), mode, false)
 				// Equal-revision unsubscribe plus replacement establishes a fresh baseline.
 				replace()
-				message := read()
-				payload := message["payload"].(map[string]any)
-				if message["revision"] != float64(2) || payload["data"] == nil || mode == "delta" && payload["changeSet"] != nil {
-					t.Fatal("replacement did not reset baseline", message)
-				}
+				assertHubDeltaReplacement(t, read(), mode)
 			})
 		}
+	}
+}
+
+func subscribeHubDelta(t *testing.T, server *httptest.Server, transport string, request map[string]any) (read func() map[string]any, replace func()) {
+	t.Helper()
+	if transport == "sse" {
+		client := openTestHub(t, server, nil)
+		client.control(t, "/subscribe", "q", 1, request, nil, 200)
+		read = func() map[string]any { return readSSEResult(t, client.reader) }
+		replace = func() {
+			client.control(t, "/unsubscribe", "q", 1, nil, nil, 200)
+			client.control(t, "/subscribe", "q", 2, request, nil, 200)
+		}
+	} else {
+		client, response := openWireWS(t, server, wsHub, nil)
+		if response.StatusCode != 101 {
+			t.Fatal(response.StatusCode)
+		}
+		if message := client.message(t); message["type"] != "Connected" {
+			t.Fatal(message)
+		}
+		client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": 1, "payload": request})
+		read = func() map[string]any { return client.message(t) }
+		replace = func() {
+			client.send(t, map[string]any{"type": "Unsubscribe", "queryId": "q", "revision": 1})
+			client.send(t, map[string]any{"type": "Subscribe", "queryId": "q", "revision": 2, "payload": request})
+		}
+	}
+	return read, replace
+}
+
+func assertHubDeltaReplacement(t *testing.T, message map[string]any, mode string) {
+	t.Helper()
+	payload := message["payload"].(map[string]any)
+	switch {
+	case message["revision"] != float64(2), payload["data"] == nil, mode == "delta" && payload["changeSet"] != nil:
+		t.Fatal("replacement did not reset baseline", message)
 	}
 }

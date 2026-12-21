@@ -31,6 +31,8 @@ type pipelineStore struct {
 func (s *pipelineStore) Close(context.Context) error { s.closes++; return s.closeErr }
 func (*pipelineStore) Read() row                     { return row{"a1", "Ada"} }
 
+type pipelineStoreResolver func(context.Context, *execution.Scope) (*pipelineStore, error)
+
 type pipelineFixture struct {
 	commands      commands.Pipeline
 	queries       queries.Pipeline
@@ -64,6 +66,51 @@ func newPipelineFixture(t *testing.T, mode string, closeErr error) *pipelineFixt
 	f := &pipelineFixture{store: &pipelineStore{closeErr: closeErr}}
 	commandOptions := commands.PipelineOptions{RequireTenant: true}
 	queryOptions := queries.PipelineOptions{RequireTenant: true}
+	resolve, keys := f.configurePipelineComposition(t, mode, &commandOptions, &queryOptions)
+	receipt := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+	commandOptions.Clock = func() time.Time { return receipt }
+	queryOptions.Clock = func() time.Time { return receipt.Add(time.Second) }
+	options := pipelineRegistrationOptions{
+		declaration: metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"Editor"}, Policy: "shared"}}},
+		resolve:     resolve,
+		keys:        keys,
+		receipt:     receipt,
+	}
+	var cr commands.Registry
+	var qr queries.Registry
+	registerNestedPipelineQuery(t, f, &qr, options)
+	registerNestedPipelineCommand(t, f, &cr, options)
+	catalog := cr.Catalog()
+	catalog.Queries = qr.Catalog().Queries
+	var ar authorization.Registry
+	pipelineMust(t, authorization.RegisterPolicy(&ar, "shared", func(ctx context.Context, scope *execution.Scope) (authorization.PolicyFunc, error) {
+		f.policyCalls++
+		if err := scope.CheckContext(ctx); err != nil {
+			return nil, err
+		}
+		return func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
+			if value.Tenant != tenancy.Default() || !value.Principal.HasRole("Editor") {
+				t.Error("policy lost operation security")
+			}
+			return authorization.Allow(), nil
+		}, nil
+	}, authorization.PolicyOptions{}))
+	evaluator, err := ar.Build(catalog, authorization.Options{})
+	pipelineMust(t, err)
+	commandOptions.Authorization, queryOptions.Authorization = evaluator, evaluator
+	f.queries, err = qr.Build(queryOptions)
+	pipelineMust(t, err)
+	f.commands, err = cr.Build(commandOptions)
+	pipelineMust(t, err)
+	switch {
+	case f.opens != 0, f.commandCalls != 0, f.queryCalls != 0, f.policyCalls != 0:
+		t.Fatal("Build activated application code")
+	}
+	return f
+}
+
+func (f *pipelineFixture) configurePipelineComposition(t *testing.T, mode string, commandOptions *commands.PipelineOptions, queryOptions *queries.PipelineOptions) (pipelineStoreResolver, []di.Key) {
+	t.Helper()
 	resolve := func(ctx context.Context, scope *execution.Scope) (*pipelineStore, error) {
 		return f.store, scope.CheckContext(ctx)
 	}
@@ -89,21 +136,23 @@ func newPipelineFixture(t *testing.T, mode string, closeErr error) *pipelineFixt
 	default:
 		t.Fatalf("unknown composition mode %q", mode)
 	}
-	receipt := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
-	commandOptions.Clock = func() time.Time { return receipt }
-	queryOptions.Clock = func() time.Time { return receipt.Add(time.Second) }
-	declaration := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Roles: []string{"Editor"}, Policy: "shared"}}}
-	var cr commands.Registry
-	var qr queries.Registry
-	pipelineMust(t, queries.Register[row](&qr, "Read", queries.Invoke(func(ctx context.Context, inv *queries.Invocation, _ queries.NoArguments) (row, error) {
+	return resolve, keys
+}
+
+type pipelineRegistrationOptions struct {
+	declaration metadata.Authorization
+	resolve     pipelineStoreResolver
+	keys        []di.Key
+	receipt     time.Time
+}
+
+func registerNestedPipelineQuery(t *testing.T, f *pipelineFixture, qr *queries.Registry, options pipelineRegistrationOptions) {
+	t.Helper()
+	pipelineMust(t, queries.Register[row](qr, "Read", queries.Invoke(func(ctx context.Context, inv *queries.Invocation, _ queries.NoArguments) (row, error) {
 		f.queryCalls++
 		f.retainedQuery = inv.Scope()
-		qc := inv.QueryContext()
-		cc, ok := commands.ContextFrom(ctx)
-		if !ok || qc.CorrelationID() != cc.CorrelationID() || !qc.Principal().Equal(cc.Principal()) || qc.Tenant() != cc.Tenant() || !qc.ReceivedAt().Equal(receipt.Add(time.Second)) || !cc.ReceivedAt().Equal(receipt) {
-			t.Error("nested query lost security, correlation, or distinct receipt metadata")
-		}
-		store, err := resolve(ctx, inv.Scope())
+		checkNestedQueryContext(t, ctx, inv, options.receipt)
+		store, err := options.resolve(ctx, inv.Scope())
 		if err != nil {
 			return row{}, err
 		}
@@ -111,11 +160,25 @@ func newPipelineFixture(t *testing.T, mode string, closeErr error) *pipelineFixt
 			t.Error("resource disposed before nested query")
 		}
 		return store.Read(), nil
-	}), queries.WithAuthorization[queries.NoArguments](declaration), queries.WithDependencies[queries.NoArguments](keys...)))
-	pipelineMust(t, commands.Register[pipelineCommand](&cr, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ pipelineCommand) (row, error) {
+	}), queries.WithAuthorization[queries.NoArguments](options.declaration), queries.WithDependencies[queries.NoArguments](options.keys...)))
+}
+
+func checkNestedQueryContext(t *testing.T, ctx context.Context, inv *queries.Invocation, receipt time.Time) {
+	t.Helper()
+	qc := inv.QueryContext()
+	cc, ok := commands.ContextFrom(ctx)
+	switch {
+	case !ok, qc.CorrelationID() != cc.CorrelationID(), !qc.Principal().Equal(cc.Principal()), qc.Tenant() != cc.Tenant(), !qc.ReceivedAt().Equal(receipt.Add(time.Second)), !cc.ReceivedAt().Equal(receipt):
+		t.Error("nested query lost security, correlation, or distinct receipt metadata")
+	}
+}
+
+func registerNestedPipelineCommand(t *testing.T, f *pipelineFixture, cr *commands.Registry, options pipelineRegistrationOptions) {
+	t.Helper()
+	pipelineMust(t, commands.Register[pipelineCommand](cr, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ pipelineCommand) (row, error) {
 		f.commandCalls++
 		f.retained = inv.Scope()
-		store, err := resolve(ctx, inv.Scope())
+		store, err := options.resolve(ctx, inv.Scope())
 		if err != nil {
 			return row{}, err
 		}
@@ -124,37 +187,12 @@ func newPipelineFixture(t *testing.T, mode string, closeErr error) *pipelineFixt
 			return row{}, err
 		}
 		value, present := query.Data()
-		if !query.IsSuccess() || !present || value != store.Read() || store.closes != 0 || query.Details().CorrelationID != inv.CommandContext().CorrelationID() {
+		switch {
+		case !query.IsSuccess(), !present, value != store.Read(), store.closes != 0, query.Details().CorrelationID != inv.CommandContext().CorrelationID():
 			t.Fatalf("nested query = %#v, %v", query.Details(), value)
 		}
 		return value.(row), nil
-	}), commands.WithAuthorization[pipelineCommand](declaration), commands.WithHandlingDependencies[pipelineCommand](keys...)))
-	catalog := cr.Catalog()
-	catalog.Queries = qr.Catalog().Queries
-	var ar authorization.Registry
-	pipelineMust(t, authorization.RegisterPolicy(&ar, "shared", func(ctx context.Context, scope *execution.Scope) (authorization.PolicyFunc, error) {
-		f.policyCalls++
-		if err := scope.CheckContext(ctx); err != nil {
-			return nil, err
-		}
-		return func(_ context.Context, value authorization.Context) (authorization.Decision, error) {
-			if value.Tenant != tenancy.Default() || !value.Principal.HasRole("Editor") {
-				t.Error("policy lost operation security")
-			}
-			return authorization.Allow(), nil
-		}, nil
-	}, authorization.PolicyOptions{}))
-	evaluator, err := ar.Build(catalog, authorization.Options{})
-	pipelineMust(t, err)
-	commandOptions.Authorization, queryOptions.Authorization = evaluator, evaluator
-	f.queries, err = qr.Build(queryOptions)
-	pipelineMust(t, err)
-	f.commands, err = cr.Build(commandOptions)
-	pipelineMust(t, err)
-	if f.opens != 0 || f.commandCalls != 0 || f.queryCalls != 0 || f.policyCalls != 0 {
-		t.Fatal("Build activated application code")
-	}
-	return f
+	}), commands.WithAuthorization[pipelineCommand](options.declaration), commands.WithHandlingDependencies[pipelineCommand](options.keys...)))
 }
 
 func TestCommandQuerySharedScopeCompositionEquivalence(t *testing.T) {
@@ -165,17 +203,7 @@ func TestCommandQuerySharedScopeCompositionEquivalence(t *testing.T) {
 			ctx := pipelineContext(t)
 			result, err := f.commands.Execute(ctx, pipelineCommand{})
 			pipelineMust(t, err)
-			value, present := result.Response()
-			if !result.IsSuccess() || !present || value != (row{"a1", "Ada"}) || result.Details().CorrelationID != correlation.FromContext(ctx) || f.commandCalls != 1 || f.queryCalls != 1 || f.policyCalls < 2 {
-				t.Fatalf("result = %#v, response = %v; calls = %d/%d/%d", result.Details(), value, f.commandCalls, f.queryCalls, f.policyCalls)
-			}
-			wantCloses := 1
-			if mode == "manual" {
-				wantCloses = 0
-			}
-			if f.store.closes != wantCloses || (mode != "manual" && f.opens != 1) {
-				t.Fatalf("opens/closes = %d/%d", f.opens, f.store.closes)
-			}
+			checkSharedPipelineResult(t, ctx, f, result, mode)
 			if !errors.Is(f.retained.CheckContext(ctx), execution.ErrScopeExpired) || !errors.Is(f.retainedQuery.CheckContext(ctx), execution.ErrScopeExpired) {
 				t.Fatal("pipeline callback scopes survived their stages")
 			}
@@ -186,6 +214,23 @@ func TestCommandQuerySharedScopeCompositionEquivalence(t *testing.T) {
 				t.Fatalf("composition changed wire envelope: %s != %s", body, reference)
 			}
 		})
+	}
+}
+
+func checkSharedPipelineResult(t *testing.T, ctx context.Context, f *pipelineFixture, result commands.Result[any], mode string) {
+	t.Helper()
+	value, present := result.Response()
+	switch {
+	case !result.IsSuccess(), !present, value != (row{"a1", "Ada"}), result.Details().CorrelationID != correlation.FromContext(ctx), f.commandCalls != 1, f.queryCalls != 1, f.policyCalls < 2:
+		t.Fatalf("result = %#v, response = %v; calls = %d/%d/%d", result.Details(), value, f.commandCalls, f.queryCalls, f.policyCalls)
+	}
+	wantCloses := 1
+	if mode == "manual" {
+		wantCloses = 0
+	}
+	switch {
+	case f.store.closes != wantCloses, mode != "manual" && f.opens != 1:
+		t.Fatalf("opens/closes = %d/%d", f.opens, f.store.closes)
 	}
 }
 

@@ -23,9 +23,7 @@ func resolver(t *testing.T, options tenancy.Options) tenancy.Resolver {
 }
 func TestSelectorDefaultsAndInputs(t *testing.T) {
 	defaults := tenancy.DefaultOptions()
-	if defaults.Header != "x-cratis-tenant-id" || defaults.QueryParameter != "tenantId" || defaults.ClaimType != "tenant_id" || defaults.FixedID.String() != "development" {
-		t.Fatal(defaults)
-	}
+	requireResolverDefaults(t, defaults)
 	request := httptest.NewRequest("GET", "/?tenantId=query", nil)
 	request.Header.Set(defaults.Header, "header")
 	ctx := identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{AuthenticationType: "trusted", Claims: []identity.Claim{{Type: "tenant_id", Value: "claim"}, {Type: "tenant_id", Value: "ignored"}}}))
@@ -49,6 +47,22 @@ func TestSelectorDefaultsAndInputs(t *testing.T) {
 	if got, err := resolver(t, tenancy.Options{}).Resolve(t.Context(), absent); err != nil || got.IsSet() {
 		t.Fatal(got, err)
 	}
+	requireResolverSelectionRejections(t, request, defaults)
+}
+
+func requireResolverDefaults(t *testing.T, defaults tenancy.Options) {
+	t.Helper()
+	switch {
+	case defaults.Header != "x-cratis-tenant-id",
+		defaults.QueryParameter != "tenantId",
+		defaults.ClaimType != "tenant_id",
+		defaults.FixedID.String() != "development":
+		t.Fatal(defaults)
+	}
+}
+
+func requireResolverSelectionRejections(t *testing.T, request *http.Request, defaults tenancy.Options) {
+	t.Helper()
 	request.Header.Add(defaults.Header, "other")
 	if _, err := resolver(t, tenancy.Options{}).Resolve(t.Context(), request); !errors.Is(err, tenancy.ErrAmbiguousSelection) {
 		t.Fatal(err)
@@ -90,10 +104,16 @@ func TestSubdomainHostMatrix(t *testing.T) {
 		request.Header.Set("x-cratis-tenant-id", "fallback")
 		request.Header.Set("X-Forwarded-Host", "evil.example.com")
 		got, err := r.Resolve(t.Context(), request)
-		if !errors.Is(err, tc.err) || (err == nil && got.String() != tc.want) {
+		switch {
+		case !errors.Is(err, tc.err), err == nil && got.String() != tc.want:
 			t.Errorf("host %q = %v,%v want=%q,%v", tc.host, got, err, tc.want, tc.err)
 		}
 	}
+	checkResolverInvalidBaseDomains(t)
+}
+
+func checkResolverInvalidBaseDomains(t *testing.T) {
+	t.Helper()
 	for _, base := range []string{"", "localhost", "127.0.0.1", "127.0.0.1.", "[::1]:80", "bad_.test", "a..test", "example.com:no"} {
 		if _, err := tenancy.NewResolver(tenancy.Options{Strategy: tenancy.Subdomain, BaseDomain: base}); !errors.Is(err, tenancy.ErrInvalidOptions) {
 			t.Errorf("base %q err=%v", base, err)
@@ -105,11 +125,7 @@ func TestSubdomainHostMatrix(t *testing.T) {
 }
 
 func TestInvalidOptionsAndMembershipSeparation(t *testing.T) {
-	for _, options := range []tenancy.Options{{Strategy: 99}, {Header: "bad header"}, {Header: "x:tenant"}, {QueryParameter: " "}, {ClaimType: "tenant\n"}} {
-		if _, err := tenancy.NewResolver(options); !errors.Is(err, tenancy.ErrInvalidOptions) {
-			t.Fatal(options, err)
-		}
-	}
+	requireResolverInvalidOptions(t)
 	if !errors.Is(tenancy.Require(tenancy.ID{}), tenancy.ErrNotSet) || tenancy.Require(tenancy.Default()) != nil {
 		t.Fatal("tenant requirement")
 	}
@@ -120,8 +136,18 @@ func TestInvalidOptionsAndMembershipSeparation(t *testing.T) {
 		t.Fatal("selection authorized membership", err)
 	}
 	allowed, err := membership.Authorize(t.Context(), identity.System(), tenant)
-	if err != nil || allowed || calls != 1 {
+	switch {
+	case err != nil, allowed, calls != 1:
 		t.Fatal("membership ignored", err)
+	}
+}
+
+func requireResolverInvalidOptions(t *testing.T) {
+	t.Helper()
+	for _, options := range []tenancy.Options{{Strategy: 99}, {Header: "bad header"}, {Header: "x:tenant"}, {QueryParameter: " "}, {ClaimType: "tenant\n"}} {
+		if _, err := tenancy.NewResolver(options); !errors.Is(err, tenancy.ErrInvalidOptions) {
+			t.Fatal(options, err)
+		}
 	}
 }
 
@@ -137,18 +163,23 @@ func FuzzResolveHost(f *testing.F) {
 		request := &http.Request{Host: host}
 		tenant, err := r.Resolve(t.Context(), request)
 		if err == nil && tenant.IsSet() {
-			label := tenant.String()
-			if len(label) > 63 || strings.Contains(label, ".") {
-				t.Fatal("invalid selected label")
-			}
-			for _, c := range label {
-				if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' {
-					continue
-				}
-				t.Fatal("invalid selected label")
-			}
+			requireResolverFuzzHostLabel(t, tenant.String())
 		}
 	})
+}
+
+func requireResolverFuzzHostLabel(t *testing.T, label string) {
+	t.Helper()
+	if len(label) > 63 || strings.Contains(label, ".") {
+		t.Fatal("invalid selected label")
+	}
+	for _, c := range label {
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+		default:
+			t.Fatal("invalid selected label")
+		}
+	}
 }
 
 func ExampleMembershipFunc() {

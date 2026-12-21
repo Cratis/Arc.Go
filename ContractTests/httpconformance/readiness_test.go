@@ -36,32 +36,37 @@ func expectedActivation() fixtureActivation {
 
 func validateActivation(got *fixtureActivation) error {
 	want := expectedActivation()
-	if got == nil || len(got.Performers) != 4 || len(got.Endpoints) != 8 {
+	switch {
+	case got == nil, len(got.Performers) != 4, len(got.Endpoints) != 8:
 		return fmt.Errorf("readiness requires exactly four Row performers and eight GET/QUERY endpoints")
 	}
-	for _, performer := range want.Performers {
-		count := 0
-		for _, actual := range got.Performers {
-			if actual == performer {
-				count++
-			}
-		}
-		if count != 1 {
-			return fmt.Errorf("missing, duplicate or wrong readiness performer %+v", performer)
-		}
+	if performer, missing := firstMissingReadinessMapping(got.Performers, want.Performers); missing {
+		return fmt.Errorf("missing, duplicate or wrong readiness performer %+v", performer)
 	}
-	for _, endpoint := range want.Endpoints {
-		count := 0
-		for _, actual := range got.Endpoints {
-			if actual == endpoint {
-				count++
-			}
-		}
-		if count != 1 {
-			return fmt.Errorf("missing, duplicate or wrong readiness endpoint %+v", endpoint)
-		}
+	if endpoint, missing := firstMissingReadinessMapping(got.Endpoints, want.Endpoints); missing {
+		return fmt.Errorf("missing, duplicate or wrong readiness endpoint %+v", endpoint)
 	}
 	return nil
+}
+
+func firstMissingReadinessMapping[T comparable](actual, expected []T) (T, bool) {
+	for _, want := range expected {
+		if countReadinessMapping(actual, want) != 1 {
+			return want, true
+		}
+	}
+	var none T
+	return none, false
+}
+
+func countReadinessMapping[T comparable](mappings []T, want T) int {
+	count := 0
+	for _, mapping := range mappings {
+		if mapping == want {
+			count++
+		}
+	}
+	return count
 }
 
 func TestActivationReadinessRejectsIncompleteDuplicateAndWrongMappings(t *testing.T) {
@@ -69,30 +74,28 @@ func TestActivationReadinessRejectsIncompleteDuplicateAndWrongMappings(t *testin
 	if err := validateActivation(&valid); err != nil {
 		t.Fatal(err)
 	}
-	for _, defect := range []string{"absent", "missing-performer", "missing-query", "duplicate-performer", "duplicate-endpoint", "wrong-path", "wrong-method", "wrong-name"} {
-		t.Run(defect, func(t *testing.T) {
+	for _, defect := range []struct {
+		name  string
+		alter func(*fixtureActivation)
+	}{
+		{"absent", nil},
+		{"missing-performer", func(got *fixtureActivation) { got.Performers = got.Performers[1:] }},
+		{"missing-query", func(got *fixtureActivation) { got.Endpoints = append(got.Endpoints[:1], got.Endpoints[2:]...) }},
+		{"duplicate-performer", func(got *fixtureActivation) { got.Performers[0] = got.Performers[1] }},
+		{"duplicate-endpoint", func(got *fixtureActivation) { got.Endpoints[0] = got.Endpoints[1] }},
+		{"wrong-path", func(got *fixtureActivation) { got.Endpoints[0].Path = "/api/wrong" }},
+		{"wrong-method", func(got *fixtureActivation) { got.Endpoints[1].Method = "GET" }},
+		{"wrong-name", func(got *fixtureActivation) { got.Endpoints[0].Name = "ExecuteWrong.Row.Plain" }},
+	} {
+		t.Run(defect.name, func(t *testing.T) {
 			got := fixtureActivation{slices.Clone(valid.Performers), slices.Clone(valid.Endpoints)}
-			switch defect {
-			case "absent":
+			if defect.alter == nil {
 				if validateActivation(nil) == nil {
 					t.Fatal("absent activation admitted")
 				}
 				return
-			case "missing-performer":
-				got.Performers = got.Performers[1:]
-			case "missing-query":
-				got.Endpoints = append(got.Endpoints[:1], got.Endpoints[2:]...)
-			case "duplicate-performer":
-				got.Performers[0] = got.Performers[1]
-			case "duplicate-endpoint":
-				got.Endpoints[0] = got.Endpoints[1]
-			case "wrong-path":
-				got.Endpoints[0].Path = "/api/wrong"
-			case "wrong-method":
-				got.Endpoints[1].Method = "GET"
-			case "wrong-name":
-				got.Endpoints[0].Name = "ExecuteWrong.Row.Plain"
 			}
+			defect.alter(&got)
 			if validateActivation(&got) == nil {
 				t.Fatal("invalid activation admitted")
 			}

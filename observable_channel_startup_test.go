@@ -28,53 +28,73 @@ func TestShutdownJoinsChannelFactoryCleanupRetainedAfterFailedStartup(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				source := observable.FromChannelFactory(func(context.Context) (<-chan builderModel, func(context.Context) error, error) {
-					cleanup := func(ctx context.Context) error {
-						cleanupCalls++
-						select {
-						case <-ready:
-							return nil
-						case <-ctx.Done():
-							return ctx.Err()
-						}
-					}
-					if invalidChannel {
-						return nil, cleanup, nil
-					}
-					return make(chan builderModel), cleanup, failure
-				})
+				source := channelStartupFailureSource(ready, &cleanupCalls, invalidChannel, failure)
 				registerAppObservation(t, builder, source)
-				app, err := builder.Build()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := app.Start(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				observation, _, err := app.Queries().(queries.ObservablePipeline).Open(context.Background(), "builderModel.Observe", queries.Request{})
-				want := failure
-				if invalidChannel {
-					want = observable.ErrInvalidOptions
-				}
-				if observation != nil || !errors.Is(err, want) || !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("admission = %v, %v", observation, err)
-				}
+				app := startChannelStartupApplication(t, builder)
+				assertChannelStartupFailure(t, app, invalidChannel, failure)
 				if holder.closes != 0 || cleanupCalls != 1 {
 					t.Fatal("resources disposed before producer join", holder.closes, cleanupCalls)
 				}
 				// Failed Open returns nil, but pipeline/application retain the
 				// cleanup handle and admission lease until the actual later join.
 				close(ready)
-				if err := app.Shutdown(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				if err := app.Shutdown(context.Background()); err != nil {
-					t.Fatal(err)
-				}
+				shutdownChannelStartupAppTwice(t, app)
 				if holder.closes != 1 || cleanupCalls != 2 {
 					t.Fatal("cleanup lost or repeated", holder.closes, cleanupCalls)
 				}
 			})
 		})
+	}
+}
+
+func channelStartupFailureSource(ready <-chan struct{}, cleanupCalls *int, invalidChannel bool, failure error) observable.Source[builderModel] {
+	return observable.FromChannelFactory(func(context.Context) (<-chan builderModel, func(context.Context) error, error) {
+		cleanup := func(ctx context.Context) error {
+			(*cleanupCalls)++
+			select {
+			case <-ready:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if invalidChannel {
+			return nil, cleanup, nil
+		}
+		return make(chan builderModel), cleanup, failure
+	})
+}
+
+func startChannelStartupApplication(t *testing.T, builder *arc.Builder) *arc.Application {
+	t.Helper()
+	app, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func assertChannelStartupFailure(t *testing.T, app *arc.Application, invalidChannel bool, failure error) {
+	t.Helper()
+	observation, _, err := app.Queries().(queries.ObservablePipeline).Open(context.Background(), "builderModel.Observe", queries.Request{})
+	want := failure
+	if invalidChannel {
+		want = observable.ErrInvalidOptions
+	}
+	switch {
+	case observation != nil, !errors.Is(err, want), !errors.Is(err, context.DeadlineExceeded):
+		t.Fatalf("admission = %v, %v", observation, err)
+	}
+}
+
+func shutdownChannelStartupAppTwice(t *testing.T, app *arc.Application) {
+	t.Helper()
+	for range 2 {
+		if err := app.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

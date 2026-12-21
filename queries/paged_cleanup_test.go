@@ -32,17 +32,31 @@ func TestSuccessfulPagedRendererThenFailedCloseRetractsCountAndData(t *testing.T
 	mustRegister(t, queries.Register[Item](&registry, "Paged", queries.Function(func(context.Context, queries.NoArguments) (pagedSelection, error) { return pagedSelection{}, nil }), public[queries.NoArguments]()))
 	pipeline := build(t, &registry, queries.PipelineOptions{OpenResources: func(context.Context) (execution.Resources, error) { return holder, nil }})
 	result, err := queries.Perform[[]Item](t.Context(), pipeline, "Item.Paged", queries.RequestFor(queries.NoArguments{}, queries.Parameters{Paging: queries.Paging{IsPaged: true, Page: 4, Size: 10}}))
-	if !errors.Is(err, failure) || !rendered || holder.closes != 1 || result.IsSuccess() {
+	switch {
+	case !errors.Is(err, failure), !rendered, holder.closes != 1, result.IsSuccess():
 		t.Fatalf("result %v err %v rendered %v closes %d", result.Details(), err, rendered, holder.closes)
 	}
-	if _, present := result.Data(); present || result.Details().Paging != (queries.PagingInfo{}) || result.Details().ChangeSet != nil {
+	assertPagedCleanupDetails(t, result)
+	assertPagedCleanupWire(t, result)
+}
+
+func assertPagedCleanupDetails(t *testing.T, result queries.Result[[]Item]) {
+	t.Helper()
+	switch _, present := result.Data(); {
+	case present, result.Details().Paging != (queries.PagingInfo{}), result.Details().ChangeSet != nil:
 		t.Fatal("cleanup failure leaked data/count/changes", result.Details())
 	}
+}
+
+func assertPagedCleanupWire(t *testing.T, result queries.Result[[]Item]) {
+	t.Helper()
 	wire, err := result.MarshalJSON()
 	mustRegister(t, err)
 	var envelope map[string]json.RawMessage
 	mustRegister(t, json.Unmarshal(wire, &envelope))
-	if string(envelope["paging"]) != `{"page":0,"size":0,"totalItems":0,"totalPages":0}` || envelope["data"] != nil || envelope["changeSet"] != nil {
+	switch {
+	case string(envelope["paging"]) != `{"page":0,"size":0,"totalItems":0,"totalPages":0}`,
+		envelope["data"] != nil, envelope["changeSet"] != nil:
 		t.Fatalf("failure envelope %s", wire)
 	}
 }

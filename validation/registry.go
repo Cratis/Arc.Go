@@ -79,20 +79,18 @@ func RegisterScopedConcept[T any](r *Registry, factory Factory[Validator[T]], ke
 }
 
 func register[T any](r *Registry, validator Validator[T], factory Factory[Validator[T]], concept bool, keys []di.Key) error {
-	if r == nil || (factory == nil && isNil(validator)) {
+	if r == nil {
+		return ErrInvalidRegistration
+	}
+	if factory == nil && isNil(validator) {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
 		return ErrFrozen
 	}
-	for _, key := range keys {
-		if key.Type() == nil {
-			return ErrInvalidRegistration
-		}
-	}
-	t := reflect.TypeFor[T]()
-	if t.Kind() == reflect.Interface || t.Kind() == reflect.Func || t.Kind() == reflect.Chan || t.Kind() == reflect.UnsafePointer {
-		return fmt.Errorf("%w: unsupported model %s", ErrInvalidRegistration, t)
+	t, err := validatorModelType[T](keys)
+	if err != nil {
+		return err
 	}
 	if _, exists := r.entries[t]; exists {
 		return fmt.Errorf("%w: %s", ErrDuplicate, t)
@@ -100,7 +98,31 @@ func register[T any](r *Registry, validator Validator[T], factory Factory[Valida
 	if r.entries == nil {
 		r.entries = make(map[reflect.Type]graphRegistration)
 	}
-	r.entries[t] = graphRegistration{keys: append([]di.Key(nil), keys...), concept: concept, invoke: func(ctx context.Context, scope *execution.Scope, value any) (results []Result, err error) {
+	r.entries[t] = graphRegistration{
+		keys:    append([]di.Key(nil), keys...),
+		concept: concept,
+		invoke:  validatorInvoker(validator, factory),
+	}
+	r.order = append(r.order, t)
+	return nil
+}
+
+func validatorModelType[T any](keys []di.Key) (reflect.Type, error) {
+	for _, key := range keys {
+		if key.Type() == nil {
+			return nil, ErrInvalidRegistration
+		}
+	}
+	t := reflect.TypeFor[T]()
+	switch t.Kind() {
+	case reflect.Interface, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return nil, fmt.Errorf("%w: unsupported model %s", ErrInvalidRegistration, t)
+	}
+	return t, nil
+}
+
+func validatorInvoker[T any](validator Validator[T], factory Factory[Validator[T]]) func(context.Context, *execution.Scope, any) ([]Result, error) {
+	return func(ctx context.Context, scope *execution.Scope, value any) (results []Result, err error) {
 		if factory == nil {
 			return Invoke(ctx, validator, value.(T))
 		}
@@ -119,9 +141,7 @@ func register[T any](r *Registry, validator Validator[T], factory Factory[Valida
 			return factoryErr
 		})
 		return results, err
-	}}
-	r.order = append(r.order, t)
-	return nil
+	}
 }
 
 // Build validates statically visible tag shapes without constructing validators

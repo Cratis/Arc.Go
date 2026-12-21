@@ -28,7 +28,8 @@ func TestOperationTypedNestedPrecheckCannotBypassStickyOriginalBoundary(t *testi
 	})))
 	pipeline = build(t, &registry, commands.PipelineOptions{})
 	result, err := pipeline.Execute(t.Context(), operationOutcomeCommand{})
-	if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) || childCalls != 0 || len(probe.calls) != 0 {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, commands.ErrInvalidOperation), childCalls != 0, len(probe.calls) != 0:
 		t.Fatal(result.Details(), err, childCalls, probe.calls)
 	}
 }
@@ -53,7 +54,8 @@ func TestOperationRecoveryNestingUsesPerCallbackAttemptsAndContinues(t *testing.
 		return nil
 	}
 	result, err := pipeline.Execute(t.Context(), operationBatchCommand{operationBatch(t, namedOperation{"A"}, namedOperation{"B"})})
-	if !errors.Is(err, original) || errors.Is(err, commands.ErrInvalidOperation) || childCalls != 0 {
+	switch {
+	case !errors.Is(err, original), errors.Is(err, commands.ErrInvalidOperation), childCalls != 0:
 		t.Fatal(err, childCalls)
 	}
 	assertOperationCalls(t, probe, "execute:A", "execute:B", "compensate:B", "compensate:A")

@@ -39,18 +39,21 @@ func TestCallbackFailureSanitizesBeforeHostLogHandler(t *testing.T) {
 	if !errors.Is(err, failure) || !result.HasExceptions() {
 		t.Fatalf("command failure changed: result=%+v, error=%v", result, err)
 	}
+	assertCallbackFailureLog(t, h.records, failure)
+	assertCallbackHostLoggerUnchanged(t, logger, h, failure)
+}
+
+func assertCallbackFailureLog(t *testing.T, records []slog.Record, failure error) {
+	t.Helper()
 	found := false
-	for _, record := range h.records {
+	for _, record := range records {
 		if record.Message != "Command callback failed" {
 			continue
 		}
 		record.Attrs(func(attr slog.Attr) bool {
 			if attr.Key == "error" {
 				found = true
-				logged, ok := attr.Value.Any().(error)
-				if !ok || !errors.Is(logged, failure) || logged.Error() != `callback\r\nFORGED\t\x00\x1b\u0085\u2029` {
-					t.Fatalf("unsafe or unclassified logged error: %v", attr.Value)
-				}
+				assertLoggedCallbackError(t, attr.Value, failure)
 			}
 			return true
 		})
@@ -58,6 +61,19 @@ func TestCallbackFailureSanitizesBeforeHostLogHandler(t *testing.T) {
 	if !found {
 		t.Fatal("callback failure log missing error attribute")
 	}
+}
+
+func assertLoggedCallbackError(t *testing.T, value slog.Value, failure error) {
+	t.Helper()
+	logged, ok := value.Any().(error)
+	switch {
+	case !ok, !errors.Is(logged, failure), logged.Error() != `callback\r\nFORGED\t\x00\x1b\u0085\u2029`:
+		t.Fatalf("unsafe or unclassified logged error: %v", value)
+	}
+}
+
+func assertCallbackHostLoggerUnchanged(t *testing.T, logger *slog.Logger, h *callbackLogCapture, failure error) {
+	t.Helper()
 	// Building the pipeline must not replace or sanitize the borrowed host logger.
 	logger.ErrorContext(t.Context(), "host message", "error", failure)
 	h.records[len(h.records)-1].Attrs(func(attr slog.Attr) bool {

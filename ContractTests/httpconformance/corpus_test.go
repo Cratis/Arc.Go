@@ -58,22 +58,38 @@ func validateCorpus(cases []requestCase) error {
 	seen := map[string]bool{}
 	for _, c := range cases {
 		key := c.Group + "/" + c.Name
-		if seen[key] || c.Group == "" || c.Name == "" {
+		switch {
+		case seen[key], c.Group == "", c.Name == "":
 			return fmt.Errorf("duplicate or empty inventory entry: %s", key)
 		}
 		seen[key] = true
 		if c.Method != "GET" && c.Method != "QUERY" {
 			return fmt.Errorf("unsupported method %s", c.Method)
 		}
-		u, err := url.Parse(c.Path)
-		if err != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" || len(c.Path) < 5 || c.Path[:5] != "/api/" {
-			return fmt.Errorf("invalid corpus path %q", c.Path)
+		if err := validateCorpusPath(c.Path); err != nil {
+			return err
 		}
 		if groups[c.Group] == nil {
 			groups[c.Group] = map[string]bool{}
 		}
 		groups[c.Group][c.Method] = true
 	}
+	if err := validateCorpusGroups(groups); err != nil {
+		return err
+	}
+	return validateCorpusEntries(cases)
+}
+
+func validateCorpusPath(path string) error {
+	u, err := url.Parse(path)
+	switch {
+	case err != nil, u.IsAbs(), u.Host != "", u.Fragment != "", len(path) < 5, path[:5] != "/api/":
+		return fmt.Errorf("invalid corpus path %q", path)
+	}
+	return nil
+}
+
+func validateCorpusGroups(groups map[string]map[string]bool) error {
 	if len(groups) != groupCount {
 		return fmt.Errorf("partial group inventory: got %d, require %d", len(groups), groupCount)
 	}
@@ -82,6 +98,10 @@ func validateCorpus(cases []requestCase) error {
 			return fmt.Errorf("group %s requires GET and QUERY", name)
 		}
 	}
+	return nil
+}
+
+func validateCorpusEntries(cases []requestCase) error {
 	// Equal cardinality alone cannot admit substituted requests or groups.
 	for i, want := range corpus() {
 		if cases[i] != want {

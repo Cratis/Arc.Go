@@ -16,13 +16,8 @@ import (
 )
 
 func (a *Application) directWebSocket(w http.ResponseWriter, r *http.Request, name queries.FullyQualifiedQueryName, request queries.Request) {
-	if !a.hubOriginAllowed(r) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	p, ok := a.queries.(queries.ObservablePipeline)
+	p, ok := a.admitDirectWebSocket(w, r)
 	if !ok {
-		a.publish(w, r, http.StatusInternalServerError, queries.FromError[any](correlation.FromContext(r.Context()), queries.ErrObservableCapability))
 		return
 	}
 	c, err := a.newWebSocketHub(r)
@@ -48,26 +43,10 @@ func (a *Application) directWebSocket(w http.ResponseWriter, r *http.Request, na
 	o, admission, err := p.Open(c.ctx, name, request)
 	if o == nil {
 		close(readerDone)
-		status := admission.StatusCode()
-		if errors.Is(err, queries.ErrObservationCapacity) {
-			status = http.StatusTooManyRequests
-		}
-		if errors.Is(err, queries.ErrObservationsStopping) {
-			status = http.StatusServiceUnavailable
-		}
-		a.publish(w, r, status, admission)
+		a.publish(w, r, directWebSocketAdmissionStatus(admission, err), admission)
 		return
 	}
-	defer func() {
-		ctx, cancel, err := boundary.CleanupContext(c.ctx, a.options.Observable.CloseGrace)
-		if err == nil {
-			defer cancel()
-			err = o.Close(ctx)
-		}
-		if err != nil {
-			a.hostFailure(c.ctx, "observable WebSocket source cleanup failed", err)
-		}
-	}()
+	defer a.closeDirectWebSocketSource(c, o)
 	socket, err = websockettransport.Accept(w, r, a.options.HTTP.MaxBodyBytes)
 	if err != nil {
 		close(readerDone)
@@ -86,26 +65,47 @@ func (a *Application) directWebSocket(w http.ResponseWriter, r *http.Request, na
 		// subscription controls. Protocol failures close this connection alone.
 		_ = a.readWebSocket(c, socket, false)
 	}()
-	err = o.Run(c.ctx, queries.ObservationOptions{TransferMode: queries.Full, SkipEnumerableNull: true}, func(result queries.Result[any]) error {
-		body, encodeErr := encode(c.ctx, struct {
-			Type string              `json:"type"`
-			Data queries.Result[any] `json:"data"`
-		}{"Data", result})
-		if encodeErr != nil || int64(len(body)) > a.options.HTTP.MaxResponseBytes {
-			if encodeErr == nil {
-				encodeErr = streaming.ErrFrameCapacity
-			}
-			failure, _ := publicationFailure(result)
-			body, fallbackErr := encode(c.ctx, struct {
-				Type string `json:"type"`
-				Data any    `json:"data"`
-			}{"Data", failure})
-			if fallbackErr == nil && int64(len(body)) <= a.options.HTTP.MaxResponseBytes {
-				fallbackErr = c.writer.Deliver(c.ctx, body, nil)
-			}
-			return errors.Join(encodeErr, fallbackErr)
-		}
-		return c.writer.Deliver(c.ctx, body, nil)
+	a.runDirectWebSocketObservation(c, o, socket)
+}
+
+func (a *Application) admitDirectWebSocket(w http.ResponseWriter, r *http.Request) (queries.ObservablePipeline, bool) {
+	if !a.hubOriginAllowed(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return nil, false
+	}
+	p, ok := a.queries.(queries.ObservablePipeline)
+	if !ok {
+		a.publish(w, r, http.StatusInternalServerError, queries.FromError[any](correlation.FromContext(r.Context()), queries.ErrObservableCapability))
+		return nil, false
+	}
+	return p, true
+}
+
+func directWebSocketAdmissionStatus(admission queries.Result[any], err error) int {
+	status := admission.StatusCode()
+	if errors.Is(err, queries.ErrObservationCapacity) {
+		status = http.StatusTooManyRequests
+	}
+	if errors.Is(err, queries.ErrObservationsStopping) {
+		status = http.StatusServiceUnavailable
+	}
+	return status
+}
+
+func (a *Application) closeDirectWebSocketSource(c *hubConnection, o *queries.Observation) {
+	ctx, cancel, err := boundary.CleanupContext(c.ctx, a.options.Observable.CloseGrace)
+	if err == nil {
+		defer cancel()
+		err = o.Close(ctx)
+	}
+	if err != nil {
+		a.hostFailure(c.ctx, "observable WebSocket source cleanup failed", err)
+	}
+}
+
+func (a *Application) runDirectWebSocketObservation(c *hubConnection, o *queries.Observation, socket *websockettransport.Connection) {
+	err := o.Run(c.ctx, queries.ObservationOptions{TransferMode: queries.Full, SkipEnumerableNull: true}, func(result queries.Result[any]) error {
+		return a.deliverDirectWebSocketResult(c, result)
 	})
 	if err != nil && c.ctx.Err() == nil {
 		a.hostFailure(c.ctx, "observable WebSocket delivery failed", err)
@@ -127,4 +127,26 @@ func (a *Application) directWebSocket(w http.ResponseWriter, r *http.Request, na
 		a.hostFailure(c.ctx, "observable WebSocket close failed", cleanupErr)
 	}
 	c.cancel()
+}
+
+func (a *Application) deliverDirectWebSocketResult(c *hubConnection, result queries.Result[any]) error {
+	body, encodeErr := encode(c.ctx, struct {
+		Type string              `json:"type"`
+		Data queries.Result[any] `json:"data"`
+	}{"Data", result})
+	if encodeErr == nil && int64(len(body)) <= a.options.HTTP.MaxResponseBytes {
+		return c.writer.Deliver(c.ctx, body, nil)
+	}
+	if encodeErr == nil {
+		encodeErr = streaming.ErrFrameCapacity
+	}
+	failure, _ := publicationFailure(result)
+	body, fallbackErr := encode(c.ctx, struct {
+		Type string `json:"type"`
+		Data any    `json:"data"`
+	}{"Data", failure})
+	if fallbackErr == nil && int64(len(body)) <= a.options.HTTP.MaxResponseBytes {
+		fallbackErr = c.writer.Deliver(c.ctx, body, nil)
+	}
+	return errors.Join(encodeErr, fallbackErr)
 }

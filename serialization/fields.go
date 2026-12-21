@@ -15,7 +15,10 @@ import (
 // ordinary PascalCase names become camelCase. Explicit json tags take precedence.
 func CamelCase(name string) string {
 	runes := []rune(name)
-	if len(runes) == 0 || !unicode.IsUpper(runes[0]) || (len(runes) > 1 && unicode.IsUpper(runes[1])) {
+	if len(runes) == 0 || !unicode.IsUpper(runes[0]) {
+		return name
+	}
+	if len(runes) > 1 && unicode.IsUpper(runes[1]) {
 		return name
 	}
 	runes[0] = unicode.ToLower(runes[0])
@@ -60,29 +63,43 @@ func buildFields(t reflect.Type) ([]field, error) {
 			continue
 		}
 		seen[candidate.name] = true
-		best := candidate
-		count := 0
-		for _, other := range candidates {
-			if other.name != best.name {
-				continue
-			}
-			if len(other.index) < len(best.index) || len(other.index) == len(best.index) && other.tagged && !best.tagged {
-				best = other
-				count = 1
-			} else if len(other.index) == len(best.index) && other.tagged == best.tagged {
-				count++
-			}
-		}
-		if count > 1 {
-			if len(best.index) == 1 {
-				return nil, fmt.Errorf("ambiguous JSON members %q and %q", best.name, best.name)
-			}
-			// Equally dominant promoted fields cancel each other, like encoding/json.
+		best, count := dominantField(candidate, candidates)
+		if count <= 1 {
+			result = append(result, best)
 			continue
 		}
-		result = append(result, best)
+		if len(best.index) == 1 {
+			return nil, fmt.Errorf("ambiguous JSON members %q and %q", best.name, best.name)
+		}
+		// Equally dominant promoted fields cancel each other, like encoding/json.
 	}
 	return result, nil
+}
+
+func dominantField(best field, candidates []field) (field, int) {
+	count := 0
+	for _, other := range candidates {
+		if other.name != best.name {
+			continue
+		}
+		if takesPrecedence(other, best) {
+			best = other
+			count = 1
+		} else if len(other.index) == len(best.index) && other.tagged == best.tagged {
+			count++
+		}
+	}
+	return best, count
+}
+
+func takesPrecedence(other, best field) bool {
+	if len(other.index) < len(best.index) {
+		return true
+	}
+	if len(other.index) != len(best.index) {
+		return false
+	}
+	return other.tagged && !best.tagged
 }
 
 func collectFields(t reflect.Type, prefix []int, ancestors map[reflect.Type]bool, result *[]field) error {
@@ -92,63 +109,91 @@ func collectFields(t reflect.Type, prefix []int, ancestors map[reflect.Type]bool
 	ancestors[t] = true
 	defer delete(ancestors, t)
 	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		base := f.Type
-		if base.Kind() == reflect.Pointer {
-			base = base.Elem()
+		if err := collectField(t.Field(i), i, prefix, ancestors, result); err != nil {
+			return err
 		}
-		if !f.IsExported() && (!f.Anonymous || base.Kind() != reflect.Struct) {
-			continue
-		}
-		tag := strings.Split(f.Tag.Get("json"), ",")
-		if tag[0] == "-" {
-			continue
-		}
-		index := append(append([]int(nil), prefix...), i)
-		if f.Anonymous && tag[0] == "" && base.Kind() == reflect.Struct {
-			if err := collectFields(base, index, ancestors, result); err != nil {
-				return err
-			}
-			continue
-		}
-		name := tag[0]
-		if name == "" {
-			name = CamelCase(f.Name)
-		}
-		entry := field{index: index, name: name, tagged: tag[0] != ""}
-		for _, option := range tag[1:] {
-			switch option {
-			case "omitempty":
-				entry.omitEmpty = true
-			case "omitzero":
-				entry.omitZero = true
-			case "":
-			default:
-				return fmt.Errorf("unsupported JSON option %q", option)
-			}
-		}
-		*result = append(*result, entry)
 	}
 	return nil
 }
 
+func collectField(f reflect.StructField, i int, prefix []int, ancestors map[reflect.Type]bool, result *[]field) error {
+	base := f.Type
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if !f.IsExported() && !isEmbeddedStruct(f, base) {
+		return nil
+	}
+	tag := strings.Split(f.Tag.Get("json"), ",")
+	if tag[0] == "-" {
+		return nil
+	}
+	index := append(append([]int(nil), prefix...), i)
+	if promotesFields(f, tag, base) {
+		return collectFields(base, index, ancestors, result)
+	}
+	entry, err := taggedField(f, index, tag)
+	if err != nil {
+		return err
+	}
+	*result = append(*result, entry)
+	return nil
+}
+
+func isEmbeddedStruct(f reflect.StructField, base reflect.Type) bool {
+	return f.Anonymous && base.Kind() == reflect.Struct
+}
+
+func promotesFields(f reflect.StructField, tag []string, base reflect.Type) bool {
+	return f.Anonymous && tag[0] == "" && base.Kind() == reflect.Struct
+}
+
+func taggedField(f reflect.StructField, index []int, tag []string) (field, error) {
+	name := tag[0]
+	if name == "" {
+		name = CamelCase(f.Name)
+	}
+	entry := field{index: index, name: name, tagged: tag[0] != ""}
+	for _, option := range tag[1:] {
+		switch option {
+		case "omitempty":
+			entry.omitEmpty = true
+		case "omitzero":
+			entry.omitZero = true
+		case "":
+		default:
+			return field{}, fmt.Errorf("unsupported JSON option %q", option)
+		}
+	}
+	return entry, nil
+}
+
 func fieldValue(v reflect.Value, index []int, allocate bool) (reflect.Value, error) {
 	for _, i := range index {
-		if v.Kind() == reflect.Pointer {
-			if v.IsNil() {
-				if !allocate {
-					return reflect.Value{}, nil
-				}
-				if !v.CanSet() {
-					return reflect.Value{}, fmt.Errorf("cannot allocate unexported embedded pointer %s", v.Type())
-				}
-				v.Set(reflect.New(v.Type().Elem()))
-			}
-			v = v.Elem()
+		parent, stop, err := dereferenceField(v, allocate)
+		if stop {
+			return parent, err
 		}
-		v = v.Field(i)
+		v = parent.Field(i)
 	}
 	return v, nil
+}
+
+func dereferenceField(v reflect.Value, allocate bool) (reflect.Value, bool, error) {
+	if v.Kind() != reflect.Pointer {
+		return v, false, nil
+	}
+	if !v.IsNil() {
+		return v.Elem(), false, nil
+	}
+	if !allocate {
+		return reflect.Value{}, true, nil
+	}
+	if !v.CanSet() {
+		return reflect.Value{}, true, fmt.Errorf("cannot allocate unexported embedded pointer %s", v.Type())
+	}
+	v.Set(reflect.New(v.Type().Elem()))
+	return v.Elem(), false, nil
 }
 
 func nilValue(v reflect.Value) bool {

@@ -118,21 +118,7 @@ func TestReactorCommandsRunInTheRehearsalOfTheirEvent(t *testing.T) {
 		t.Fatal("the command in the rehearsal is accepted", response.Code, response.Body.String())
 	}
 
-	var confirmed []events.Appended
-	deadline := time.Now().Add(20 * time.Second)
-	for len(confirmed) != 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("the reactor's command appends in the rehearsal", len(confirmed))
-		}
-		time.Sleep(100 * time.Millisecond)
-		confirmed, err = staging.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
-		require(t, err)
-	}
-	var trial TrialConfirmed
-	require(t, json.Unmarshal(confirmed[1].Content, &trial))
-	if confirmed[1].Context.EventType.ID != "TrialConfirmed" || trial.Rehearsal != "Staging" || !rehearsals.Name(confirmed[1].Context.Rehearsal).Matches("Staging") || confirmed[1].Context.CausedBy.Subject != "[System]" {
-		t.Fatal("the reactor's command runs in the rehearsal of its event", confirmed[1].Context, trial)
-	}
+	assertReactorAppendedInStaging(t, ctx, staging)
 	inProduction, err := production.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
 	require(t, err)
 	if len(inProduction) != 0 {
@@ -190,77 +176,20 @@ func TestWorkInARehearsalAppendsToItsEventStore(t *testing.T) {
 		app.ServeHTTP(response, request)
 		return response
 	}
-	// names lists the booked names in the handle's event log, each followed by the rehearsal
-	// its event context carries, if any: "production" or "rehearsed@staging". The kernel
-	// reports the rehearsal's physical (lowercased) name, so it is compared lowercased.
-	names := func(handle *chronicle.EventStore) []string {
-		t.Helper()
-		appended, err := handle.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
-		require(t, err)
-		values := []string{}
-		for _, event := range appended {
-			var booked TrialBooked
-			require(t, json.Unmarshal(event.Content, &booked))
-			if event.Context.Rehearsal != "" {
-				booked.Name += "@" + strings.ToLower(string(event.Context.Rehearsal))
-			}
-			values = append(values, booked.Name)
-		}
-		return values
-	}
 	if response := book("production"); response.Code != 200 {
 		t.Fatal(response.Code, response.Body.String())
 	}
 	rehearsed := book("rehearsed", rehearsals.Header, "Staging")
 
-	// The audit trail stays in production.
-	trail, err := production.EventLog().ReadSource(ctx, events.SourceID(sdk.AnonymousEventSource), eventsequences.SourceFilter{})
-	require(t, err)
-	var accepted sdk.NonDefaultContextAccepted
-	if len(trail) != 1 || trail[0].Context.EventType.ID != "NonDefaultContextAccepted" || json.Unmarshal(trail[0].Content, &accepted) != nil ||
-		accepted.Rehearsal != "Staging" || accepted.Detail != "Development" {
-		t.Fatal(trail)
-	}
+	assertDevelopmentRehearsalAudit(t, ctx, production)
 
 	if rehearsed.Code != 200 {
 		t.Fatal("the command in the rehearsal is accepted", rehearsed.Code, rehearsed.Body.String())
 	}
 
-	// The rehearsal's event store is its own: production's log does not hold the rehearsed
-	// event, and the rehearsal's event carries the rehearsal in its context. A rehearsal may
-	// also read production's events (it sees production live), but never another rehearsal's.
-	rehearsedIn := func(handle *chronicle.EventStore) string {
-		t.Helper()
-		var rehearsed []string
-		for _, name := range names(handle) {
-			if name != "production" {
-				rehearsed = append(rehearsed, name)
-			}
-		}
-		return strings.Join(rehearsed, ",")
-	}
-	staging, err := production.Branches().ForRehearsal(ctx, "Staging")
-	require(t, err)
-	if got := strings.Join(names(production), ","); got != "production" {
-		t.Fatal("work in a rehearsal never lands in production", got)
-	}
-	if got := rehearsedIn(staging); got != "rehearsed@staging" {
-		t.Fatal("the rehearsal appends to its own event store", names(staging))
-	}
-	trial, err := production.Branches().ForRehearsal(ctx, branches.RehearsalName("Trial"))
-	require(t, err)
-	if got := rehearsedIn(trial); got != "" {
-		t.Fatal("each rehearsal has its own event store", names(trial))
-	}
+	assertRehearsalBookingIsolation(t, ctx, production)
 
-	require(t, production.Branches().MergeRehearsal(ctx, "Staging"))
-	deadline := time.Now().Add(20 * time.Second)
-	for strings.Join(names(production), ",") != "production,rehearsed" {
-		if time.Now().After(deadline) {
-			t.Fatal("the merged rehearsal's events reach production", names(production))
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	mergeStagingAndWaitForBooking(t, ctx, production)
 }
 
 // TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal runs a production host, where a
@@ -295,7 +224,8 @@ func TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal(t *testing.T) {
 		app.ServeHTTP(response, request)
 		return response
 	}
-	if response := send("/.cratis/me", rehearsals.Header, "Trial"); response.Code != http.StatusForbidden || response.Body.String() != `{"refusal":"forbidden"}` {
+	response := send("/.cratis/me", rehearsals.Header, "Trial")
+	if response.Code != http.StatusForbidden || response.Body.String() != `{"refusal":"forbidden"}` {
 		t.Fatal("a rehearsal without gates cannot be selected outside Development", response.Code, response.Body.String())
 	}
 	if response := send("/.cratis/rehearsals/selectable?purpose=revalidate&rehearsal=Trial"); response.Code != http.StatusOK {
@@ -304,6 +234,35 @@ func TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal(t *testing.T) {
 
 	production, err := client.EventStore(ctx, store)
 	require(t, err)
+	assertRehearsalRefusalsInProduction(t, ctx, production)
+}
+
+func assertReactorAppendedInStaging(t *testing.T, ctx context.Context, staging *chronicle.EventStore) {
+	t.Helper()
+	var confirmed []events.Appended
+	deadline := time.Now().Add(20 * time.Second)
+	for len(confirmed) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reactor's command appends in the rehearsal", len(confirmed))
+		}
+		time.Sleep(100 * time.Millisecond)
+		var err error
+		confirmed, err = staging.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
+		require(t, err)
+	}
+	var trial TrialConfirmed
+	require(t, json.Unmarshal(confirmed[1].Content, &trial))
+	switch {
+	case confirmed[1].Context.EventType.ID != "TrialConfirmed",
+		trial.Rehearsal != "Staging",
+		!rehearsals.Name(confirmed[1].Context.Rehearsal).Matches("Staging"),
+		confirmed[1].Context.CausedBy.Subject != "[System]":
+		t.Fatal("the reactor's command runs in the rehearsal of its event", confirmed[1].Context, trial)
+	}
+}
+
+func assertRehearsalRefusalsInProduction(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
 	trail, err := production.EventLog().ReadSource(ctx, "ada", eventsequences.SourceFilter{})
 	require(t, err)
 	want := []string{"RehearsalSelectionRefused", "RehearsalRevalidationRefused"}
@@ -316,8 +275,89 @@ func TestRefusedRehearsalSelectionsAreAuditedWithTheirRefusal(t *testing.T) {
 			Refusal   string `json:"refusal"`
 		}
 		require(t, json.Unmarshal(event.Content, &refused))
-		if string(event.Context.EventType.ID) != want[i] || refused.Rehearsal != "Trial" || refused.Refusal != "forbidden" {
+		switch {
+		case string(event.Context.EventType.ID) != want[i],
+			refused.Rehearsal != "Trial",
+			refused.Refusal != "forbidden":
 			t.Fatal("the audit event carries the refusal", event.Context.EventType.ID, string(event.Content))
 		}
+	}
+}
+
+// bookedRehearsalNames lists the booked names in the handle's event log, each followed by the rehearsal
+// its event context carries, if any: "production" or "rehearsed@staging". The kernel
+// reports the rehearsal's physical (lowercased) name, so it is compared lowercased.
+func bookedRehearsalNames(t *testing.T, ctx context.Context, handle *chronicle.EventStore) []string {
+	t.Helper()
+	appended, err := handle.EventLog().ReadSource(ctx, "trial", eventsequences.SourceFilter{})
+	require(t, err)
+	values := []string{}
+	for _, event := range appended {
+		var booked TrialBooked
+		require(t, json.Unmarshal(event.Content, &booked))
+		if event.Context.Rehearsal != "" {
+			booked.Name += "@" + strings.ToLower(string(event.Context.Rehearsal))
+		}
+		values = append(values, booked.Name)
+	}
+	return values
+}
+
+func assertDevelopmentRehearsalAudit(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
+	// The audit trail stays in production.
+	trail, err := production.EventLog().ReadSource(ctx, events.SourceID(sdk.AnonymousEventSource), eventsequences.SourceFilter{})
+	require(t, err)
+	var accepted sdk.NonDefaultContextAccepted
+	switch {
+	case len(trail) != 1,
+		trail[0].Context.EventType.ID != "NonDefaultContextAccepted",
+		json.Unmarshal(trail[0].Content, &accepted) != nil,
+		accepted.Rehearsal != "Staging",
+		accepted.Detail != "Development":
+		t.Fatal(trail)
+	}
+}
+
+func nonProductionBookings(t *testing.T, ctx context.Context, handle *chronicle.EventStore) string {
+	t.Helper()
+	var rehearsed []string
+	for _, name := range bookedRehearsalNames(t, ctx, handle) {
+		if name != "production" {
+			rehearsed = append(rehearsed, name)
+		}
+	}
+	return strings.Join(rehearsed, ",")
+}
+
+func assertRehearsalBookingIsolation(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
+	// The rehearsal's event store is its own: production's log does not hold the rehearsed
+	// event, and the rehearsal's event carries the rehearsal in its context. A rehearsal may
+	// also read production's events (it sees production live), but never another rehearsal's.
+	staging, err := production.Branches().ForRehearsal(ctx, "Staging")
+	require(t, err)
+	if got := strings.Join(bookedRehearsalNames(t, ctx, production), ","); got != "production" {
+		t.Fatal("work in a rehearsal never lands in production", got)
+	}
+	if got := nonProductionBookings(t, ctx, staging); got != "rehearsed@staging" {
+		t.Fatal("the rehearsal appends to its own event store", bookedRehearsalNames(t, ctx, staging))
+	}
+	trial, err := production.Branches().ForRehearsal(ctx, branches.RehearsalName("Trial"))
+	require(t, err)
+	if got := nonProductionBookings(t, ctx, trial); got != "" {
+		t.Fatal("each rehearsal has its own event store", bookedRehearsalNames(t, ctx, trial))
+	}
+}
+
+func mergeStagingAndWaitForBooking(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
+	require(t, production.Branches().MergeRehearsal(ctx, "Staging"))
+	deadline := time.Now().Add(20 * time.Second)
+	for strings.Join(bookedRehearsalNames(t, ctx, production), ",") != "production,rehearsed" {
+		if time.Now().After(deadline) {
+			t.Fatal("the merged rehearsal's events reach production", bookedRehearsalNames(t, ctx, production))
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

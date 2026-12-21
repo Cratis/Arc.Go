@@ -47,36 +47,45 @@ func TestHistoryUsesExactGenerationSDKCodec(t *testing.T) {
 		{Event: previousNamedEvent{LegacyName: "previous", ExternalID: "old-external"}, Type: integration.EventType{ID: "named", Generation: 1}, Position: 0},
 		{Event: namedEvent{Name: "current", ExternalID: "external"}, Type: integration.EventType{ID: "named", Generation: 2}, Position: 1},
 	}
-	if err != nil || !reflect.DeepEqual(got.Events, want) || got.Scope.Label != "source" || got.Scope.Filter.Source != "source" || got.Scope.Expectation != (integration.Expectation{Kind: integration.UpperBound, Position: 1}) {
+	switch {
+	case err != nil, !reflect.DeepEqual(got.Events, want), got.Scope.Label != "source", got.Scope.Filter.Source != "source", got.Scope.Expectation != (integration.Expectation{Kind: integration.UpperBound, Position: 1}):
 		t.Fatalf("history = %+v, %v; want %+v", got, err, want)
 	}
-	for _, indexes := range [][]int{{0}, {1}, {0, 1}} {
-		raw := eventsequences.History{Filter: history.Filter}
-		var expected []integration.RecordedEvent
-		for _, index := range indexes {
-			event := history.Events[index]
-			event.GenerationalContent = nil
-			raw.Events = append(raw.Events, event)
-			expected = append(expected, want[index])
-		}
-		got, err := a.decodeHistory(request, raw)
-		if err != nil || !reflect.DeepEqual(got.Events, expected) || got.Scope.Expectation.Position != expected[len(expected)-1].Position {
-			t.Fatalf("raw generations %v = %+v, %v; want %+v", indexes, got, err, expected)
-		}
-	}
+	checkExactHistoryWithoutAlternates(t, decoderHistoryReader{a: a, history: history}, request, want)
 	got, err = a.decodeHistory(request, eventsequences.History{Filter: history.Filter})
-	if err != nil || len(got.Events) != 0 || got.Scope.Expectation.Kind != integration.NoMatchingEvent {
+	switch {
+	case err != nil, len(got.Events) != 0, got.Scope.Expectation.Kind != integration.NoMatchingEvent:
 		t.Fatalf("empty history = %+v, %v", got, err)
 	}
 }
 
+func checkExactHistoryWithoutAlternates(t *testing.T, reader decoderHistoryReader, request integration.HistoryRequest, want []integration.RecordedEvent) {
+	t.Helper()
+	for _, indexes := range [][]int{{0}, {1}, {0, 1}} {
+		raw := eventsequences.History{Filter: reader.history.Filter}
+		var expected []integration.RecordedEvent
+		for _, index := range indexes {
+			event := reader.history.Events[index]
+			event.GenerationalContent = nil
+			raw.Events = append(raw.Events, event)
+			expected = append(expected, want[index])
+		}
+		got, err := reader.a.decodeHistory(request, raw)
+		switch {
+		case err != nil, !reflect.DeepEqual(got.Events, expected), got.Scope.Expectation.Position != expected[len(expected)-1].Position:
+			t.Fatalf("raw generations %v = %+v, %v; want %+v", indexes, got, err, expected)
+		}
+	}
+}
+
 func TestHistoryRefusesMalformedUnknownAndMismatchedGenerationsWithoutPartialHistory(t *testing.T) {
-	for _, tc := range []struct {
+	type historyRefusal struct {
 		name string
 		ref  events.TypeRef
 		body string
 		want error
-	}{
+	}
+	for _, tc := range []historyRefusal{
 		{"malformed", events.TypeRef{ID: "named", Generation: 2}, `{"name":"decoded-first","external":42}`, chronicle.ErrProtocol},
 		{"not an object", events.TypeRef{ID: "named", Generation: 2}, "null", chronicle.ErrProtocol},
 		{"unknown ID", events.TypeRef{ID: "unknown", Generation: 2}, `{}`, integration.ErrUnsupported},
@@ -144,72 +153,95 @@ type decoderCommand struct{ ID integration.EventSourceID }
 func TestAggregateFoldsSDKDecodedHistoryAndNeverFoldsFailedHistory(t *testing.T) {
 	for _, invalid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "complete history", true: "failed later decode"}[invalid], func(t *testing.T) {
-			a := decoderAdapter(t)
-			history := namedHistory(t, a)
-			if invalid {
-				history.Events[1].Content = []byte(`{"external":42}`)
-			}
-			transaction := &decoderTransaction{}
-			builder, err := arc.NewBuilder(arc.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			bridge, err := integration.New(integration.Options{Events: a, Transactions: transaction, History: decoderHistoryReader{a: a, history: history}, StoreResolver: func(context.Context, commands.CommandContext) (integration.Coordinates, error) {
-				return integration.Coordinates{Store: "store", Namespace: "Default", Sequence: "event-log"}, nil
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := bridge.Install(builder); err != nil {
-				t.Fatal(err)
-			}
-			folds := 0
-			factory, err := integration.DefineAggregate(func(root *integration.AggregateRoot) *decoderAggregate { return &decoderAggregate{AggregateRoot: root} },
-				integration.OnAggregateEvent(func(a *decoderAggregate, e previousNamedEvent) error {
-					folds++
-					a.IDs = append(a.IDs, e.LegacyName, e.ExternalID)
-					return nil
-				}),
-				integration.OnAggregateEvent(func(a *decoderAggregate, e namedEvent) error {
-					folds++
-					a.IDs = append(a.IDs, e.Name, e.ExternalID)
-					return nil
-				}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := commands.Register[decoderCommand](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ decoderCommand) (commands.Outcome[[]string], error) {
-				aggregate, err := factory.Get(ctx, inv)
-				if err != nil {
-					return commands.Outcome[[]string]{}, err
-				}
-				return commands.Respond(aggregate.IDs), nil
-			})); err != nil {
-				t.Fatal(err)
-			}
-			app, err := builder.Build()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := app.Start(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := app.Shutdown(context.Background()); err != nil {
-					t.Error(err)
-				}
-			})
-			result, err := app.Commands().Execute(t.Context(), decoderCommand{ID: "source"})
-			if invalid {
-				if !errors.Is(err, chronicle.ErrProtocol) || result.IsSuccess() || folds != 0 || transaction.commits != 0 || transaction.stages != 0 || transaction.rollbacks != 0 {
-					t.Fatalf("invalid fold = %+v, %v; folds=%d transaction=%+v", result, err, folds, transaction)
-				}
-				return
-			}
-			response, ok := result.Response()
-			if err != nil || !result.IsSuccess() || !ok || !reflect.DeepEqual(response, []string{"previous", "old-external", "current", "external"}) || folds != 2 || transaction.commits != 1 {
-				t.Fatalf("fold = %+v, %v; response=%+v folds=%d transaction=%+v", result, err, response, folds, transaction)
-			}
+			checkSDKHistoryFold(t, invalid)
 		})
 	}
+}
+
+func checkSDKHistoryFold(t *testing.T, invalid bool) {
+	a := decoderAdapter(t)
+	history := namedHistory(t, a)
+	if invalid {
+		history.Events[1].Content = []byte(`{"external":42}`)
+	}
+	transaction := &decoderTransaction{}
+	builder, err := arc.NewBuilder(arc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installSDKHistoryBridge(t, builder, decoderHistoryReader{a: a, history: history}, transaction)
+	folds := 0
+	factory, err := integration.DefineAggregate(func(root *integration.AggregateRoot) *decoderAggregate { return &decoderAggregate{AggregateRoot: root} },
+		integration.OnAggregateEvent(func(a *decoderAggregate, e previousNamedEvent) error {
+			folds++
+			a.IDs = append(a.IDs, e.LegacyName, e.ExternalID)
+			return nil
+		}),
+		integration.OnAggregateEvent(func(a *decoderAggregate, e namedEvent) error {
+			folds++
+			a.IDs = append(a.IDs, e.Name, e.ExternalID)
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerSDKHistoryFold(t, builder, factory)
+	app := startSDKHistoryApplication(t, builder)
+	result, err := app.Commands().Execute(t.Context(), decoderCommand{ID: "source"})
+	if invalid {
+		switch {
+		case !errors.Is(err, chronicle.ErrProtocol), result.IsSuccess(), folds != 0, transaction.commits != 0, transaction.stages != 0, transaction.rollbacks != 0:
+			t.Fatalf("invalid fold = %+v, %v; folds=%d transaction=%+v", result, err, folds, transaction)
+		}
+		return
+	}
+	response, ok := result.Response()
+	switch {
+	case err != nil, !result.IsSuccess(), !ok, !reflect.DeepEqual(response, []string{"previous", "old-external", "current", "external"}), folds != 2, transaction.commits != 1:
+		t.Fatalf("fold = %+v, %v; response=%+v folds=%d transaction=%+v", result, err, response, folds, transaction)
+	}
+}
+
+func installSDKHistoryBridge(t *testing.T, builder *arc.Builder, reader decoderHistoryReader, transaction *decoderTransaction) {
+	t.Helper()
+	bridge, err := integration.New(integration.Options{Events: reader.a, Transactions: transaction, History: reader, StoreResolver: func(context.Context, commands.CommandContext) (integration.Coordinates, error) {
+		return integration.Coordinates{Store: "store", Namespace: "Default", Sequence: "event-log"}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bridge.Install(builder); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func registerSDKHistoryFold(t *testing.T, builder *arc.Builder, factory *integration.AggregateFactory[*decoderAggregate]) {
+	t.Helper()
+	if err := commands.Register[decoderCommand](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ decoderCommand) (commands.Outcome[[]string], error) {
+		aggregate, err := factory.Get(ctx, inv)
+		if err != nil {
+			return commands.Outcome[[]string]{}, err
+		}
+		return commands.Respond(aggregate.IDs), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startSDKHistoryApplication(t *testing.T, builder *arc.Builder) *arc.Application {
+	t.Helper()
+	app, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		t.Helper()
+		if err := app.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	return app
 }

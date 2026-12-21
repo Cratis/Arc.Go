@@ -36,21 +36,26 @@ func TestIncompatibleAggregateRoutesOnSameSourceFailBeforeCommit(t *testing.T) {
 				must(t, first.Apply(ctx, Changed{Name: "first"}))
 				if distinctTypes {
 					second, err := otherType.Get(ctx, inv)
-					if !errors.Is(err, c.ErrMismatch) || second != nil {
-						t.Fatal("incompatible route accepted", second, err)
-					}
+					assertAggregateRoutesMismatch(t, second, err)
 				} else {
 					second, err := secondFactory.Get(ctx, inv)
-					if !errors.Is(err, c.ErrMismatch) || second != nil {
-						t.Fatal("incompatible route accepted", second, err)
-					}
+					assertAggregateRoutesMismatch(t, second, err)
 				}
 				return commands.NoResponse{}, nil
 			})))
 			result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "same"})
-			if result.IsSuccess() || !errors.Is(err, c.ErrMismatch) || f.commits != 0 || f.rollbacks != 1 || history.reads != 2 || len(f.entries) != 0 {
+			switch {
+			case result.IsSuccess(), !errors.Is(err, c.ErrMismatch), f.commits != 0,
+				f.rollbacks != 1, history.reads != 2, len(f.entries) != 0:
 				t.Fatal(result, f, history)
 			}
 		})
+	}
+}
+
+func assertAggregateRoutesMismatch[A any](t *testing.T, second *A, err error) {
+	t.Helper()
+	if !errors.Is(err, c.ErrMismatch) || second != nil {
+		t.Fatal("incompatible route accepted", second, err)
 	}
 }

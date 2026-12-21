@@ -32,45 +32,9 @@ func TestDiagnosticsPreserveCommandResultsCallbacksAndClock(t *testing.T) {
 			var outputs []commands.Result[any]
 			var failures []bool
 			for _, enabled := range []bool{false, true} {
-				var recorder *observability.Recorder
-				if enabled {
-					recorder = diagnosticRecorder(t)
-				}
-				var registry commands.Registry
-				calls, clocks, opens := 0, 0, 0
-				cause := errors.New("SECRET dependency")
-				resources := &resource{}
-				if failure {
-					resources.closeErr = cause
-				}
-				must(t, commands.Register[Clear](&registry, commands.Handle(func(Clear, context.Context) (string, error) { calls++; return "SECRET response", nil })))
-				p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder, Clock: func() time.Time { clocks++; return time.Unix(1, 0) }, OpenResources: func(context.Context) (execution.Resources, error) { opens++; return resources, nil }})
-				if calls != 0 || clocks != 0 || opens != 0 {
-					t.Fatal("build activated services")
-				}
-				id, err := correlation.Resolve(t.Context(), "12345678-1234-1234-1234-123456789abc")
-				must(t, err)
-				result, err := p.Execute(correlation.WithID(t.Context(), id), Clear{})
-				outputs = append(outputs, result)
-				failures = append(failures, errors.Is(err, cause))
-				if calls != 1 || clocks != 1 || opens != 1 || resources.closed != 1 {
-					t.Fatal(calls, clocks, opens, resources.closed)
-				}
-				if enabled {
-					s := recorder.Snapshot()
-					want := observability.Success
-					if failure {
-						want = observability.Error
-					}
-					if len(s.Events) != 1 || s.Events[0].Outcome != want || s.Metrics[0].Count != 1 {
-						t.Fatal(s)
-					}
-					body, err := json.Marshal(s)
-					must(t, err)
-					if strings.Contains(string(body), "SECRET") {
-						t.Fatal(string(body))
-					}
-				}
+				comparison := runCommandDiagnostics(t, failure, enabled)
+				outputs = append(outputs, comparison.output)
+				failures = append(failures, comparison.failed)
 			}
 			if !reflect.DeepEqual(outputs[0], outputs[1]) || failures[0] != failures[1] {
 				t.Fatal("diagnostics changed outcome", outputs, failures)
@@ -85,6 +49,140 @@ func TestDiagnosticsCountTypedScopedValidateAndCancelledAttemptsOnce(t *testing.
 	calls := 0
 	must(t, commands.Register[Clear](&registry, commands.Handle(func(Clear, context.Context) (string, error) { calls++; return "ok", nil })))
 	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
+	exerciseDiagnosticCommandAttempts(t, p)
+	s := recorder.Snapshot()
+	assertDiagnosticAttemptOutcomes(t, s, calls)
+}
+
+func TestDiagnosticsNestedCommandsReceiveFreshAttempts(t *testing.T) {
+	recorder := diagnosticRecorder(t)
+	var registry commands.Registry
+	var p commands.Pipeline
+	clocks := 0
+	must(t, commands.Register[Clear](&registry, commands.Handle(func(_ Clear, ctx context.Context) (string, error) {
+		result, err := commands.Execute[string](ctx, p, Rename{"nested SECRET"})
+		response, _ := result.Response()
+		return response, err
+	})))
+	must(t, commands.Register(&registry, commands.Handle(Rename.Handle)))
+	p = build(t, &registry, commands.PipelineOptions{Diagnostics: recorder, Clock: func() time.Time { clocks++; return time.Unix(1, 0) }})
+	_, err := commands.Execute[string](t.Context(), p, Clear{})
+	must(t, err)
+	s := recorder.Snapshot()
+	switch {
+	case len(s.Events) != 2,
+		s.Events[0].Artifact == s.Events[1].Artifact,
+		clocks != 2:
+		t.Fatal(s, clocks)
+	}
+}
+
+type diagnosticAppendError struct{}
+
+func (diagnosticAppendError) Error() string { return "SECRET append error" }
+func (diagnosticAppendError) ValidationResults() []validation.Result {
+	return []validation.Result{{Severity: validation.Error, Reason: validation.ConstraintViolation, Message: "SECRET constraint"}}
+}
+
+func TestDiagnosticsAppendFailureErrorUsesFinalizedValidationOutcome(t *testing.T) {
+	recorder := diagnosticRecorder(t)
+	var registry commands.Registry
+	must(t, commands.Register[Clear](&registry, commands.Void(func(Clear, context.Context) error { return diagnosticAppendError{} })))
+	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
+	result, err := p.Execute(t.Context(), Clear{})
+	switch {
+	case err == nil,
+		result.IsValid(),
+		result.HasExceptions():
+		t.Fatal(result, err)
+	}
+	s := recorder.Snapshot()
+	assertCommandDiagnosticAppendRejection(t, s)
+}
+
+func TestDiagnosticsClassifyAppendRejectionWithoutRetainingValidationState(t *testing.T) {
+	recorder := diagnosticRecorder(t)
+	var registry commands.Registry
+	must(t, commands.Register[Clear](&registry, commands.WithValidator(validation.ValidatorFunc[Clear](func(context.Context, Clear) ([]validation.Result, error) {
+		return []validation.Result{{Severity: validation.Error, Message: "SECRET finding", Reason: validation.ConstraintViolation, State: struct{ Secret string }{"SECRET state"}}}, nil
+	}))))
+	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
+	_, err := p.Execute(t.Context(), Clear{})
+	must(t, err)
+	s := recorder.Snapshot()
+	assertCommandDiagnosticAppendRejection(t, s)
+	body, err := json.Marshal(s)
+	must(t, err)
+	if strings.Contains(string(body), "SECRET") {
+		t.Fatal(string(body))
+	}
+}
+
+type commandDiagnosticsComparison struct {
+	output commands.Result[any]
+	failed bool
+}
+
+func runCommandDiagnostics(t *testing.T, failure, enabled bool) commandDiagnosticsComparison {
+	t.Helper()
+	var recorder *observability.Recorder
+	if enabled {
+		recorder = diagnosticRecorder(t)
+	}
+	var registry commands.Registry
+	calls, clocks, opens := 0, 0, 0
+	cause := errors.New("SECRET dependency")
+	resources := &resource{}
+	if failure {
+		resources.closeErr = cause
+	}
+	must(t, commands.Register[Clear](&registry, commands.Handle(func(Clear, context.Context) (string, error) { calls++; return "SECRET response", nil })))
+	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder, Clock: func() time.Time { clocks++; return time.Unix(1, 0) }, OpenResources: func(context.Context) (execution.Resources, error) { opens++; return resources, nil }})
+	switch {
+	case calls != 0,
+		clocks != 0,
+		opens != 0:
+		t.Fatal("build activated services")
+	}
+	id, err := correlation.Resolve(t.Context(), "12345678-1234-1234-1234-123456789abc")
+	must(t, err)
+	result, err := p.Execute(correlation.WithID(t.Context(), id), Clear{})
+	comparison := commandDiagnosticsComparison{output: result, failed: errors.Is(err, cause)}
+	switch {
+	case calls != 1,
+		clocks != 1,
+		opens != 1,
+		resources.closed != 1:
+		t.Fatal(calls, clocks, opens, resources.closed)
+	}
+	if enabled {
+		assertCommandDiagnosticSnapshot(t, recorder, failure)
+	}
+	return comparison
+}
+
+func assertCommandDiagnosticSnapshot(t *testing.T, recorder *observability.Recorder, failure bool) {
+	t.Helper()
+	s := recorder.Snapshot()
+	want := observability.Success
+	if failure {
+		want = observability.Error
+	}
+	switch {
+	case len(s.Events) != 1,
+		s.Events[0].Outcome != want,
+		s.Metrics[0].Count != 1:
+		t.Fatal(s)
+	}
+	body, err := json.Marshal(s)
+	must(t, err)
+	if strings.Contains(string(body), "SECRET") {
+		t.Fatal(string(body))
+	}
+}
+
+func exerciseDiagnosticCommandAttempts(t *testing.T, p commands.Pipeline) {
+	t.Helper()
 	_, err := commands.Execute[int](t.Context(), p, Clear{})
 	if !errors.Is(err, commands.ErrResponseType) {
 		t.Fatal(err)
@@ -107,7 +205,10 @@ func TestDiagnosticsCountTypedScopedValidateAndCancelledAttemptsOnce(t *testing.
 	}
 	_, err = commands.Execute[string](t.Context(), p, Clear{})
 	must(t, err)
-	s := recorder.Snapshot()
+}
+
+func assertDiagnosticAttemptOutcomes(t *testing.T, s observability.Snapshot, calls int) {
+	t.Helper()
 	want := []observability.Outcome{observability.Error, observability.Error, observability.Error, observability.Success, observability.Cancelled, observability.Success}
 	if calls != 1 || len(s.Events) != len(want) {
 		t.Fatal(calls, s)
@@ -122,64 +223,9 @@ func TestDiagnosticsCountTypedScopedValidateAndCancelledAttemptsOnce(t *testing.
 	}
 }
 
-func TestDiagnosticsNestedCommandsReceiveFreshAttempts(t *testing.T) {
-	recorder := diagnosticRecorder(t)
-	var registry commands.Registry
-	var p commands.Pipeline
-	clocks := 0
-	must(t, commands.Register[Clear](&registry, commands.Handle(func(_ Clear, ctx context.Context) (string, error) {
-		result, err := commands.Execute[string](ctx, p, Rename{"nested SECRET"})
-		response, _ := result.Response()
-		return response, err
-	})))
-	must(t, commands.Register(&registry, commands.Handle(Rename.Handle)))
-	p = build(t, &registry, commands.PipelineOptions{Diagnostics: recorder, Clock: func() time.Time { clocks++; return time.Unix(1, 0) }})
-	_, err := commands.Execute[string](t.Context(), p, Clear{})
-	must(t, err)
-	s := recorder.Snapshot()
-	if len(s.Events) != 2 || s.Events[0].Artifact == s.Events[1].Artifact || clocks != 2 {
-		t.Fatal(s, clocks)
-	}
-}
-
-type diagnosticAppendError struct{}
-
-func (diagnosticAppendError) Error() string { return "SECRET append error" }
-func (diagnosticAppendError) ValidationResults() []validation.Result {
-	return []validation.Result{{Severity: validation.Error, Reason: validation.ConstraintViolation, Message: "SECRET constraint"}}
-}
-
-func TestDiagnosticsAppendFailureErrorUsesFinalizedValidationOutcome(t *testing.T) {
-	recorder := diagnosticRecorder(t)
-	var registry commands.Registry
-	must(t, commands.Register[Clear](&registry, commands.Void(func(Clear, context.Context) error { return diagnosticAppendError{} })))
-	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
-	result, err := p.Execute(t.Context(), Clear{})
-	if err == nil || result.IsValid() || result.HasExceptions() {
-		t.Fatal(result, err)
-	}
-	s := recorder.Snapshot()
+func assertCommandDiagnosticAppendRejection(t *testing.T, s observability.Snapshot) {
+	t.Helper()
 	if len(s.Events) != 1 || s.Events[0].Outcome != observability.AppendRejected {
 		t.Fatal(s)
-	}
-}
-
-func TestDiagnosticsClassifyAppendRejectionWithoutRetainingValidationState(t *testing.T) {
-	recorder := diagnosticRecorder(t)
-	var registry commands.Registry
-	must(t, commands.Register[Clear](&registry, commands.WithValidator(validation.ValidatorFunc[Clear](func(context.Context, Clear) ([]validation.Result, error) {
-		return []validation.Result{{Severity: validation.Error, Message: "SECRET finding", Reason: validation.ConstraintViolation, State: struct{ Secret string }{"SECRET state"}}}, nil
-	}))))
-	p := build(t, &registry, commands.PipelineOptions{Diagnostics: recorder})
-	_, err := p.Execute(t.Context(), Clear{})
-	must(t, err)
-	s := recorder.Snapshot()
-	if len(s.Events) != 1 || s.Events[0].Outcome != observability.AppendRejected {
-		t.Fatal(s)
-	}
-	body, err := json.Marshal(s)
-	must(t, err)
-	if strings.Contains(string(body), "SECRET") {
-		t.Fatal(string(body))
 	}
 }

@@ -93,16 +93,22 @@ func TestOrdinaryListAllowanceIsExactAndKeepsRawDifferences(t *testing.T) {
 			continue
 		}
 		allowed++
-		a, b := plainControlPair(t, c)
-		raw := compare(a, b)
-		accepted, unaccepted := disposition(c, a, b)
-		want := []allowance{{"ordinary-list-unpaged", "$.paging.page"}, {"ordinary-list-unpaged", "$.paging.size"}}
-		if len(raw) != 2 || len(unaccepted) != 0 || !reflect.DeepEqual(accepted, want) || !reflect.DeepEqual(compare(a, b), raw) {
-			t.Fatalf("%s: raw=%v accepted=%v unaccepted=%v", c.Name, raw, accepted, unaccepted)
-		}
+		assertOrdinaryListAllowance(t, c)
 	}
 	if allowed != 2 {
 		t.Fatalf("allowance inventory = %d", allowed)
+	}
+}
+
+func assertOrdinaryListAllowance(t *testing.T, c requestCase) {
+	t.Helper()
+	a, b := plainControlPair(t, c)
+	raw := compare(a, b)
+	accepted, unaccepted := disposition(c, a, b)
+	want := []allowance{{"ordinary-list-unpaged", "$.paging.page"}, {"ordinary-list-unpaged", "$.paging.size"}}
+	switch {
+	case len(raw) != 2, len(unaccepted) != 0, !reflect.DeepEqual(accepted, want), !reflect.DeepEqual(compare(a, b), raw):
+		t.Fatalf("%s: raw=%v accepted=%v unaccepted=%v", c.Name, raw, accepted, unaccepted)
 	}
 }
 
@@ -112,75 +118,9 @@ func TestOrdinaryListAllowanceRejectsChangedRequestAndOutcome(t *testing.T) {
 			continue
 		}
 		t.Run(c.Name, func(t *testing.T) {
-			for _, field := range []string{"group", "name", "method", "path", "body"} {
-				t.Run(field, func(t *testing.T) {
-					a, b := plainControlPair(t, c)
-					changed := c
-					switch field {
-					case "group":
-						changed.Group = "Plain-paging-control"
-					case "name":
-						changed.Name = "Page/" + c.Method
-					case "method":
-						changed.Method = strings.ToLower(c.Method)
-					case "path":
-						changed.Path += "&extra=1"
-					case "body":
-						changed.Body += " "
-					}
-					assertNoAllowance(t, changed, a, b)
-				})
-			}
-			for name, change := range map[string]func(*exchange){
-				"status": func(e *exchange) { e.Status = 400 },
-				"page":   func(e *exchange) { e.Body = []byte(strings.ReplaceAll(string(e.Body), `"page":1`, `"page":3`)) },
-				"size":   func(e *exchange) { e.Body = []byte(strings.ReplaceAll(string(e.Body), `"size":2`, `"size":4`)) },
-				"total-items": func(e *exchange) {
-					e.Body = []byte(strings.ReplaceAll(string(e.Body), `"totalItems":0`, `"totalItems":4`))
-				},
-				"total-pages": func(e *exchange) {
-					e.Body = []byte(strings.ReplaceAll(string(e.Body), `"totalPages":0`, `"totalPages":2`))
-				},
-				"order": func(e *exchange) {
-					v, err := decode(e.Body)
-					if err != nil {
-						t.Fatal(err)
-					}
-					m := v.(map[string]any)
-					data := m["data"].([]any)
-					data[0], data[1] = data[1], data[0]
-					e.Body, err = json.Marshal(m)
-					if err != nil {
-						t.Fatal(err)
-					}
-				},
-				"extra-error": func(e *exchange) {
-					e.Body = []byte(strings.ReplaceAll(string(e.Body), `"exceptionMessages":[]`, `"exceptionMessages":["unexpected"]`))
-				},
-				"extra-field": func(e *exchange) {
-					e.Body = []byte(strings.ReplaceAll(string(e.Body), `"isReady":true`, `"isReady":true,"changeSet":{}`))
-				},
-				"success-flag": func(e *exchange) {
-					e.Body = []byte(strings.ReplaceAll(string(e.Body), `"isSuccess":true`, `"isSuccess":false`))
-				},
-			} {
-				t.Run(name, func(t *testing.T) {
-					a, b := plainControlPair(t, c)
-					change(&a)
-					assertNoAllowance(t, c, a, b)
-					// Shared wrong outcomes must not be accepted just because only
-					// the original two paging paths remain different.
-					if name != "page" && name != "size" {
-						change(&b)
-						assertNoAllowance(t, c, a, b)
-					}
-				})
-			}
-			for _, header := range relevantHeaders {
-				a, b := plainControlPair(t, c)
-				b.Header.Set(header, "changed")
-				assertNoAllowance(t, c, a, b)
-			}
+			assertAllowanceRejectsRequestChanges(t, c)
+			assertAllowanceRejectsOutcomeChanges(t, c)
+			assertAllowanceRejectsHeaderChanges(t, c)
 			a, b := plainControlPair(t, c)
 			b.Body = []byte(strings.ReplaceAll(string(b.Body), `"page":0`, `"page":1`))
 			assertNoAllowance(t, c, a, b)
@@ -188,10 +128,100 @@ func TestOrdinaryListAllowanceRejectsChangedRequestAndOutcome(t *testing.T) {
 	}
 }
 
+func assertAllowanceRejectsRequestChanges(t *testing.T, c requestCase) {
+	t.Helper()
+	for _, field := range []string{"group", "name", "method", "path", "body"} {
+		t.Run(field, func(t *testing.T) {
+			a, b := plainControlPair(t, c)
+			changed := changeAllowanceRequestField(c, field)
+			assertNoAllowance(t, changed, a, b)
+		})
+	}
+}
+
+func changeAllowanceRequestField(c requestCase, field string) requestCase {
+	changed := c
+	switch field {
+	case "group":
+		changed.Group = "Plain-paging-control"
+	case "name":
+		changed.Name = "Page/" + c.Method
+	case "method":
+		changed.Method = strings.ToLower(c.Method)
+	case "path":
+		changed.Path += "&extra=1"
+	case "body":
+		changed.Body += " "
+	}
+	return changed
+}
+
+func assertAllowanceRejectsOutcomeChanges(t *testing.T, c requestCase) {
+	t.Helper()
+	for name, change := range map[string]func(*exchange){
+		"status": func(e *exchange) { e.Status = 400 },
+		"page":   func(e *exchange) { e.Body = []byte(strings.ReplaceAll(string(e.Body), `"page":1`, `"page":3`)) },
+		"size":   func(e *exchange) { e.Body = []byte(strings.ReplaceAll(string(e.Body), `"size":2`, `"size":4`)) },
+		"total-items": func(e *exchange) {
+			e.Body = []byte(strings.ReplaceAll(string(e.Body), `"totalItems":0`, `"totalItems":4`))
+		},
+		"total-pages": func(e *exchange) {
+			e.Body = []byte(strings.ReplaceAll(string(e.Body), `"totalPages":0`, `"totalPages":2`))
+		},
+		"order": func(e *exchange) { reverseAllowanceOutcomeRows(t, e) },
+		"extra-error": func(e *exchange) {
+			e.Body = []byte(strings.ReplaceAll(string(e.Body), `"exceptionMessages":[]`, `"exceptionMessages":["unexpected"]`))
+		},
+		"extra-field": func(e *exchange) {
+			e.Body = []byte(strings.ReplaceAll(string(e.Body), `"isReady":true`, `"isReady":true,"changeSet":{}`))
+		},
+		"success-flag": func(e *exchange) {
+			e.Body = []byte(strings.ReplaceAll(string(e.Body), `"isSuccess":true`, `"isSuccess":false`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := plainControlPair(t, c)
+			change(&a)
+			assertNoAllowance(t, c, a, b)
+			// Shared wrong outcomes must not be accepted just because only
+			// the original two paging paths remain different.
+			if name != "page" && name != "size" {
+				change(&b)
+				assertNoAllowance(t, c, a, b)
+			}
+		})
+	}
+}
+
+func reverseAllowanceOutcomeRows(t *testing.T, e *exchange) {
+	t.Helper()
+	v, err := decode(e.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := v.(map[string]any)
+	data := m["data"].([]any)
+	data[0], data[1] = data[1], data[0]
+	e.Body, err = json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertAllowanceRejectsHeaderChanges(t *testing.T, c requestCase) {
+	t.Helper()
+	for _, header := range relevantHeaders {
+		a, b := plainControlPair(t, c)
+		b.Header.Set(header, "changed")
+		assertNoAllowance(t, c, a, b)
+	}
+}
+
 func assertNoAllowance(t *testing.T, c requestCase, a, b exchange) {
 	t.Helper()
 	accepted, unaccepted := disposition(c, a, b)
-	if len(accepted) != 0 || len(unaccepted) == 0 || !reflect.DeepEqual(unaccepted, compare(a, b)) {
+	switch {
+	case len(accepted) != 0, len(unaccepted) == 0, !reflect.DeepEqual(unaccepted, compare(a, b)):
 		t.Fatalf("changed exchange admitted: %v / %v", accepted, unaccepted)
 	}
 }

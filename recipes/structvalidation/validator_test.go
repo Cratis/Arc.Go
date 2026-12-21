@@ -113,8 +113,9 @@ func TestRuleFailuresRejectBeforeTheHandler(t *testing.T) {
 		if got := membersOf(e); !slices.EqualFunc(got, want, slices.Equal) {
 			t.Fatalf("%s: members %q, want %q", path, got, want)
 		}
-		if e.ValidationResults[0].ReasonDetail != "email" || e.ValidationResults[1].ReasonDetail != "min=2" ||
-			e.ValidationResults[0].Reason != "rule" || e.ValidationResults[0].Message != "email does not satisfy email." {
+		switch {
+		case e.ValidationResults[0].ReasonDetail != "email", e.ValidationResults[1].ReasonDetail != "min=2",
+			e.ValidationResults[0].Reason != "rule", e.ValidationResults[0].Message != "email does not satisfy email.":
 			t.Fatalf("%s: findings %+v", path, e.ValidationResults)
 		}
 	}
@@ -257,7 +258,8 @@ func TestMemberlessStructFailureTargetsTheModel(t *testing.T) {
 	results, err := structvalidation.Validator[WireCommand](rules).Validate(t.Context(), WireCommand{
 		Inner: Inner{Code: "ok"}, DisplayName: "Ada", Email: "ada@example.com",
 	})
-	if err != nil || len(results) != 1 || len(results[0].Members) != 0 {
+	switch {
+	case err != nil, len(results) != 1, len(results[0].Members) != 0:
 		t.Fatalf("results = %+v, %v; want one model-level finding", results, err)
 	}
 }

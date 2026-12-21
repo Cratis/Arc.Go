@@ -56,6 +56,11 @@ func TestSharedScalarConcepts(t *testing.T) {
 			}
 		})
 	}
+	assertMaterializedTimeSpan(t)
+}
+
+func assertMaterializedTimeSpan(t *testing.T) {
+	t.Helper()
 	span, err := concepts.ParseTimeSpan("-1.02:03:04.0000005")
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +105,8 @@ func TestNestedMaterializationAndOmission(t *testing.T) {
 	if err := decode(r, wire, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Child.Values == nil || len(got.Children) != 2 || got.Children[0].Values == nil || got.Children[1] != nil {
+	switch {
+	case got.Child.Values == nil, len(got.Children) != 2, got.Children[0].Values == nil, got.Children[1] != nil:
 		t.Fatalf("materialization %v", got)
 	}
 	written, err := encode(r, got)
@@ -174,6 +180,11 @@ func TestDiscoveryGraphLimits(t *testing.T) {
 	if _, err := mongodb.NewRegistry(append(types, reflect.TypeFor[uint8]())...); !errors.Is(err, mongodb.ErrUnsupportedModel) {
 		t.Fatal("graph limit was not enforced")
 	}
+	assertMaterializationDiscoveryDepth(t)
+}
+
+func assertMaterializationDiscoveryDepth(t *testing.T) {
+	t.Helper()
 	deep := reflect.TypeFor[int32]()
 	for i := 0; i < 64; i++ {
 		deep = reflect.PointerTo(deep)

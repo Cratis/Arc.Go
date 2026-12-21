@@ -22,7 +22,7 @@ type responseWriter struct {
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *responseWriter) WriteHeader(status int) {
-	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+	if isInterimStatus(status) {
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
@@ -34,6 +34,22 @@ func (w *responseWriter) WriteHeader(status int) {
 		w.ResponseWriter.WriteHeader(status)
 	}
 }
+func isInterimStatus(status int) bool {
+	if status < 100 || status >= 200 {
+		return false
+	}
+	return status != http.StatusSwitchingProtocols
+}
+
+func (w *responseWriter) commitImplicitHeaders() {
+	if w.beforeCommit == nil {
+		return
+	}
+	if w.status == 0 && !w.hijacked {
+		w.beforeCommit()
+	}
+}
+
 func (w *responseWriter) Write(body []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(200)
@@ -75,50 +91,71 @@ type pushWriter struct{ w *responseWriter }
 func (w pushWriter) Push(target string, options *http.PushOptions) error {
 	return w.w.ResponseWriter.(http.Pusher).Push(target, options)
 }
+
+type writerCapabilities uint8
+
+const (
+	canFlush writerCapabilities = 1 << iota
+	canHijack
+	canPush
+)
+
+func detectWriterCapabilities(w http.ResponseWriter) writerCapabilities {
+	var capabilities writerCapabilities
+	if _, flush := w.(http.Flusher); flush {
+		capabilities |= canFlush
+	}
+	if _, hijack := w.(http.Hijacker); hijack {
+		capabilities |= canHijack
+	}
+	if _, push := w.(http.Pusher); push {
+		capabilities |= canPush
+	}
+	return capabilities
+}
+
 func observingWriter(base *responseWriter) http.ResponseWriter {
-	_, flush := base.ResponseWriter.(http.Flusher)
-	_, hijack := base.ResponseWriter.(http.Hijacker)
-	_, push := base.ResponseWriter.(http.Pusher)
+	capabilities := detectWriterCapabilities(base.ResponseWriter)
 	f := flushWriter{base}
 	h := hijackWriter{base}
 	p := pushWriter{base}
-	switch {
-	case flush && hijack && push:
+	switch capabilities {
+	case canFlush | canHijack | canPush:
 		return struct {
 			*responseWriter
 			flushCapability
 			http.Hijacker
 			http.Pusher
 		}{base, f, h, p}
-	case flush && hijack:
+	case canFlush | canHijack:
 		return struct {
 			*responseWriter
 			flushCapability
 			http.Hijacker
 		}{base, f, h}
-	case flush && push:
+	case canFlush | canPush:
 		return struct {
 			*responseWriter
 			flushCapability
 			http.Pusher
 		}{base, f, p}
-	case hijack && push:
+	case canHijack | canPush:
 		return struct {
 			*responseWriter
 			http.Hijacker
 			http.Pusher
 		}{base, h, p}
-	case flush:
+	case canFlush:
 		return struct {
 			*responseWriter
 			flushCapability
 		}{base, f}
-	case hijack:
+	case canHijack:
 		return struct {
 			*responseWriter
 			http.Hijacker
 		}{base, h}
-	case push:
+	case canPush:
 		return struct {
 			*responseWriter
 			http.Pusher
@@ -138,9 +175,7 @@ func (a *Application) serveObserved(w http.ResponseWriter, r *http.Request) {
 		base.beforeCommit = func() { l.applyHeaders(w, tag) }
 	}
 	a.serveIngress(observingWriter(base), r, base)
-	if base.beforeCommit != nil && base.status == 0 && !base.hijacked {
-		base.beforeCommit()
-	}
+	base.commitImplicitHeaders()
 	if a.options.Logger == nil {
 		return
 	}
@@ -148,14 +183,19 @@ func (a *Application) serveObserved(w http.ResponseWriter, r *http.Request) {
 	if status == 0 {
 		status = 200
 	}
-	route := "unmatched"
-	if _, exists := a.routeTable[r.URL.Path]; exists {
-		route = r.URL.Path
-	} else if _, pattern := a.rawMux.Handler(r); pattern != "" {
-		route = pattern
-	}
+	route := a.observedRoute(r)
 	// String applies the full escaping rules; keep explicit CR/LF replacements
 	// visible to CodeQL at the sink and mark the value to avoid escaping it twice.
 	escapedRoute := logging.Escaped(strings.ReplaceAll(strings.ReplaceAll(logging.String(route), "\r", `\r`), "\n", `\n`))
 	a.options.Logger.DebugContext(r.Context(), "Arc HTTP request completed", "method", r.Method, "route", escapedRoute, "status", status, "duration", time.Since(started), "correlationId", w.Header().Get(a.options.HTTP.CorrelationHeader))
+}
+
+func (a *Application) observedRoute(r *http.Request) string {
+	if _, exists := a.routeTable[r.URL.Path]; exists {
+		return r.URL.Path
+	}
+	if _, pattern := a.rawMux.Handler(r); pattern != "" {
+		return pattern
+	}
+	return "unmatched"
 }

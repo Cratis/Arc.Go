@@ -21,7 +21,10 @@ func TestRolesAreNamedByTheirValue(t *testing.T) {
 	if got := authorization.Names(maintainer, reader, authorization.RoleName("Auditor"), nil); !slices.Equal(got, []string{"Maintainer", "Reader", "Auditor"}) {
 		t.Fatal(got)
 	}
-	if maintainer.Description() != "Runs the workspace" || !maintainer.IsOperatorOnly() || !slices.Equal(maintainer.CarriedRoles(), []string{"Reader", "cratis-identity:access-administrator"}) {
+	switch {
+	case maintainer.Description() != "Runs the workspace",
+		!maintainer.IsOperatorOnly(),
+		!slices.Equal(maintainer.CarriedRoles(), []string{"Reader", "cratis-identity:access-administrator"}):
 		t.Fatal(maintainer)
 	}
 	maintainer.CarriedRoles()[0] = "changed"
@@ -60,32 +63,48 @@ func TestManifestHoldsDeclaredAndReferencedRolesInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	requireManifestRoleOrder(t, manifest.Roles)
+	requireManifestOperationOrder(t, manifest.Operations)
+}
+
+func requireManifestRoleOrder(t *testing.T, roles []authorization.RoleDeclaration) {
+	t.Helper()
 	names := []string{}
-	for _, role := range manifest.Roles {
+	for _, role := range roles {
 		names = append(names, role.Name)
 	}
 	if !slices.Equal(names, []string{"Auditor", "Maintainer", "Reader"}) {
 		t.Fatal(names)
 	}
-	if manifest.Roles[0].Description != "" || len(manifest.Roles[0].Carries) != 0 {
-		t.Fatal("a role that is only named has an empty description and carries nothing", manifest.Roles[0])
+	if roles[0].Description != "" || len(roles[0].Carries) != 0 {
+		t.Fatal("a role that is only named has an empty description and carries nothing", roles[0])
 	}
-	if got := manifest.Roles[1]; got.Description != "Runs the workspace" || !got.OperatorOnly || !slices.Equal(got.Carries, []string{"Reader", "cratis-identity:access-administrator"}) {
+	switch got := roles[1]; {
+	case got.Description != "Runs the workspace",
+		!got.OperatorOnly,
+		!slices.Equal(got.Carries, []string{"Reader", "cratis-identity:access-administrator"}):
 		t.Fatal(got)
 	}
+}
+
+func requireManifestOperationOrder(t *testing.T, operations []authorization.OperationAuthorization) {
+	t.Helper()
 	kinds := []string{}
-	for _, operation := range manifest.Operations {
+	for _, operation := range operations {
 		kinds = append(kinds, operation.Kind+" "+operation.Name)
 	}
 	if !slices.Equal(kinds, []string{"Command Workspace.Ping", "Command Workspace.Rename", "Query Workspace.Details"}) {
 		t.Fatal(kinds)
 	}
-	rename := manifest.Operations[1]
-	if !slices.Equal(rename.Roles, []string{"Auditor", "Maintainer"}) || !slices.Equal(rename.Policies, []string{"Audited"}) || rename.AllowsAnonymous {
+	rename := operations[1]
+	switch {
+	case !slices.Equal(rename.Roles, []string{"Auditor", "Maintainer"}),
+		!slices.Equal(rename.Policies, []string{"Audited"}),
+		rename.AllowsAnonymous:
 		t.Fatal(rename)
 	}
-	if !manifest.Operations[0].AllowsAnonymous || manifest.Operations[0].Roles == nil {
-		t.Fatal(manifest.Operations[0])
+	if !operations[0].AllowsAnonymous || operations[0].Roles == nil {
+		t.Fatal(operations[0])
 	}
 }
 

@@ -31,45 +31,7 @@ func (p participant) Complete(ctx context.Context, inv *commands.Invocation, r c
 func TestPartialBeginAndReverseCompletionDespiteErrors(t *testing.T) {
 	for _, failBegin := range []bool{false, true} {
 		t.Run(map[bool]string{false: "completion failure", true: "begin failure"}[failBegin], func(t *testing.T) {
-			var r commands.Registry
-			order := []string{}
-			cause := errors.New("participant failure")
-			must(t, commands.Register(&r, commands.Handle(Rename.Handle)))
-			for _, name := range []string{"one", "two", "three"} {
-				must(t, r.AddExecutionScope(name, func(context.Context, *execution.Scope) (commands.ExecutionScope, error) {
-					return participant{begin: func(context.Context, *commands.Invocation) error {
-						order = append(order, "begin-"+name)
-						if failBegin && name == "two" {
-							return cause
-						}
-						return nil
-					}, complete: func(_ context.Context, inv *commands.Invocation, result commands.Result[any]) (commands.Result[commands.NoResponse], error) {
-						order = append(order, "complete-"+name)
-						if !inv.Execution().IsRoot() {
-							t.Fatal("participant not root")
-						}
-						if name == "two" {
-							return commands.Success(inv.CommandContext().CorrelationID()), cause
-						}
-						return commands.Success(inv.CommandContext().CorrelationID()), nil
-					}}, nil
-				}))
-			}
-			p := build(t, &r, commands.PipelineOptions{})
-			result, err := p.Execute(t.Context(), Rename{"response"})
-			if !errors.Is(err, cause) || result.IsSuccess() {
-				t.Fatal(result.Details(), err)
-			}
-			if _, present := result.Response(); present {
-				t.Fatal("completion failure published response")
-			}
-			want := []string{"begin-one", "begin-two", "begin-three", "complete-three", "complete-two", "complete-one"}
-			if failBegin {
-				want = []string{"begin-one", "begin-two", "complete-two", "complete-one"}
-			}
-			if !reflect.DeepEqual(order, want) {
-				t.Fatal(order, want)
-			}
+			exercisePartialBeginAndReverseCompletion(t, failBegin)
 		})
 	}
 }
@@ -95,9 +57,7 @@ func TestNestedExecutionSharesOwnerResourcesAndDistinctReceipts(t *testing.T) {
 		return 42, nil
 	})))
 	must(t, commands.Register[Child](&r, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Child) (commands.NoResponse, error) {
-		if inv.Execution().IsRoot() || inv.CommandContext().CorrelationID() != parentID || inv.CommandContext().ReceivedAt().Equal(parentReceipt) {
-			t.Fatal("nested metadata/owner not distinct")
-		}
+		assertNestedExecutionMetadata(t, inv, parentID, parentReceipt)
 		_, err := execution.ResourcesAs[*resource](ctx, inv.Scope())
 		return commands.NoResponse{}, err
 	})))
@@ -110,7 +70,11 @@ func TestNestedExecutionSharesOwnerResourcesAndDistinctReceipts(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{Clock: func() time.Time { clockCalls++; return time.Unix(int64(clockCalls), 0) }, OpenResources: func(context.Context) (execution.Resources, error) { opens++; return &resource{}, nil }})
 	result, err := p.Execute(t.Context(), Parent{})
 	must(t, err)
-	if !result.IsSuccess() || opens != 1 || begins != 1 || completes != 1 {
+	switch {
+	case !result.IsSuccess(),
+		opens != 1,
+		begins != 1,
+		completes != 1:
 		t.Fatal(result.Details(), opens, begins, completes)
 	}
 }
@@ -131,7 +95,10 @@ func TestNestedValidateFailureIsAdvisoryDuringExecute(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := p.Execute(t.Context(), Parent{})
 	must(t, err)
-	if value, present := result.Response(); !result.IsSuccess() || !present || value != 42 {
+	switch value, present := result.Response(); {
+	case !result.IsSuccess(),
+		!present,
+		value != 42:
 		t.Fatal("advisory validation contaminated parent execution", result.Details(), value)
 	}
 }
@@ -172,8 +139,8 @@ func TestEarlyCompletionGuardObservesIgnoredNestedFailure(t *testing.T) {
 			err := retained.CheckRecordedFailures(ctx)
 			if advisory {
 				must(t, err)
-			} else if !errors.Is(err, commands.ErrExecutionFailed) {
-				t.Fatal(err)
+			} else {
+				assertCommandExecutionError(t, err, commands.ErrExecutionFailed)
 			}
 			return commands.NoResponse{}, nil
 		})))
@@ -183,9 +150,7 @@ func TestEarlyCompletionGuardObservesIgnoredNestedFailure(t *testing.T) {
 		if result.IsSuccess() != advisory {
 			t.Fatal(result.Details())
 		}
-		if err := retained.CheckRecordedFailures(retainedContext); !errors.Is(err, commands.ErrExecutionClosed) {
-			t.Fatal(err)
-		}
+		assertCommandExecutionError(t, retained.CheckRecordedFailures(retainedContext), commands.ErrExecutionClosed)
 	}
 }
 
@@ -198,9 +163,7 @@ func TestEarlyCompletionGuardChecksAncestorFailures(t *testing.T) {
 	})))
 	must(t, commands.Register[Grandchild](&registry, commands.Void(func(Grandchild, context.Context) error { return nil }), commands.WithAuthorization[Grandchild](metadata.Authorization{})))
 	must(t, commands.Register[Child](&registry, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Child) (commands.NoResponse, error) {
-		if err := inv.Execution().CheckRecordedFailures(ctx); !errors.Is(err, commands.ErrExecutionFailed) {
-			t.Fatal(err)
-		}
+		assertCommandExecutionError(t, inv.Execution().CheckRecordedFailures(ctx), commands.ErrExecutionFailed)
 		return commands.NoResponse{}, nil
 	})))
 	result, err := build(t, &registry, commands.PipelineOptions{}).Execute(t.Context(), Parent{})
@@ -300,9 +263,7 @@ func TestExpiredSecurityMismatchAndValidationOnlyExecutors(t *testing.T) {
 	must(t, commands.Register[Parent](&guarded, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Parent) (commands.NoResponse, error) {
 		changed := identity.WithPrincipal(ctx, identity.System())
 		_, err := inv.Pipeline().Execute(changed, Child{})
-		if !errors.Is(err, execution.ErrIdentityChanged) {
-			t.Fatal(err)
-		}
+		assertCommandExecutionError(t, err, execution.ErrIdentityChanged)
 		return commands.NoResponse{}, nil
 	})))
 	must(t, commands.Register[Child](&guarded, commands.Void(func(Child, context.Context) error { t.Fatal("mismatched child invoked"); return nil })))
@@ -316,9 +277,7 @@ func TestExpiredSecurityMismatchAndValidationOnlyExecutors(t *testing.T) {
 	must(t, validationOnly.AddFilter("invalid nested execute", func(context.Context, *execution.Scope) (commands.Filter, error) {
 		return commands.FilterFunc(func(ctx context.Context, inv *commands.Invocation) (commands.Result[commands.NoResponse], error) {
 			_, err := inv.Pipeline().Execute(ctx, Parent{})
-			if !errors.Is(err, commands.ErrExecutionMismatch) {
-				t.Fatal(err)
-			}
+			assertCommandExecutionError(t, err, commands.ErrExecutionMismatch)
 			return commands.Success(inv.CommandContext().CorrelationID()), nil
 		}), nil
 	}))
@@ -348,7 +307,75 @@ func TestCancellationCompletionHasLiveContextAndFailedOutcome(t *testing.T) {
 	}))
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := p.Execute(ctx, Clear{})
-	if !errors.Is(err, context.Canceled) || result.IsSuccess() || !completed {
+	switch {
+	case !errors.Is(err, context.Canceled),
+		result.IsSuccess(),
+		!completed:
 		t.Fatal(result.Details(), err, completed)
+	}
+}
+
+func exercisePartialBeginAndReverseCompletion(t *testing.T, failBegin bool) {
+	t.Helper()
+	var r commands.Registry
+	order := []string{}
+	cause := errors.New("participant failure")
+	must(t, commands.Register(&r, commands.Handle(Rename.Handle)))
+	addFailureParticipants(t, &r, &order, failBegin, cause)
+	p := build(t, &r, commands.PipelineOptions{})
+	result, err := p.Execute(t.Context(), Rename{"response"})
+	if !errors.Is(err, cause) || result.IsSuccess() {
+		t.Fatal(result.Details(), err)
+	}
+	if _, present := result.Response(); present {
+		t.Fatal("completion failure published response")
+	}
+	want := []string{"begin-one", "begin-two", "begin-three", "complete-three", "complete-two", "complete-one"}
+	if failBegin {
+		want = []string{"begin-one", "begin-two", "complete-two", "complete-one"}
+	}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatal(order, want)
+	}
+}
+
+func addFailureParticipants(t *testing.T, registry *commands.Registry, order *[]string, failBegin bool, cause error) {
+	t.Helper()
+	for _, name := range []string{"one", "two", "three"} {
+		must(t, registry.AddExecutionScope(name, func(context.Context, *execution.Scope) (commands.ExecutionScope, error) {
+			return participant{begin: func(context.Context, *commands.Invocation) error {
+				*order = append(*order, "begin-"+name)
+				if failBegin && name == "two" {
+					return cause
+				}
+				return nil
+			}, complete: func(_ context.Context, inv *commands.Invocation, result commands.Result[any]) (commands.Result[commands.NoResponse], error) {
+				*order = append(*order, "complete-"+name)
+				if !inv.Execution().IsRoot() {
+					t.Fatal("participant not root")
+				}
+				if name == "two" {
+					return commands.Success(inv.CommandContext().CorrelationID()), cause
+				}
+				return commands.Success(inv.CommandContext().CorrelationID()), nil
+			}}, nil
+		}))
+	}
+}
+
+func assertNestedExecutionMetadata(t *testing.T, inv *commands.Invocation, parentID correlation.ID, parentReceipt time.Time) {
+	t.Helper()
+	switch {
+	case inv.Execution().IsRoot(),
+		inv.CommandContext().CorrelationID() != parentID,
+		inv.CommandContext().ReceivedAt().Equal(parentReceipt):
+		t.Fatal("nested metadata/owner not distinct")
+	}
+}
+
+func assertCommandExecutionError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatal(err)
 	}
 }

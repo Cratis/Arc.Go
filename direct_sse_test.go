@@ -50,6 +50,7 @@ func startSSEServer(t *testing.T, b *arc.Builder, http2 bool) (*arc.Application,
 	})
 	return a, s
 }
+
 func openSSE(t *testing.T, s *httptest.Server, method, path, body string) *http.Response {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -101,20 +102,10 @@ func TestDirectSSERealListenerMatchesIndependentFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := observable.NewState([]builderModel{}, observable.SubjectOptions[[]builderModel]{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := queries.RegisterObservable[builderModel](b, "Observe", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[[]builderModel], error) {
-		return state, nil
-	}), queries.WithPath[queries.NoArguments]("/observe")); err != nil {
-		t.Fatal(err)
-	}
+	state := registerEmptySSEList(t, b)
 	_, server := startSSEServer(t, b, false)
 	response := openSSE(t, server, "GET", "/observe", "")
-	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || response.Header.Get("Cache-Control") != "no-cache" || response.Header.Get("X-Accel-Buffering") != "no" || response.Header.Get("Connection") != "keep-alive" || response.Header.Get("Content-Length") != "" {
-		t.Fatal(response.StatusCode, response.Header)
-	}
+	assertDirectSSEHeaders(t, response)
 	fixture, err := os.ReadFile("ContractTests/fixtures/v1/observable/direct.sse")
 	if err != nil {
 		t.Fatal(err)
@@ -133,37 +124,7 @@ func TestDirectSSERealListenerMatchesIndependentFixture(t *testing.T) {
 
 func TestDirectSSEPendingFlushHTTP2AndQUERYNoStore(t *testing.T) {
 	for _, method := range []string{"GET", "QUERY"} {
-		t.Run(method, func(t *testing.T) {
-			b, err := arc.NewBuilder(arc.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			state, err := observable.NewPendingState(observable.SubjectOptions[builderModel]{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			registerAppObservation(t, b, state)
-			_, server := startSSEServer(t, b, true)
-			body := ""
-			if method == "QUERY" {
-				body = `{}`
-			}
-			// Headers must flush even without the first value or a wait timeout.
-			response := openSSE(t, server, method, "/observe?waitForFirstResult=true", body)
-			if response.ProtoMajor != 2 || response.StatusCode != 200 || response.Header.Get("Connection") != "" {
-				t.Fatal(response.Proto, response.StatusCode, response.Header)
-			}
-			if method == "QUERY" && response.Header.Get("Cache-Control") != "no-store" {
-				t.Fatal(response.Header)
-			}
-			if err := state.Publish(t.Context(), builderModel{Name: "first"}); err != nil {
-				t.Fatal(err)
-			}
-			result := readSSEResult(t, bufio.NewReader(response.Body))
-			if result["isReady"] != true || result["data"].(map[string]any)["name"] != "first" {
-				t.Fatal("synthetic pending or wrong result", result)
-			}
-		})
+		t.Run(method, func(t *testing.T) { checkDirectSSEPendingFlush(t, method) })
 	}
 }
 
@@ -198,18 +159,7 @@ func TestDirectSSEGuardSuppressesThenTerminatesWithoutFollowingData(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	allowed := readSSEResult(t, reader)
-	denied := readSSEResult(t, reader)
-	if allowed["data"].(map[string]any)["name"] != "allowed" || denied["isAuthorized"] != false || denied["data"] != nil {
-		t.Fatal(allowed, denied)
-	}
-	if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
-		t.Fatalf("post-terminal bytes %q: %v", tail, err)
-	}
-	first := []bool{(<-guarded).FirstDelivered(), (<-guarded).FirstDelivered(), (<-guarded).FirstDelivered()}
-	if !first[0] || !first[1] || first[2] {
-		t.Fatal("suppression advanced first delivery", first)
-	}
+	assertDirectSSETerminalSequence(t, reader, guarded)
 }
 
 func TestDirectSSEPreAdmissionDenialDoesNotOpenSource(t *testing.T) {
@@ -226,7 +176,8 @@ func TestDirectSSEPreAdmissionDenialDoesNotOpenSource(t *testing.T) {
 	}
 	_, server := startSSEServer(t, b, false)
 	response := openSSE(t, server, "GET", "/observe", "")
-	if response.StatusCode != 403 || !strings.HasPrefix(response.Header.Get("Content-Type"), "application/json") || calls != 0 {
+	switch {
+	case response.StatusCode != 403, !strings.HasPrefix(response.Header.Get("Content-Type"), "application/json"), calls != 0:
 		t.Fatal(response.StatusCode, response.Header, calls)
 	}
 }
@@ -270,6 +221,16 @@ func TestDirectSSEReplacesCacheablePolicyFromApplicationMiddleware(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	registerEmptySSEList(t, b)
+	_, server := startSSEServer(t, b, false)
+	response := openSSE(t, server, "GET", "/observe", "")
+	if response.StatusCode != 200 || response.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatal(response.StatusCode, response.Header)
+	}
+}
+
+func registerEmptySSEList(t *testing.T, b *arc.Builder) *observable.State[[]builderModel] {
+	t.Helper()
 	state, err := observable.NewState([]builderModel{}, observable.SubjectOptions[[]builderModel]{})
 	if err != nil {
 		t.Fatal(err)
@@ -279,9 +240,69 @@ func TestDirectSSEReplacesCacheablePolicyFromApplicationMiddleware(t *testing.T)
 	}), queries.WithPath[queries.NoArguments]("/observe")); err != nil {
 		t.Fatal(err)
 	}
-	_, server := startSSEServer(t, b, false)
-	response := openSSE(t, server, "GET", "/observe", "")
-	if response.StatusCode != 200 || response.Header.Get("Cache-Control") != "no-cache" {
+	return state
+}
+
+func assertDirectSSEHeaders(t *testing.T, response *http.Response) {
+	t.Helper()
+	switch {
+	case response.StatusCode != 200, response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8", response.Header.Get("Cache-Control") != "no-cache", response.Header.Get("X-Accel-Buffering") != "no", response.Header.Get("Connection") != "keep-alive", response.Header.Get("Content-Length") != "":
 		t.Fatal(response.StatusCode, response.Header)
+	}
+}
+
+func assertDirectSSETerminalSequence(t *testing.T, reader *bufio.Reader, guarded <-chan queries.EmissionContext) {
+	t.Helper()
+	allowed := readSSEResult(t, reader)
+	denied := readSSEResult(t, reader)
+	switch {
+	case allowed["data"].(map[string]any)["name"] != "allowed", denied["isAuthorized"] != false, denied["data"] != nil:
+		t.Fatal(allowed, denied)
+	}
+	if tail, err := io.ReadAll(reader); err != nil || len(tail) != 0 {
+		t.Fatalf("post-terminal bytes %q: %v", tail, err)
+	}
+	first := []bool{(<-guarded).FirstDelivered(), (<-guarded).FirstDelivered(), (<-guarded).FirstDelivered()}
+	switch {
+	case !first[0], !first[1], first[2]:
+		t.Fatal("suppression advanced first delivery", first)
+	}
+}
+
+func checkDirectSSEPendingFlush(t *testing.T, method string) {
+	b, err := arc.NewBuilder(arc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := observable.NewPendingState(observable.SubjectOptions[builderModel]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerAppObservation(t, b, state)
+	_, server := startSSEServer(t, b, true)
+	body := ""
+	if method == "QUERY" {
+		body = `{}`
+	}
+	// Headers must flush even without the first value or a wait timeout.
+	response := openSSE(t, server, method, "/observe?waitForFirstResult=true", body)
+	assertPendingSSEHeaders(t, response, method)
+	if err := state.Publish(t.Context(), builderModel{Name: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	result := readSSEResult(t, bufio.NewReader(response.Body))
+	if result["isReady"] != true || result["data"].(map[string]any)["name"] != "first" {
+		t.Fatal("synthetic pending or wrong result", result)
+	}
+}
+
+func assertPendingSSEHeaders(t *testing.T, response *http.Response, method string) {
+	t.Helper()
+	switch {
+	case response.ProtoMajor != 2, response.StatusCode != 200, response.Header.Get("Connection") != "":
+		t.Fatal(response.Proto, response.StatusCode, response.Header)
+	}
+	if method == "QUERY" && response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal(response.Header)
 	}
 }

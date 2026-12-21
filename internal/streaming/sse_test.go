@@ -62,8 +62,15 @@ func TestSSEFrameMatchesIndependentFixtureAndResetsEveryDeadline(t *testing.T) {
 	if w.Body.String() != string(fixture) {
 		t.Fatalf("frame = %q, want %q", w.Body.String(), fixture)
 	}
-	if len(w.deadlines) != 5 || !w.deadlines[0].IsZero() || w.deadlines[1].IsZero() || !w.deadlines[2].IsZero() || w.deadlines[3].IsZero() || !w.deadlines[4].IsZero() {
-		t.Fatal(w.deadlines)
+	assertSSEFrameDeadlines(t, w.deadlines)
+}
+
+func assertSSEFrameDeadlines(t *testing.T, deadlines []time.Time) {
+	t.Helper()
+	switch {
+	case len(deadlines) != 5, !deadlines[0].IsZero(), deadlines[1].IsZero(),
+		!deadlines[2].IsZero(), deadlines[3].IsZero(), !deadlines[4].IsZero():
+		t.Fatal(deadlines)
 	}
 }
 
@@ -109,9 +116,7 @@ func TestSSEHeadersHTTP2NoStoreAndUnsupportedCapabilities(t *testing.T) {
 	if err := writer.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if w.Header().Get("Content-Length") != "" || w.Header().Get("Connection") != "" || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal(w.Header())
-	}
+	assertSSEHTTP2Headers(t, w)
 	if _, err := streaming.NewSSEWriter(httptest.NewRecorder(), 1, time.Second); !errors.Is(err, http.ErrNotSupported) {
 		t.Fatal(err)
 	}
@@ -120,5 +125,13 @@ func TestSSEHeadersHTTP2NoStoreAndUnsupportedCapabilities(t *testing.T) {
 	before := slices.Clone(w.deadlines)
 	if err := writer.Write(ctx, []byte(`{}`)); !errors.Is(err, context.Canceled) || len(w.deadlines) != len(before) {
 		t.Fatal(err)
+	}
+}
+
+func assertSSEHTTP2Headers(t *testing.T, w *sseResponse) {
+	t.Helper()
+	switch {
+	case w.Header().Get("Content-Length") != "", w.Header().Get("Connection") != "", w.Header().Get("Cache-Control") != "no-store":
+		t.Fatal(w.Header())
 	}
 }

@@ -24,6 +24,30 @@ import (
 // instance it removed in branch-tombstones of its own event store database.
 func TestLiveRehearsalReadsProductionThroughItsOverlay(t *testing.T) {
 	f := liveProvider(t)
+	populateRehearsalOverlay(t, f)
+	app := registeredProvider[snapshot.Author](t, f, "Overlaid", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
+
+	read := readOverlayLivePage(t, f, app, false)
+	if _, total := read(t.Context(), 0, 50); total != 5 {
+		t.Fatal("production", total)
+	}
+	staging := rehearsals.WithContext(t.Context(), rehearsals.Context{Rehearsal: rehearsals.Definition{Name: "Staging"}})
+	// Production 1..5: 2 renamed, 3 deactivated (filtered out on what the rehearsal has), 4 removed, 50 added.
+	if rows, total := read(staging, 0, 50); total != 4 || !slices.Equal(sorted(rows), []string{"added", "renamed", "same", "same"}) {
+		t.Fatal(rows, total)
+	}
+	rows, total := read(staging, 0, 1)
+	switch {
+	case len(rows) != 1, rows[0] != "added", total != 4:
+		t.Fatal("sorting and paging apply to the overlaid collection", rows, total)
+	}
+	if _, total := read(rehearsals.WithContext(t.Context(), rehearsals.Context{Rehearsal: rehearsals.Definition{Name: "Trial"}}), 0, 50); total != 5 {
+		t.Fatal("a rehearsal without documents reads production", total)
+	}
+}
+
+func populateRehearsalOverlay(t *testing.T, f *providerFixture) {
+	t.Helper()
 	insertRows(t, f.collection(t, f.a, "Overlaid"), authorRows(1, 5))
 	insertRows(t, f.collection(t, f.a, mongodb.RehearsalCollectionName("Overlaid", "Staging")), []any{
 		bson.D{{Key: "_id", Value: int32(2)}, {Key: "Name", Value: "renamed"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}},
@@ -40,9 +64,11 @@ func TestLiveRehearsalReadsProductionThroughItsOverlay(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	app := registeredProvider[snapshot.Author](t, f, "Overlaid", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
+}
 
-	read := func(ctx context.Context, page, size int32) ([]string, int) {
+func readOverlayLivePage(t *testing.T, f *providerFixture, app *arc.Application, sortNames bool) func(context.Context, int32, int32) ([]string, int) {
+	t.Helper()
+	return func(ctx context.Context, page, size int32) ([]string, int) {
 		t.Helper()
 		result, err := typedSnapshotIn[snapshot.Author](t, ctx, app, f.a, paged(page, size))
 		if err != nil {
@@ -56,41 +82,20 @@ func TestLiveRehearsalReadsProductionThroughItsOverlay(t *testing.T) {
 		for _, row := range data {
 			values = append(values, row.Name)
 		}
+		if sortNames {
+			values = sorted(values)
+		}
 		return values, int(result.Details().Paging.TotalItems)
-	}
-	if _, total := read(t.Context(), 0, 50); total != 5 {
-		t.Fatal("production", total)
-	}
-	staging := rehearsals.WithContext(t.Context(), rehearsals.Context{Rehearsal: rehearsals.Definition{Name: "Staging"}})
-	// Production 1..5: 2 renamed, 3 deactivated (filtered out on what the rehearsal has), 4 removed, 50 added.
-	if rows, total := read(staging, 0, 50); total != 4 || !slices.Equal(sorted(rows), []string{"added", "renamed", "same", "same"}) {
-		t.Fatal(rows, total)
-	}
-	if rows, total := read(staging, 0, 1); len(rows) != 1 || rows[0] != "added" || total != 4 {
-		t.Fatal("sorting and paging apply to the overlaid collection", rows, total)
-	}
-	if _, total := read(rehearsals.WithContext(t.Context(), rehearsals.Context{Rehearsal: rehearsals.Definition{Name: "Trial"}}), 0, 50); total != 5 {
-		t.Fatal("a rehearsal without documents reads production", total)
 	}
 }
 
 // overlaidNames reads the names the Overlaid-style snapshot query returns in ctx, and the total.
 func overlaidNames(t *testing.T, f *providerFixture, app *arc.Application) func(context.Context) ([]string, int) {
+	t.Helper()
+	read := readOverlayLivePage(t, f, app, true)
 	return func(ctx context.Context) ([]string, int) {
 		t.Helper()
-		result, err := typedSnapshotIn[snapshot.Author](t, ctx, app, f.a, paged(0, 50))
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, ok := result.Data()
-		if !result.IsSuccess() || !ok {
-			t.Fatal(result.Details())
-		}
-		values := []string{}
-		for _, row := range data {
-			values = append(values, row.Name)
-		}
-		return sorted(values), int(result.Details().Paging.TotalItems)
+		return read(ctx, 0, 50)
 	}
 }
 
@@ -121,6 +126,25 @@ func authorRow(id int32, name string, more ...bson.E) bson.D {
 func TestLiveBranchOfProductionReadsProductionAtItsForkPoint(t *testing.T) {
 	f := liveProvider(t)
 	branch := mongodb.BranchSuffix("simulation-1")
+	populateProductionForkOverlay(t, f, branch)
+	app := registeredProvider[snapshot.Author](t, f, "Branched", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
+	read := overlaidNames(t, f, app)
+
+	if rows, total := read(t.Context()); total != 6 || !slices.Contains(rows, "changed after the fork") {
+		t.Fatal("production", rows, total)
+	}
+	forkPoint := uint64(5)
+	inBranch := mongodb.WithOverlay(t.Context(), mongodb.BranchOverlay("simulation-1", "", &forkPoint))
+	if rows, total := read(inBranch); total != 5 || !slices.Equal(rows, []string{"added", "before the fork", "same", "same", "same"}) {
+		t.Fatal("the branch reads production as it was at the fork point, less what it removed", rows, total)
+	}
+	if rows, total := read(mongodb.WithOverlay(t.Context(), mongodb.BranchOverlay("simulation-2", "", &forkPoint))); total != 4 || slices.Contains(rows, "changed after the fork") {
+		t.Fatal("another branch has nothing of its own", rows, total)
+	}
+}
+
+func populateProductionForkOverlay(t *testing.T, f *providerFixture, branch string) {
+	t.Helper()
 	insertRows(t, f.collection(t, f.a, "Branched"), []any{
 		authorRow(1, "same", bson.E{Key: mongodb.LastHandledEventSequenceNumberField, Value: handled(t, "0")}),
 		authorRow(2, "changed after the fork", bson.E{Key: mongodb.LastHandledEventSequenceNumberField, Value: handled(t, "9")}),
@@ -143,20 +167,6 @@ func TestLiveBranchOfProductionReadsProductionAtItsForkPoint(t *testing.T) {
 		tombstone(branch, "Branched"+mongodb.LayerSeparator+branch, "1"),
 	}); err != nil {
 		t.Fatal(err)
-	}
-	app := registeredProvider[snapshot.Author](t, f, "Branched", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
-	read := overlaidNames(t, f, app)
-
-	if rows, total := read(t.Context()); total != 6 || !slices.Contains(rows, "changed after the fork") {
-		t.Fatal("production", rows, total)
-	}
-	forkPoint := uint64(5)
-	inBranch := mongodb.WithOverlay(t.Context(), mongodb.BranchOverlay("simulation-1", "", &forkPoint))
-	if rows, total := read(inBranch); total != 5 || !slices.Equal(rows, []string{"added", "before the fork", "same", "same", "same"}) {
-		t.Fatal("the branch reads production as it was at the fork point, less what it removed", rows, total)
-	}
-	if rows, total := read(mongodb.WithOverlay(t.Context(), mongodb.BranchOverlay("simulation-2", "", &forkPoint))); total != 4 || slices.Contains(rows, "changed after the fork") {
-		t.Fatal("another branch has nothing of its own", rows, total)
 	}
 }
 

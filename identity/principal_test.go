@@ -20,7 +20,8 @@ func TestPrincipalSnapshot(t *testing.T) {
 	data.Claims[0].Value = "mutated"
 	p.Roles()[0] = "mutated"
 	p.Claims()[0].Value = "mutated"
-	if !p.Equal(copy) || !p.HasRole("Admin") || p.HasRole("admin") {
+	switch {
+	case !p.Equal(copy), !p.HasRole("Admin"), p.HasRole("admin"):
 		t.Fatal("snapshot or role semantics")
 	}
 	if value, ok := p.Claim("sub"); !ok || value != "first" {
@@ -32,6 +33,11 @@ func TestPrincipalSnapshot(t *testing.T) {
 	if identity.NewPrincipal(identity.PrincipalData{ID: "subject", Roles: []string{"Admin"}, Claims: []identity.Claim{{Type: "role", Value: "Admin"}}}).HasRole("Admin") {
 		t.Fatal("anonymous roles granted")
 	}
+	requirePrincipalSnapshotFields(t, p)
+}
+
+func requirePrincipalSnapshotFields(t *testing.T, p identity.Principal) {
+	t.Helper()
 	for _, changed := range []identity.PrincipalData{{ID: "different"}, {Name: "different"}, {AuthenticationType: "different"}, {Roles: []string{"Admin"}}, {Claims: []identity.Claim{{Type: "sub", Value: "second"}, {Type: "sub", Value: "first"}}}} {
 		if p.Equal(identity.NewPrincipal(changed)) {
 			t.Fatal("equality omitted fields")
@@ -41,10 +47,19 @@ func TestPrincipalSnapshot(t *testing.T) {
 
 func TestSystemRoles(t *testing.T) {
 	p := identity.System("jobs")
-	if p.ID() != "[System]" || p.Name() != "[System]" || p.AuthenticationType() != "System" || !p.HasRole("jobs") || p.HasRole("admin") {
+	switch {
+	case p.ID() != "[System]", p.Name() != "[System]", p.AuthenticationType() != "System", !p.HasRole("jobs"), p.HasRole("admin"):
 		t.Fatal("system bypass or invalid actor")
 	}
-	if got := p.Claims(); len(got) != 4 || got[1] != (identity.Claim{Type: "sub", Value: "[System]"}) || got[3].Type != "http://schemas.microsoft.com/ws/2008/06/identity/claims/role" {
+	requirePrincipalSystemClaims(t, p)
+}
+
+func requirePrincipalSystemClaims(t *testing.T, p identity.Principal) {
+	t.Helper()
+	switch got := p.Claims(); {
+	case len(got) != 4,
+		got[1] != (identity.Claim{Type: "sub", Value: "[System]"}),
+		got[3].Type != "http://schemas.microsoft.com/ws/2008/06/identity/claims/role":
 		t.Fatal(got)
 	}
 }

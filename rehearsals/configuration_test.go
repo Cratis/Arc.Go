@@ -30,13 +30,7 @@ func TestARehearsalFallsBackToProductionKeyByKey(t *testing.T) {
 	if value, ok := staging.Value("PartnerApi:ApiKey"); !ok || value != "production-key-name" {
 		t.Fatal(value)
 	}
-	section := staging.Section("PartnerApi")
-	if !slices.Equal(section.Keys(), []string{"apikey", "baseurl"}) {
-		t.Fatal(section.Keys())
-	}
-	if value, _ := section.Value("BaseUrl"); value != "https://sandbox.partner.com" {
-		t.Fatal(value)
-	}
+	assertRehearsalConfigurationSection(t, staging.Section("PartnerApi"))
 	if keys := configuration.For("").Section("").Keys(); !slices.Equal(keys, []string{"partnerapi:apikey", "partnerapi:baseurl"}) {
 		t.Fatal("production never sees rehearsal overlays", keys)
 	}
@@ -46,6 +40,16 @@ func TestARehearsalFallsBackToProductionKeyByKey(t *testing.T) {
 	}
 	ctx, _ := set.Enter(t.Context(), "Staging")
 	if value, _ := configuration.Current(ctx).Value("PartnerApi:BaseUrl"); value != "https://sandbox.partner.com" {
+		t.Fatal(value)
+	}
+}
+
+func assertRehearsalConfigurationSection(t *testing.T, section rehearsals.Section) {
+	t.Helper()
+	if !slices.Equal(section.Keys(), []string{"apikey", "baseurl"}) {
+		t.Fatal(section.Keys())
+	}
+	if value, _ := section.Value("BaseUrl"); value != "https://sandbox.partner.com" {
 		t.Fatal(value)
 	}
 }
@@ -93,7 +97,8 @@ func TestInstancesKeepOnePerRehearsalAndCloseThem(t *testing.T) {
 	production, _ := instances.For(t.Context(), "")
 	staging, _ := instances.For(t.Context(), "Staging")
 	again, _ := instances.For(t.Context(), "STAGING")
-	if production.baseURL != "https://api.partner.com" || staging.baseURL != "https://sandbox.partner.com" || again != staging || created.Load() != 2 {
+	switch {
+	case production.baseURL != "https://api.partner.com", staging.baseURL != "https://sandbox.partner.com", again != staging, created.Load() != 2:
 		t.Fatal(production, staging, created.Load())
 	}
 	if _, err := instances.For(t.Context(), "Trial"); err == nil {

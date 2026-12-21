@@ -18,44 +18,71 @@ func normalizeHost(text string) (string, error) {
 		}
 	}
 	host := strings.TrimSpace(text)
-	if strings.Contains(host, ":") {
-		name, port, err := net.SplitHostPort(host)
-		if err != nil {
-			return "", nil
-		}
-		if port == "" {
-			return "", nil
-		}
-		for _, c := range port {
-			if c < '0' || c > '9' {
-				return "", nil
-			}
-		}
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return "", nil
-		}
-		host = name
-	}
-	host = strings.ToLower(strings.Trim(host, "."))
-	if net.ParseIP(host) != nil || len(host) > 253 {
+	host, ok := stripHostPort(host)
+	if !ok {
 		return "", nil
 	}
-	for _, label := range strings.Split(host, ".") {
-		if !dnsLabel(label) {
-			return "", nil
-		}
+	host = strings.ToLower(strings.Trim(host, "."))
+	if !dnsHost(host) {
+		return "", nil
 	}
 	return host, nil
 }
+
+func stripHostPort(host string) (string, bool) {
+	if !strings.Contains(host, ":") {
+		return host, true
+	}
+	name, port, err := net.SplitHostPort(host)
+	if err != nil || !validHostPort(port) {
+		return "", false
+	}
+	return name, true
+}
+
+func validHostPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for _, c := range port {
+		if !asciiDigit(c) {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(port, 10, 16)
+	return err == nil
+}
+
+func dnsHost(host string) bool {
+	if net.ParseIP(host) != nil || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !dnsLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
 func dnsLabel(label string) bool {
-	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
 		return false
 	}
 	for _, c := range label {
-		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' {
-			continue
+		if !dnsLabelRune(c) {
+			return false
 		}
-		return false
 	}
 	return true
+}
+
+func dnsLabelRune(c rune) bool {
+	if c >= 'a' && c <= 'z' {
+		return true
+	}
+	return asciiDigit(c) || c == '-'
 }

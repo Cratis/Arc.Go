@@ -22,14 +22,8 @@ func TestDetailsFreshSnapshotAndNonAuthority(t *testing.T) {
 	calls := 0
 	provider := identity.DetailsProviderFunc[malicious](func(got context.Context, value identity.Context) (identity.Details[malicious], error) {
 		calls++
-		if got != ctx || value.ID() != "unknown" || value.Name() != "unknown" {
-			t.Error("display context")
-		}
-		claims := value.Claims()
-		claims[0].Value = "modified"
-		if value.Claims()[0].Value != "claimSubject" {
-			t.Error("claims aliased")
-		}
+		assertDetailsDisplayContext(t, got, ctx, value)
+		assertDetailsClaimIsolation(t, value)
 		return identity.Details[malicious]{IsUserAuthorized: true, Value: malicious{Roles: []string{"Admin"}, IsAuthenticated: false}}, nil
 	})
 	first, err := identity.ProvideDetails(ctx, provider)
@@ -41,20 +35,53 @@ func TestDetailsFreshSnapshotAndNonAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || !slices.Equal(second.Roles, []string{"Editor", "Reader"}) || !second.IsAuthenticated {
-		t.Fatal("view authority/caching")
-	}
+	assertDetailsFreshView(t, calls, second.Roles, second.IsAuthenticated)
 	current, _ := identity.PrincipalFrom(ctx)
 	if !current.Equal(principal) || current.ID() != "" {
 		t.Fatal("provider changed principal")
 	}
-	data, err := json.Marshal(second)
+	assertDetailsViewWire(t, second)
+}
+
+func assertDetailsViewWire[T any](t *testing.T, view identity.View[T]) {
+	t.Helper()
+	data, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := `{"id":"unknown","name":"unknown","isAuthenticated":true,"isAuthorized":true,"roles":["Editor","Reader"],"details":{"isAuthenticated":false,"roles":["Admin"]}}`
 	if string(data) != want {
 		t.Fatalf("wire=%s", data)
+	}
+}
+
+func assertDetailsDisplayContext(t *testing.T, got, want context.Context, value identity.Context) {
+	t.Helper()
+	if got != want {
+		t.Error("display context")
+		return
+	}
+	if value.ID() != "unknown" || value.Name() != "unknown" {
+		t.Error("display context")
+	}
+}
+
+func assertDetailsClaimIsolation(t *testing.T, value identity.Context) {
+	t.Helper()
+	claims := value.Claims()
+	claims[0].Value = "modified"
+	if value.Claims()[0].Value != "claimSubject" {
+		t.Error("claims aliased")
+	}
+}
+
+func assertDetailsFreshView(t *testing.T, calls int, roles []string, authenticated bool) {
+	t.Helper()
+	if calls != 2 {
+		t.Fatal("view authority/caching")
+	}
+	if !slices.Equal(roles, []string{"Editor", "Reader"}) || !authenticated {
+		t.Fatal("view authority/caching")
 	}
 }
 
@@ -114,10 +141,15 @@ func TestDetailsDenialErrorsAndCancellation(t *testing.T) {
 	if _, err := identity.ProvideDetails(ctx, nilFunc); !errors.Is(err, identity.ErrInvalidProvider) {
 		t.Fatal(err)
 	}
+	assertDetailsProviderFailures(t, ctx)
+}
+
+func assertDetailsProviderFailures(t *testing.T, ctx context.Context) {
+	t.Helper()
 	sentinel := errors.New("application error")
-	provider = func(context.Context, identity.Context) (identity.Details[any], error) {
+	provider := identity.DetailsProviderFunc[any](func(context.Context, identity.Context) (identity.Details[any], error) {
 		return identity.Details[any]{IsUserAuthorized: true}, sentinel
-	}
+	})
 	if _, err := identity.ProvideDetails(ctx, provider); err != sentinel {
 		t.Fatal(err)
 	}
@@ -133,6 +165,14 @@ func TestDetailsDenialErrorsAndCancellation(t *testing.T) {
 
 func TestViewNilDetailsAndBoundedRecursion(t *testing.T) {
 	view := identity.View[any]{}
+	assertDetailsEmptyViewWire(t, view)
+	view.Details = &view
+	assertDetailsViewRecursionBound(t, view)
+	assertDetailsViewEncoderError(t, view)
+}
+
+func assertDetailsEmptyViewWire(t *testing.T, view identity.View[any]) {
+	t.Helper()
 	data, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -140,10 +180,17 @@ func TestViewNilDetailsAndBoundedRecursion(t *testing.T) {
 	if string(data) != `{"id":"","name":"","isAuthenticated":false,"isAuthorized":false,"roles":[],"details":null}` {
 		t.Fatal(string(data))
 	}
-	view.Details = &view
+}
+
+func assertDetailsViewRecursionBound(t *testing.T, view identity.View[any]) {
+	t.Helper()
 	if _, err := json.Marshal(view); err == nil || !strings.Contains(err.Error(), "nesting") {
 		t.Fatal("cyclic details", err)
 	}
+}
+
+func assertDetailsViewEncoderError(t *testing.T, view identity.View[any]) {
+	t.Helper()
 	sentinel := errors.New("encoding failed")
 	if _, err := view.MarshalJSONWith(func(any) ([]byte, error) { return nil, sentinel }); err != sentinel {
 		t.Fatal(err)

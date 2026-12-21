@@ -42,8 +42,13 @@ func TestRequestCompletionSanitizesBeforeHostLogHandler(t *testing.T) {
 	r := httptest.NewRequest("GET", "/unmatched", nil)
 	r.Method = "GET\r\nFORGED\x00\x1b\u0085\u2028"
 	a.ServeHTTP(httptest.NewRecorder(), r)
+	assertCompletionLogMethod(t, h.record)
+}
+
+func assertCompletionLogMethod(t *testing.T, record slog.Record) {
+	t.Helper()
 	found := false
-	h.record.Attrs(func(attr slog.Attr) bool {
+	record.Attrs(func(attr slog.Attr) bool {
 		if attr.Key == "method" {
 			found = true
 			if got, want := attr.Value.String(), `GET\r\nFORGED\x00\x1b\u0085\u2028`; got != want {
@@ -81,23 +86,34 @@ func TestSnapshotFailureSanitizesBeforeHostLogHandler(t *testing.T) {
 	if !errors.Is(err, failure) || !result.HasExceptions() {
 		t.Fatalf("query failure changed: result=%+v, error=%v", result, err)
 	}
+	assertSnapshotFailureLog(t, h.records, failure)
+}
+
+func assertSnapshotFailureLog(t *testing.T, records []slog.Record, failure error) {
+	t.Helper()
 	found := false
-	for _, record := range h.records {
+	for _, record := range records {
 		if record.Message != "query failed" {
 			continue
 		}
 		record.Attrs(func(attr slog.Attr) bool {
 			if attr.Key == "error" {
 				found = true
-				logged, ok := attr.Value.Any().(error)
-				if !ok || !errors.Is(logged, failure) || logged.Error() != `argument\r\nFORGED\t\x00\x1b\u0085\u2029` {
-					t.Fatalf("unsafe or unclassified logged error: %v", attr.Value)
-				}
+				assertLoggedSnapshotError(t, attr.Value, failure)
 			}
 			return true
 		})
 	}
 	if !found {
 		t.Fatal("snapshot failure log missing error attribute")
+	}
+}
+
+func assertLoggedSnapshotError(t *testing.T, value slog.Value, failure error) {
+	t.Helper()
+	logged, ok := value.Any().(error)
+	switch {
+	case !ok, !errors.Is(logged, failure), logged.Error() != `argument\r\nFORGED\t\x00\x1b\u0085\u2029`:
+		t.Fatalf("unsafe or unclassified logged error: %v", value)
 	}
 }

@@ -4,6 +4,7 @@
 package arc_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -39,10 +40,7 @@ func TestLocalizationIsOptInAndRequestScoped(t *testing.T) {
 	}
 	app := localizedHandler(t, &arc.LocalizationOptions{Languages: []string{"en", "fr"}, Default: "en"}, handler)
 	plain := localizedHandler(t, nil, handler)
-	for _, tc := range []struct {
-		name, tag, want, vary string
-		app                   *arc.Application
-	}{
+	for _, tc := range []localizedRequestCase{
 		{"plain", "fr", "", "Origin", plain},
 		{"English", "en", "en", "Origin, Accept-Language", app},
 		{"French", "fr", "fr", "Origin, Accept-Language", app},
@@ -54,12 +52,23 @@ func TestLocalizationIsOptInAndRequestScoped(t *testing.T) {
 				r := httptest.NewRequest(http.MethodGet, "/localized?_cratisUiCulture=en", nil)
 				r.Header.Set("Accept-Language", tc.tag)
 				tc.app.ServeHTTP(w, r)
-				h := w.Result().Header
-				if w.Code != http.StatusBadRequest || h.Get("Content-Language") != tc.want || h.Get("X-Observed-Language") != tc.want || h.Get("Vary") != tc.vary {
-					t.Fatalf("status/headers: %d %v", w.Code, h)
-				}
+				assertLocalizedRequestHeaders(t, w, tc)
 			}
 		})
+	}
+}
+
+type localizedRequestCase struct {
+	name, tag, want, vary string
+	app                   *arc.Application
+}
+
+func assertLocalizedRequestHeaders(t *testing.T, w *httptest.ResponseRecorder, tc localizedRequestCase) {
+	t.Helper()
+	h := w.Result().Header
+	switch {
+	case w.Code != http.StatusBadRequest, h.Get("Content-Language") != tc.want, h.Get("X-Observed-Language") != tc.want, h.Get("Vary") != tc.vary:
+		t.Fatalf("status/headers: %d %v", w.Code, h)
 	}
 }
 
@@ -109,17 +118,26 @@ func TestCatalogRendersForTwoRecipientsOutsideARequest(t *testing.T) {
 		t.Fatalf("after Build: %v", err)
 	}
 	parent := t.Context()
-	for _, tc := range []struct{ tag, id, want string }{
+	for _, tc := range []recipientCatalogCase{
 		{"en", "notice", "Saved"}, {"fr", "notice", "Enregistré"}, {"fr-CA", "notice", "Enregistré"},
 		{"fr-CA", "other", "Autre"}, {"fr-CA", "default-only", "Default"}, {"no", "notice", "Enregistré"}, {"", "notice", "Saved"},
 	} {
-		ctx := arc.WithUILanguage(parent, tc.tag)
-		if got, ok := a.Message(ctx, tc.id); !ok || got != tc.want || arc.UILanguage(parent) != "" {
-			t.Fatalf("recipient %q: %q (found %t), parent %q", tc.tag, got, ok, arc.UILanguage(parent))
-		}
+		assertRecipientCatalogMessage(t, parent, a, tc)
 	}
 	if _, ok := a.Message(parent, "new"); ok {
 		t.Fatal("partially applied rejected catalog")
+	}
+}
+
+type recipientCatalogCase struct{ tag, id, want string }
+
+func assertRecipientCatalogMessage(t *testing.T, parent context.Context, app *arc.Application, tc recipientCatalogCase) {
+	t.Helper()
+	ctx := arc.WithUILanguage(parent, tc.tag)
+	got, ok := app.Message(ctx, tc.id)
+	switch {
+	case !ok, got != tc.want, arc.UILanguage(parent) != "":
+		t.Fatalf("recipient %q: %q (found %t), parent %q", tc.tag, got, ok, arc.UILanguage(parent))
 	}
 }
 
@@ -133,9 +151,10 @@ func TestWebSocketUpgradeSendsLocalizedHeaders(t *testing.T) {
 	_, server := startSSEServer(t, b, false)
 	_, response := openWireWS(t, server, wsHub+"?_cratisUiCulture=fr", http.Header{"Accept-Language": {"en"}})
 	vary := strings.FieldsFunc(strings.Join(response.Header.Values("Vary"), ","), func(c rune) bool { return c == ',' || c == ' ' })
-	if response.StatusCode != http.StatusSwitchingProtocols || response.Header.Get("Content-Language") != "fr" ||
-		!slices.Contains(vary, "Accept-Language") || !slices.Contains(vary, "Cookie") ||
-		response.Header.Get("Cache-Control") != "no-store, private" {
+	switch {
+	case response.StatusCode != http.StatusSwitchingProtocols, response.Header.Get("Content-Language") != "fr",
+		!slices.Contains(vary, "Accept-Language"), !slices.Contains(vary, "Cookie"),
+		response.Header.Get("Cache-Control") != "no-store, private":
 		t.Fatalf("upgrade: %d %v", response.StatusCode, response.Header)
 	}
 }
@@ -174,11 +193,16 @@ func TestLocalizationIsolatesOverlappingRequests(t *testing.T) {
 	for range 2 {
 		select {
 		case got := <-results:
-			if got[1] != got[0] || got[2] != got[0] {
-				t.Errorf("request, response header, and context tags differ: %v", got)
-			}
+			assertOverlappingRequestLanguages(t, got)
 		case <-timeout.C:
 			t.Fatal("requests did not complete")
 		}
+	}
+}
+
+func assertOverlappingRequestLanguages(t *testing.T, got [3]string) {
+	t.Helper()
+	if got[1] != got[0] || got[2] != got[0] {
+		t.Errorf("request, response header, and context tags differ: %v", got)
 	}
 }

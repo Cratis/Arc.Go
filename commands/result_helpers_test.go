@@ -23,9 +23,7 @@ func TestMergeAndJoinedFailureClassification(t *testing.T) {
 	joined := errors.Join(validation.Reject(validation.Result{Severity: validation.Error, Message: "safe rule"}), cause)
 	fragment := commands.FromError[commands.NoResponse](correlation.ID{}, joined)
 	result := commands.Merge(commands.WithResponse(id, 42), fragment, commands.Unauthorized(correlation.ID{}, "first"), commands.Unauthorized(correlation.ID{}, "second"))
-	if result.IsAuthorized() || result.IsValid() || !result.HasExceptions() || result.Details().CorrelationID != id || result.Details().AuthorizationFailureReason != "first" {
-		t.Fatal(result.Details())
-	}
+	assertMergedResultDetails(t, result, id)
 	if _, ok := result.Response(); ok {
 		t.Fatal("merge retained failed response")
 	}
@@ -37,6 +35,15 @@ func TestMergeAndJoinedFailureClassification(t *testing.T) {
 		t.Fatal(denied.Details())
 	}
 }
+func assertMergedResultDetails(t *testing.T, result commands.Result[int], id correlation.ID) {
+	t.Helper()
+	switch {
+	case result.IsAuthorized(), result.IsValid(), !result.HasExceptions(),
+		result.Details().CorrelationID != id, result.Details().AuthorizationFailureReason != "first":
+		t.Fatal(result.Details())
+	}
+}
+
 func TestExceptionFragmentsAreRedacted(t *testing.T) {
 	var r commands.Registry
 	must(t, commands.Register[Clear](&r))
@@ -48,7 +55,8 @@ func TestExceptionFragmentsAreRedacted(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{})
 	result, err := p.Execute(t.Context(), Clear{})
 	must(t, err)
-	if !result.HasExceptions() || result.Details().ExceptionMessages[0] == "secret" || result.Details().ExceptionStackTrace != "" {
+	switch {
+	case !result.HasExceptions(), result.Details().ExceptionMessages[0] == "secret", result.Details().ExceptionStackTrace != "":
 		t.Fatal(result.Details())
 	}
 }

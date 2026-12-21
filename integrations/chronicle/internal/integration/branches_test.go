@@ -126,27 +126,14 @@ func TestBranchesThroughArc(t *testing.T) {
 	id := newBranchID(t)
 	simulation, err := all.Start(ctx, "Simulation", id, lease, "pricing")
 	require(t, err)
-	if simulation.Name() != "Simulation" || simulation.ID() != id || !strings.EqualFold(simulation.Origin(), "Main") || simulation.Rehearsal() != "" ||
-		!slices.Equal(simulation.Tags(), []string{"pricing"}) || simulation.Lease() != lease || simulation.Status() != branches.Active {
-		t.Fatal("the branch starts from production with what the application supplied", simulation.Name(), simulation.ID(), simulation.Origin(), simulation.Tags(), simulation.Lease(), simulation.Status())
-	}
+	assertProductionBranchMetadata(t, simulation, id, lease)
 	namespace := integration.Namespace(simulation.Namespace())
 	if namespace != integration.Namespace("Default~main~"+branchSuffix(id)) {
 		t.Fatal("Chronicle addresses a branch of production as {namespace}~main~{branch}", namespace, branchSuffix(id))
 	}
-	if overlayID, rehearsal, forkPoint := simulation.ReadModelOverlay(); overlayID != string(id) || rehearsal != "" || forkPoint == nil || *forkPoint != uint64(simulation.ForkPoint()) {
-		t.Fatal("a branch of production reads production at its fork point", overlayID, rehearsal, forkPoint)
-	}
-	found, ok, err := all.Get(ctx, "Simulation", id)
-	require(t, err)
-	if !ok || found.Namespace() != simulation.Namespace() {
-		t.Fatal("the branch is found by its name and id")
-	}
-	open, err := all.ListOpen(ctx, "Simulation")
-	require(t, err)
-	if len(open) != 1 || open[0].ID() != id {
-		t.Fatal("the branch is open", open)
-	}
+	assertProductionBranchOverlay(t, simulation, id)
+	assertSimulationBranchFound(t, ctx, all, simulationLookup{id: id, branch: simulation})
+	assertSimulationBranchIsOpen(t, ctx, all, id)
 
 	inBranch, err := simulation.Enter(ctx)
 	require(t, err)
@@ -155,49 +142,16 @@ func TestBranchesThroughArc(t *testing.T) {
 		t.Fatal("work in a branch cannot start another branch", err)
 	}
 
-	// A caller cannot select the branch: the header is ignored and the work runs in production.
-	request := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(`{"id":"selected","name":"selected"}`)).WithContext(ctx)
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set(rehearsals.BranchHeader, string(namespace))
-	response := httptest.NewRecorder()
-	app.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatal(response.Code, response.Body.String())
-	}
+	postBookWithBranchHeader(t, ctx, app, namespace)
 	if got := booked(t, ctx, production, "selected"); !slices.Equal(got, []string{"selected"}) {
 		t.Fatal("x-cratis-branch is never read from a caller", got)
 	}
 
-	if got := booked(t, ctx, production, "simulated"); !slices.Equal(got, []string{"before"}) {
-		t.Fatal("work in a branch never lands in production", got)
-	}
-	store, err := simulation.EventStore(ctx)
-	require(t, err)
-	// A branch of production reads production up to its fork point, then its own events.
-	if got := booked(t, ctx, store, "simulated"); !slices.Equal(got, []string{"before", "simulated"}) {
-		t.Fatal("work in the branch appends to the branch", got)
-	}
-	if got := appendedIn(t, ctx, store, "simulated"); !slices.Equal(got, []string{"", "Simulation/" + string(id)}) {
-		t.Fatal("the branch's own events carry the branch, production's events read through it carry none", got)
-	}
+	assertSimulatedBookingsStayOutOfProduction(t, ctx, production)
+	assertSimulatedBookingsStayInBranch(t, ctx, simulation, id)
 
-	renewed, err := simulation.Renew(ctx)
-	require(t, err)
-	if renewed.Status() != branches.Active || renewed.LeaseExpires().Before(simulation.LeaseExpires()) {
-		t.Fatal("renewing extends the lease", renewed.Status(), renewed.LeaseExpires(), simulation.LeaseExpires())
-	}
-	merged, err := renewed.Merge(ctx)
-	require(t, err)
-	if merged.Status() != branches.Merged {
-		t.Fatal("merging ends the branch", merged.Status())
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for got := booked(t, ctx, production, "simulated"); len(got) != 2 || got[0] != "before" || !strings.HasPrefix(got[1], "simulated"); got = booked(t, ctx, production, "simulated") {
-		if time.Now().After(deadline) {
-			t.Fatal("the merged branch's events reach production", got)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	mergeSimulationBranch(t, ctx, simulation)
+	awaitSimulatedBookings(t, ctx, production)
 }
 
 // TestBranchesOfARehearsalThroughArc starts a branch while the work runs in a rehearsal, which
@@ -210,15 +164,7 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 	id := newBranchID(t)
 	trial, err := all.Start(staging, "Trial", id, lease)
 	require(t, err)
-	if trial.Rehearsal() != "Staging" || !rehearsals.Name(trial.Origin()).Matches("Staging") {
-		t.Fatal("a branch started in a rehearsal is a branch of the rehearsal", trial.Origin())
-	}
-	if !strings.EqualFold(string(trial.Namespace()), "Default~staging~"+branchSuffix(id)) {
-		t.Fatal("Chronicle addresses a branch of a rehearsal as {namespace}~{rehearsal}~{branch}", trial.Namespace())
-	}
-	if _, rehearsal, forkPoint := trial.ReadModelOverlay(); rehearsal != "Staging" || forkPoint != nil {
-		t.Fatal("a branch of a rehearsal reads the rehearsal live", rehearsal, forkPoint)
-	}
+	assertRehearsalBranchOrigin(t, trial, id)
 
 	inBranch, err := trial.Enter(ctx)
 	require(t, err)
@@ -232,6 +178,144 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 	if _, err := all.Start(inBranch, "Trial", newBranchID(t), lease); !errors.Is(err, integration.ErrBranchCannotStartInABranch) {
 		t.Fatal("work in a branch cannot start another branch", err)
 	}
+	assertTrialBookingsStayInBranch(t, ctx, trial, id)
+	assertTrialBookingsStayOutOfBaseStores(t, ctx, production)
+
+	assertRehearsalCannotMerge(t, ctx, all)
+	discardTrialBranch(t, ctx, trial)
+	open, err := all.ListOpen(staging, "Trial")
+	require(t, err)
+	if len(open) != 0 {
+		t.Fatal("a discarded branch is not open", open)
+	}
+}
+
+type simulationLookup struct {
+	id     branches.ID
+	branch *sdk.Branch
+}
+
+func assertSimulationBranchFound(t *testing.T, ctx context.Context, all *sdk.Branches, lookup simulationLookup) {
+	t.Helper()
+	found, ok, err := all.Get(ctx, "Simulation", lookup.id)
+	require(t, err)
+	if !ok || found.Namespace() != lookup.branch.Namespace() {
+		t.Fatal("the branch is found by its name and id")
+	}
+}
+
+func assertSimulationBranchIsOpen(t *testing.T, ctx context.Context, all *sdk.Branches, id branches.ID) {
+	t.Helper()
+	open, err := all.ListOpen(ctx, "Simulation")
+	require(t, err)
+	if len(open) != 1 || open[0].ID() != id {
+		t.Fatal("the branch is open", open)
+	}
+}
+
+func postBookWithBranchHeader(t *testing.T, ctx context.Context, app *arc.Application, namespace integration.Namespace) {
+	t.Helper()
+	// A caller cannot select the branch: the header is ignored and the work runs in production.
+	request := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(`{"id":"selected","name":"selected"}`)).WithContext(ctx)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(rehearsals.BranchHeader, string(namespace))
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatal(response.Code, response.Body.String())
+	}
+}
+
+func mergeSimulationBranch(t *testing.T, ctx context.Context, simulation *sdk.Branch) {
+	t.Helper()
+	renewed, err := simulation.Renew(ctx)
+	require(t, err)
+	if renewed.Status() != branches.Active || renewed.LeaseExpires().Before(simulation.LeaseExpires()) {
+		t.Fatal("renewing extends the lease", renewed.Status(), renewed.LeaseExpires(), simulation.LeaseExpires())
+	}
+	merged, err := renewed.Merge(ctx)
+	require(t, err)
+	if merged.Status() != branches.Merged {
+		t.Fatal("merging ends the branch", merged.Status())
+	}
+}
+
+func awaitSimulatedBookings(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for got := booked(t, ctx, production, "simulated"); !containsMergedSimulation(got); got = booked(t, ctx, production, "simulated") {
+		if time.Now().After(deadline) {
+			t.Fatal("the merged branch's events reach production", got)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func assertRehearsalBranchOrigin(t *testing.T, trial *sdk.Branch, id branches.ID) {
+	t.Helper()
+	if trial.Rehearsal() != "Staging" || !rehearsals.Name(trial.Origin()).Matches("Staging") {
+		t.Fatal("a branch started in a rehearsal is a branch of the rehearsal", trial.Origin())
+	}
+	if !strings.EqualFold(string(trial.Namespace()), "Default~staging~"+branchSuffix(id)) {
+		t.Fatal("Chronicle addresses a branch of a rehearsal as {namespace}~{rehearsal}~{branch}", trial.Namespace())
+	}
+	if _, rehearsal, forkPoint := trial.ReadModelOverlay(); rehearsal != "Staging" || forkPoint != nil {
+		t.Fatal("a branch of a rehearsal reads the rehearsal live", rehearsal, forkPoint)
+	}
+}
+
+func assertRehearsalCannotMerge(t *testing.T, ctx context.Context, all *sdk.Branches) {
+	t.Helper()
+	if err := all.MergeRehearsal(ctx, "staging"); err == nil {
+		t.Fatal("a rehearsal registered without merging cannot be merged")
+	}
+}
+
+func discardTrialBranch(t *testing.T, ctx context.Context, trial *sdk.Branch) {
+	t.Helper()
+	discarded, err := trial.Discard(ctx)
+	require(t, err)
+	if discarded.Status() != branches.Discarded {
+		t.Fatal("discarding ends the branch", discarded.Status())
+	}
+}
+
+func assertProductionBranchMetadata(t *testing.T, simulation *sdk.Branch, id branches.ID, lease branches.Lease) {
+	t.Helper()
+	switch {
+	case simulation.Name() != "Simulation", simulation.ID() != id, !strings.EqualFold(simulation.Origin(), "Main"), simulation.Rehearsal() != "",
+		!slices.Equal(simulation.Tags(), []string{"pricing"}), simulation.Lease() != lease, simulation.Status() != branches.Active:
+		t.Fatal("the branch starts from production with what the application supplied", simulation.Name(), simulation.ID(), simulation.Origin(), simulation.Tags(), simulation.Lease(), simulation.Status())
+	}
+}
+
+func assertProductionBranchOverlay(t *testing.T, simulation *sdk.Branch, id branches.ID) {
+	t.Helper()
+	switch overlayID, rehearsal, forkPoint := simulation.ReadModelOverlay(); {
+	case overlayID != string(id), rehearsal != "", forkPoint == nil, *forkPoint != uint64(simulation.ForkPoint()):
+		t.Fatal("a branch of production reads production at its fork point", overlayID, rehearsal, forkPoint)
+	}
+}
+
+func containsMergedSimulation(bookings []string) bool {
+	return len(bookings) == 2 && bookings[0] == "before" && strings.HasPrefix(bookings[1], "simulated")
+}
+
+func assertSimulatedBookingsStayInBranch(t *testing.T, ctx context.Context, simulation *sdk.Branch, id branches.ID) {
+	t.Helper()
+	store, err := simulation.EventStore(ctx)
+	require(t, err)
+	// A branch of production reads production up to its fork point, then its own events.
+	if got := booked(t, ctx, store, "simulated"); !slices.Equal(got, []string{"before", "simulated"}) {
+		t.Fatal("work in the branch appends to the branch", got)
+	}
+	if got := appendedIn(t, ctx, store, "simulated"); !slices.Equal(got, []string{"", "Simulation/" + string(id)}) {
+		t.Fatal("the branch's own events carry the branch, production's events read through it carry none", got)
+	}
+}
+
+func assertTrialBookingsStayInBranch(t *testing.T, ctx context.Context, trial *sdk.Branch, id branches.ID) {
+	t.Helper()
 	store, err := trial.EventStore(ctx)
 	require(t, err)
 	if got := booked(t, ctx, store, "trial"); !slices.Equal(got, []string{"branched"}) {
@@ -240,6 +324,17 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 	if got := appendedIn(t, ctx, store, "trial"); !slices.Equal(got, []string{"Trial/" + string(id)}) {
 		t.Fatal("the branch's own events carry the branch", got)
 	}
+}
+
+func assertSimulatedBookingsStayOutOfProduction(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
+	if got := booked(t, ctx, production, "simulated"); !slices.Equal(got, []string{"before"}) {
+		t.Fatal("work in a branch never lands in production", got)
+	}
+}
+
+func assertTrialBookingsStayOutOfBaseStores(t *testing.T, ctx context.Context, production *chronicle.EventStore) {
+	t.Helper()
 	rehearsal, err := production.Branches().ForRehearsal(ctx, "Staging")
 	require(t, err)
 	if got := booked(t, ctx, rehearsal, "trial"); len(got) != 0 {
@@ -247,20 +342,5 @@ func TestBranchesOfARehearsalThroughArc(t *testing.T) {
 	}
 	if got := booked(t, ctx, production, "trial"); len(got) != 0 {
 		t.Fatal("work in a branch of a rehearsal stays out of production", got)
-	}
-
-	if err := all.MergeRehearsal(ctx, "staging"); err == nil {
-		t.Fatal("a rehearsal registered without merging cannot be merged")
-	}
-
-	discarded, err := trial.Discard(ctx)
-	require(t, err)
-	if discarded.Status() != branches.Discarded {
-		t.Fatal("discarding ends the branch", discarded.Status())
-	}
-	open, err := all.ListOpen(staging, "Trial")
-	require(t, err)
-	if len(open) != 0 {
-		t.Fatal("a discarded branch is not open", open)
 	}
 }

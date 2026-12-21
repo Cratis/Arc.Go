@@ -26,16 +26,29 @@ func TestCommandDecodeFreshAndSafe(t *testing.T) {
 	}
 	for _, body := range []string{"", "null", "[]", "42", `{"name":true}`, `{"name":"secret"} {}`, "{"} {
 		_, err := registration.Decode([]byte(body))
-		var failure validation.Failure
-		var decode *commands.DecodeError
-		if !errors.As(err, &failure) || !errors.As(err, &decode) || decode.Cause == nil {
-			t.Fatalf("unsafe decode %q: %v", body, err)
-		}
-		if got := failure.ValidationResults(); len(got) != 1 || got[0].Reason != validation.MalformedRequest || got[0].Message != "The request body could not be read or is not valid for this command." {
-			t.Fatal(got)
-		}
+		assertMalformedCommandDecode(t, body, err)
 	}
 }
+
+func assertMalformedCommandDecode(t *testing.T, body string, err error) {
+	t.Helper()
+	var failure validation.Failure
+	var decode *commands.DecodeError
+	if !errors.As(err, &failure) || !errors.As(err, &decode) {
+		t.Fatalf("unsafe decode %q: %v", body, err)
+	}
+	if decode.Cause == nil {
+		t.Fatalf("unsafe decode %q: %v", body, err)
+	}
+	got := failure.ValidationResults()
+	if len(got) != 1 {
+		t.Fatal(got)
+	}
+	if got[0].Reason != validation.MalformedRequest || got[0].Message != "The request body could not be read or is not valid for this command." {
+		t.Fatal(got)
+	}
+}
+
 func FuzzCommandDecode(f *testing.F) {
 	var r commands.Registry
 	if err := commands.Register(&r, commands.Handle(Rename.Handle)); err != nil {

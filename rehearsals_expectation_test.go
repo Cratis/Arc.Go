@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -25,16 +26,18 @@ import (
 const expectedRehearsalHeader = "x-cratis-expected-rehearsal"
 const expectationCorrelation = "c37b5ab5-7a22-46ad-b617-a785d1e0a477"
 
+type rehearsalExpectationCase struct {
+	name        string
+	selected    string
+	expected    []string
+	production  bool
+	status      int
+	effective   string
+	auditAction auditing.Action
+}
+
 func TestRehearsalExpectation(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		selected    string
-		expected    []string
-		production  bool
-		status      int
-		effective   string
-		auditAction auditing.Action
-	}{
+	for _, tc := range []rehearsalExpectationCase{
 		{name: "no claim", selected: "Staging", status: http.StatusOK, effective: "Staging", auditAction: auditing.NonDefaultContextAccepted},
 		{name: "rehearsal matches regardless of case and whitespace", selected: "staging", expected: []string{" \tsTaGiNg\t "}, status: http.StatusOK, effective: "Staging", auditAction: auditing.NonDefaultContextAccepted},
 		{name: "production matches", expected: []string{"production"}, status: http.StatusOK, effective: "production"},
@@ -48,33 +51,8 @@ func TestRehearsalExpectation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			audit := &recordedAudit{}
-			options := arc.Options{Environment: "Development", Authentication: []authentication.Handler{authentication.HostPrincipal()}, Audit: audit}
-			if tc.production {
-				options.Environment = "Production"
-			}
-			b, err := arc.NewBuilder(options)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := b.WithRehearsal(rehearsals.Definition{Name: "Staging"}); err != nil {
-				t.Fatal(err)
-			}
 			var handledIn []string
-			if err := commands.Register[dockVessel](b, commands.Invoke(func(ctx context.Context, _ *commands.Invocation, _ dockVessel) (string, error) {
-				rehearsal := rehearsals.FromContext(ctx)
-				name := string(rehearsal.Name())
-				if rehearsal.IsProduction() {
-					name = "production"
-				}
-				handledIn = append(handledIn, name)
-				return "docked", nil
-			}), commands.WithPath[dockVessel]("/dock")); err != nil {
-				t.Fatal(err)
-			}
-			a, err := buildStarted(t, b)
-			if err != nil {
-				t.Fatal(err)
-			}
+			a := startRehearsalExpectationApp(t, tc.production, audit, &handledIn)
 
 			headers := []string{correlation.DefaultHeader, expectationCorrelation}
 			if tc.selected != "" {
@@ -84,32 +62,77 @@ func TestRehearsalExpectation(t *testing.T) {
 				headers = append(headers, expectedRehearsalHeader, value)
 			}
 			w := send(a, http.MethodPost, "/dock", &rehearser, headers...)
-
-			var wantHandled []string
-			if tc.status == http.StatusOK {
-				wantHandled = []string{tc.effective}
-			}
-			if !slices.Equal(handledIn, wantHandled) {
-				t.Errorf("command ran in %v, want %v", handledIn, wantHandled)
-			}
-			var wantAudit []auditing.Action
-			if tc.auditAction != 0 {
-				wantAudit = []auditing.Action{tc.auditAction}
-			}
-			if actions := audit.actions(); !slices.Equal(actions, wantAudit) {
-				t.Errorf("audit actions = %v, want %v", actions, wantAudit)
-			}
-			if w.Code != tc.status {
-				t.Fatalf("status = %d, want %d: %s", w.Code, tc.status, w.Body.String())
-			}
-			if tc.status != http.StatusOK {
-				want := map[string]string{"refusal": "switching-not-allowed"}
-				if tc.status == http.StatusConflict {
-					want = map[string]string{"refusal": "rehearsal-mismatch", "effective": tc.effective}
-				}
-				assertExpectationRefusal(t, w.Header(), json.NewDecoder(w.Body), want)
-			}
+			assertRehearsalExpectationHandled(t, tc, handledIn)
+			assertRehearsalExpectationAudit(t, audit, tc.auditAction)
+			assertRehearsalExpectationHTTP(t, w, tc)
 		})
+	}
+}
+
+func startRehearsalExpectationApp(t *testing.T, production bool, audit *recordedAudit, handledIn *[]string) *arc.Application {
+	t.Helper()
+	options := arc.Options{Environment: "Development", Authentication: []authentication.Handler{authentication.HostPrincipal()}, Audit: audit}
+	if production {
+		options.Environment = "Production"
+	}
+	b, err := arc.NewBuilder(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WithRehearsal(rehearsals.Definition{Name: "Staging"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.Register[dockVessel](b, commands.Invoke(func(ctx context.Context, _ *commands.Invocation, _ dockVessel) (string, error) {
+		rehearsal := rehearsals.FromContext(ctx)
+		name := string(rehearsal.Name())
+		if rehearsal.IsProduction() {
+			name = "production"
+		}
+		*handledIn = append(*handledIn, name)
+		return "docked", nil
+	}), commands.WithPath[dockVessel]("/dock")); err != nil {
+		t.Fatal(err)
+	}
+	a, err := buildStarted(t, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func assertRehearsalExpectationHandled(t *testing.T, tc rehearsalExpectationCase, handledIn []string) {
+	t.Helper()
+	var wantHandled []string
+	if tc.status == http.StatusOK {
+		wantHandled = []string{tc.effective}
+	}
+	if !slices.Equal(handledIn, wantHandled) {
+		t.Errorf("command ran in %v, want %v", handledIn, wantHandled)
+	}
+}
+
+func assertRehearsalExpectationAudit(t *testing.T, audit *recordedAudit, action auditing.Action) {
+	t.Helper()
+	var wantAudit []auditing.Action
+	if action != 0 {
+		wantAudit = []auditing.Action{action}
+	}
+	if actions := audit.actions(); !slices.Equal(actions, wantAudit) {
+		t.Errorf("audit actions = %v, want %v", actions, wantAudit)
+	}
+}
+
+func assertRehearsalExpectationHTTP(t *testing.T, w *httptest.ResponseRecorder, tc rehearsalExpectationCase) {
+	t.Helper()
+	if w.Code != tc.status {
+		t.Fatalf("status = %d, want %d: %s", w.Code, tc.status, w.Body.String())
+	}
+	if tc.status != http.StatusOK {
+		want := map[string]string{"refusal": "switching-not-allowed"}
+		if tc.status == http.StatusConflict {
+			want = map[string]string{"refusal": "rehearsal-mismatch", "effective": tc.effective}
+		}
+		assertExpectationRefusal(t, w.Header(), json.NewDecoder(w.Body), want)
 	}
 }
 
@@ -144,29 +167,41 @@ func TestRehearsalExpectationRefusesStreamsBeforeOpening(t *testing.T) {
 			} else {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+tc.path, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				request.Header = headers
-				request.Header.Set("Accept", "text/event-stream")
+				request := newRehearsalExpectationSSERequest(t, ctx, server.URL+tc.path, headers)
+				var err error
 				response, err = server.Client().Do(request)
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
 			defer func() { _ = response.Body.Close() }()
-			if response.StatusCode != http.StatusConflict {
-				t.Fatalf("handshake status = %d, want 409", response.StatusCode)
-			}
-			assertExpectationRefusal(t, response.Header, json.NewDecoder(response.Body), map[string]string{"refusal": "rehearsal-mismatch", "effective": "production"})
-			if tc.path != "/observe" && response.Header.Get("Cache-Control") != "no-store, private" {
-				t.Errorf("hub refusal Cache-Control = %q, want no-store, private", response.Header.Get("Cache-Control"))
-			}
+			assertRehearsalExpectationHandshake(t, response, tc.path)
 		})
 	}
 	if calls.Load() != 0 {
 		t.Errorf("observable source opened %d times, want none", calls.Load())
+	}
+}
+
+func newRehearsalExpectationSSERequest(t *testing.T, ctx context.Context, url string, headers http.Header) *http.Request {
+	t.Helper()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header = headers
+	request.Header.Set("Accept", "text/event-stream")
+	return request
+}
+
+func assertRehearsalExpectationHandshake(t *testing.T, response *http.Response, path string) {
+	t.Helper()
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("handshake status = %d, want 409", response.StatusCode)
+	}
+	assertExpectationRefusal(t, response.Header, json.NewDecoder(response.Body), map[string]string{"refusal": "rehearsal-mismatch", "effective": "production"})
+	if path != "/observe" && response.Header.Get("Cache-Control") != "no-store, private" {
+		t.Errorf("hub refusal Cache-Control = %q, want no-store, private", response.Header.Get("Cache-Control"))
 	}
 }
 

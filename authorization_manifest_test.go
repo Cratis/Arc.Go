@@ -37,6 +37,11 @@ func TestAuthorizationManifestIsServedAtTheDiscoveryRoute(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	requireAuthorizationManifestBody(t, w)
+}
+
+func requireAuthorizationManifestBody(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
 	var manifest struct {
 		Roles []struct {
 			Name        string   `json:"name"`
@@ -52,10 +57,18 @@ func TestAuthorizationManifestIsServedAtTheDiscoveryRoute(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if len(manifest.Roles) != 2 || manifest.Roles[0].Name != "Maintainer" || manifest.Roles[0].Description != "Runs the workspace" || len(manifest.Roles[0].Carries) != 1 || manifest.Roles[0].Carries[0] != "Reader" {
+	switch {
+	case len(manifest.Roles) != 2,
+		manifest.Roles[0].Name != "Maintainer",
+		manifest.Roles[0].Description != "Runs the workspace",
+		len(manifest.Roles[0].Carries) != 1,
+		manifest.Roles[0].Carries[0] != "Reader":
 		t.Fatal(w.Body.String())
 	}
-	if len(manifest.Operations) != 1 || manifest.Operations[0].Kind != "Command" || len(manifest.Operations[0].Roles) != 2 {
+	switch {
+	case len(manifest.Operations) != 1,
+		manifest.Operations[0].Kind != "Command",
+		len(manifest.Operations[0].Roles) != 2:
 		t.Fatal(w.Body.String())
 	}
 }

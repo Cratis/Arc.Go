@@ -25,34 +25,31 @@ func TestGraphRegistryRejectsDuplicatesAndFreezesWithoutFactories(t *testing.T) 
 	if err := validation.RegisterScopedConcept(&registry, factory); !errors.Is(err, validation.ErrDuplicate) {
 		t.Fatal(err)
 	}
-	graph, err := registry.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
+	graph := buildRegistryGraph(t, &registry)
 	if calls != 0 {
 		t.Fatal("Build invoked factory")
 	}
 	if err := validation.RegisterScoped(&registry, factory); !errors.Is(err, validation.ErrFrozen) {
 		t.Fatal(err)
 	}
-	if _, err := graph.Validate(t.Context(), nil, "input"); !errors.Is(err, execution.ErrInvalidScope) {
-		t.Fatal(err)
-	}
-	if calls != 0 {
-		t.Fatal("factory invoked without scope")
-	}
-	scope, err := execution.OpenScope(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assertRegistryRejectsUnscopedValidation(t, graph, &calls)
+	scope := openRegistryScope(t)
 	if _, err := graph.Validate(t.Context(), scope, "input"); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
 		t.Fatal(calls)
 	}
-	if err := scope.Close(t.Context()); err != nil {
+	closeRegistryScope(t, scope)
+}
+
+func assertRegistryRejectsUnscopedValidation(t *testing.T, graph *validation.Graph, calls *int) {
+	t.Helper()
+	if _, err := graph.Validate(t.Context(), nil, "input"); !errors.Is(err, execution.ErrInvalidScope) {
 		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Fatal("factory invoked without scope")
 	}
 }
 
@@ -69,26 +66,7 @@ func TestScopedValidatorViewExpiresAndFactoryFailuresStayInfrastructure(t *testi
 		}, validation.ErrInvalidValidator},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var registry validation.Registry
-			if err := validation.RegisterScoped(&registry, tc.factory); err != nil {
-				t.Fatal(err)
-			}
-			graph, err := registry.Build()
-			if err != nil {
-				t.Fatal(err)
-			}
-			scope, err := execution.OpenScope(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			results, err := graph.Validate(t.Context(), scope, 1)
-			var validationFailure validation.Failure
-			if len(results) != 0 || !errors.Is(err, tc.want) || errors.As(err, &validationFailure) {
-				t.Fatalf("results/error = %v/%v", results, err)
-			}
-			if err := scope.Close(t.Context()); err != nil {
-				t.Fatal(err)
-			}
+			assertRegistryFactoryFailure(t, tc.factory, tc.want)
 		})
 	}
 	var registry validation.Registry
@@ -104,20 +82,54 @@ func TestScopedValidatorViewExpiresAndFactoryFailuresStayInfrastructure(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	graph, err := registry.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope, err := execution.OpenScope(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	graph := buildRegistryGraph(t, &registry)
+	scope := openRegistryScope(t)
 	if _, err := graph.Validate(t.Context(), scope, 1); err != nil {
 		t.Fatal(err)
 	}
 	if !errors.Is(view.CheckContext(t.Context()), execution.ErrScopeExpired) {
 		t.Fatal("retained factory scope is live")
 	}
+	closeRegistryScope(t, scope)
+}
+
+func assertRegistryFactoryFailure(t *testing.T, factory validation.Factory[validation.Validator[int]], want error) {
+	t.Helper()
+	var registry validation.Registry
+	if err := validation.RegisterScoped(&registry, factory); err != nil {
+		t.Fatal(err)
+	}
+	graph := buildRegistryGraph(t, &registry)
+	scope := openRegistryScope(t)
+	results, err := graph.Validate(t.Context(), scope, 1)
+	var validationFailure validation.Failure
+	switch {
+	case len(results) != 0, !errors.Is(err, want), errors.As(err, &validationFailure):
+		t.Fatalf("results/error = %v/%v", results, err)
+	}
+	closeRegistryScope(t, scope)
+}
+
+func buildRegistryGraph(t *testing.T, registry *validation.Registry) *validation.Graph {
+	t.Helper()
+	graph, err := registry.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return graph
+}
+
+func openRegistryScope(t *testing.T) *execution.Scope {
+	t.Helper()
+	scope, err := execution.OpenScope(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scope
+}
+
+func closeRegistryScope(t *testing.T, scope *execution.Scope) {
+	t.Helper()
 	if err := scope.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}

@@ -119,7 +119,8 @@ func TestWatcherConstructionAndObserveAreInert(t *testing.T) {
 	}
 	selection.Filter[0].Value.(bson.D)[0].Value = int64(2)
 	frozen, err := decodeFilter(source.(*findSource[author]).filter)
-	if err != nil || frozen[0].Value.(bson.D)[0].Value != int64(1) {
+	switch {
+	case err != nil, frozen[0].Value.(bson.D)[0].Value != int64(1):
 		t.Fatal("Observe retained mutable graph")
 	}
 	if _, ok := source.(observable.CurrentSource[Find[author]]); ok {
@@ -128,18 +129,7 @@ func TestWatcherConstructionAndObserveAreInert(t *testing.T) {
 	if len(w.databases) != 0 || cursor.closes.Load() != 0 {
 		t.Fatal("construction activated work")
 	}
-	for _, config := range []WatcherOptions{{MaxDatabases: -1}, {MaxSubscribers: -1}, {MaxSubscribersPerQuery: -1}, {Buffer: -1}, {MaxFilterBytes: -1}, {OpenTimeout: -1}, {CleanupTimeout: -1}} {
-		if _, err := NewWatcher(context.Background(), binding.client, config); !errors.Is(err, ErrConfiguration) {
-			t.Fatalf("negative option: %v", err)
-		}
-	}
-	//nolint:staticcheck // Deliberately exercise the invalid nil-lifetime boundary.
-	if _, err := NewWatcher(nil, binding.client, WatcherOptions{}); !errors.Is(err, ErrConfiguration) {
-		t.Fatal("nil lifetime")
-	}
-	if _, err := NewWatcher(context.Background(), nil, WatcherOptions{}); !errors.Is(err, ErrConfiguration) {
-		t.Fatal("nil client")
-	}
+	assertWatcherConstructionRejectsInvalidOptions(t, binding.client)
 	other := testWatchBinding[author](t, &mongo.Client{}, "Library", "Authors")
 	if _, err := Observe(w, other, Find[author]{}); !errors.Is(err, ErrConfiguration) {
 		t.Fatal("client pointer identity ignored")
@@ -149,6 +139,22 @@ func TestWatcherConstructionAndObserveAreInert(t *testing.T) {
 		t.Fatal("unbounded filter")
 	}
 	testWatchClose(t, w)
+}
+
+func assertWatcherConstructionRejectsInvalidOptions(t *testing.T, client *mongo.Client) {
+	t.Helper()
+	for _, config := range []WatcherOptions{{MaxDatabases: -1}, {MaxSubscribers: -1}, {MaxSubscribersPerQuery: -1}, {Buffer: -1}, {MaxFilterBytes: -1}, {OpenTimeout: -1}, {CleanupTimeout: -1}} {
+		if _, err := NewWatcher(context.Background(), client, config); !errors.Is(err, ErrConfiguration) {
+			t.Fatalf("negative option: %v", err)
+		}
+	}
+	//nolint:staticcheck // Deliberately exercise the invalid nil-lifetime boundary.
+	if _, err := NewWatcher(nil, client, WatcherOptions{}); !errors.Is(err, ErrConfiguration) {
+		t.Fatal("nil lifetime")
+	}
+	if _, err := NewWatcher(context.Background(), nil, WatcherOptions{}); !errors.Is(err, ErrConfiguration) {
+		t.Fatal("nil client")
+	}
 }
 
 func TestWatchOpenEstablishesCursorBeforeInitialHandoff(t *testing.T) {
@@ -245,7 +251,8 @@ func TestWatcherDifferentModelsShareDatabaseNotNamespace(t *testing.T) {
 		cursor.events <- changeEvent(t, "delete", "Library", "Books")
 		synctest.Wait()
 		w.mu.Lock()
-		if len(w.databases) != 1 || len(a.(*findStream[author]).sub.markers) != 0 || len(b.(*findStream[watchedBook]).sub.markers) != 1 {
+		switch {
+		case len(w.databases) != 1, len(a.(*findStream[author]).sub.markers) != 0, len(b.(*findStream[watchedBook]).sub.markers) != 1:
 			t.Fatal("model keyed watch or cross-namespace invalidation")
 		}
 		w.mu.Unlock()
@@ -486,7 +493,8 @@ func TestOpeningTimeoutAndCleanupBudgetFailureRetainOwnership(t *testing.T) {
 		w.open = func(ctx context.Context, _ string) (snapshotCursor, error) { <-ctx.Done(); return cursor, ctx.Err() }
 		cursor.closeCall = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 		stream, err := testObserve(t, w, binding).Open(context.Background())
-		if stream == nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrResnapshotRequired) {
+		switch {
+		case stream == nil, !errors.Is(err, context.DeadlineExceeded), !errors.Is(err, ErrResnapshotRequired):
 			t.Fatalf("opening timeout: %v", err)
 		}
 		testWatchClose(t, stream)

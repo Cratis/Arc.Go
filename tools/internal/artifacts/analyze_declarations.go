@@ -141,8 +141,8 @@ func (s *artifactDeclarations) collectModel(ts *ast.TypeSpec, d directives) erro
 	if d.hasNamespace || !isModelKind(d.kind) {
 		return diagnostic(pkg, ts.Pos(), "type directives require arc:command or arc:readmodel")
 	}
-	named, ok := pkg.TypesInfo.Defs[ts.Name].Type().(*types.Named)
-	if !ok || ts.Assign.IsValid() || named.TypeParams().Len() > 0 {
+	named := definedArtifactType(pkg.TypesInfo, ts)
+	if named == nil {
 		return diagnostic(pkg, ts.Pos(), "artifacts require a defined nongeneric struct")
 	}
 	if d.name == "" {
@@ -158,6 +158,17 @@ func (s *artifactDeclarations) collectModel(ts *ast.TypeSpec, d directives) erro
 		return s.collectStructModel(ts, m)
 	}
 	return nil
+}
+
+func definedArtifactType(info *types.Info, ts *ast.TypeSpec) *types.Named {
+	named, ok := info.Defs[ts.Name].Type().(*types.Named)
+	if !ok || ts.Assign.IsValid() {
+		return nil
+	}
+	if named.TypeParams().Len() > 0 {
+		return nil
+	}
+	return named
 }
 
 func isModelKind(kind string) bool {

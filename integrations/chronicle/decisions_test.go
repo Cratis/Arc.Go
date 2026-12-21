@@ -53,58 +53,71 @@ func TestDecisionEnrollmentBeginsOneTransactionAndSerializesConcurrentReads(t *t
 	integration := newDecisionIntegration(t, f)
 	must(t, integration.Install(builder))
 	must(t, commands.Register[Decide](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Decide) (commands.NoResponse, error) {
-		var wait sync.WaitGroup
-		errs := make([]error, 8)
-		for index := range errs {
-			wait.Add(1)
-			go func() {
-				defer wait.Done()
-				errs[index] = integration.EnrollDecision(ctx, inv, index)
-			}()
-		}
-		wait.Wait()
-		return commands.NoResponse{}, errors.Join(errs...)
+		return commands.NoResponse{}, enrollConcurrentDecisionEvidence(ctx, integration, inv)
 	}), commands.WithNoResponse[Decide]()))
 	result, err := start(t, builder).Commands().Execute(t.Context(), Decide{ID: "a"})
 	if !result.IsSuccess() || err != nil {
 		t.Fatal(result.Details(), err)
 	}
-	if f.begins != 1 || len(f.enrolled) != 8 || f.commits != 1 || f.rollbacks != 0 || f.overlap.Load() {
+	switch {
+	case f.begins != 1, len(f.enrolled) != 8, f.commits != 1, f.rollbacks != 0, f.overlap.Load():
 		t.Fatal("begins", f.begins, "enrolled", f.enrolled, "commits", f.commits, "rollbacks", f.rollbacks, "overlap", f.overlap.Load())
 	}
 }
 
+func enrollConcurrentDecisionEvidence(ctx context.Context, integration *c.Integration, inv *commands.Invocation) error {
+	var wait sync.WaitGroup
+	errs := make([]error, 8)
+	for index := range errs {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			errs[index] = integration.EnrollDecision(ctx, inv, index)
+		}()
+	}
+	wait.Wait()
+	return errors.Join(errs...)
+}
+
+type decisionRefusalCase struct {
+	name  string
+	build func(*fakeFactory, *decisionFactory) c.TransactionFactory
+	want  error
+}
+
 func TestRefusedDecisionEnrollmentRollsBackIgnoredWork(t *testing.T) {
 	refusal := errors.New("foreign token")
-	for _, tc := range []struct {
-		name  string
-		build func(*fakeFactory, *decisionFactory) c.TransactionFactory
-		want  error
-	}{
+	for _, tc := range []decisionRefusalCase{
 		{"provider refusal", func(_ *fakeFactory, d *decisionFactory) c.TransactionFactory { d.refuse = refusal; return d }, refusal},
 		{"participant without decision support", func(f *fakeFactory, _ *decisionFactory) c.TransactionFactory { return f }, c.ErrUnsupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &decisionFactory{fakeFactory: fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}}
-			factory := tc.build(&f.fakeFactory, f)
-			builder, _ := setup(t, &f.fakeFactory)
-			integration, err := c.New(c.Options{StoreResolver: testCoordinates, Transactions: factory, Events: catalog{}})
-			must(t, err)
-			must(t, integration.Install(builder))
-			var enrollment error
-			must(t, commands.Register[Decide](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Decide) (Changed, error) {
-				// The application ignores the refusal; the transaction must not commit.
-				enrollment = integration.EnrollDecision(ctx, inv, "evidence")
-				return Changed{Name: "unguarded"}, nil
-			}), commands.WithNoResponse[Decide]()))
-			result, err := start(t, builder).Commands().Execute(t.Context(), Decide{ID: "a"})
-			if !errors.Is(enrollment, tc.want) {
-				t.Fatal("enrollment", enrollment)
-			}
-			if result.IsSuccess() || err == nil || f.commits != 0 || f.rollbacks != 1 || result.Completion().Disposition != commands.NotCommitted {
-				t.Fatal(result.Details(), result.Completion(), err, "commits", f.commits, "rollbacks", f.rollbacks)
-			}
+			assertIgnoredDecisionRefusalRollsBack(t, tc)
 		})
+	}
+}
+
+func assertIgnoredDecisionRefusalRollsBack(t *testing.T, tc decisionRefusalCase) {
+	t.Helper()
+	f := &decisionFactory{fakeFactory: fakeFactory{result: c.CommitResult{Report: commands.CompletionReport{Disposition: commands.Committed}}}}
+	factory := tc.build(&f.fakeFactory, f)
+	builder, _ := setup(t, &f.fakeFactory)
+	integration, err := c.New(c.Options{StoreResolver: testCoordinates, Transactions: factory, Events: catalog{}})
+	must(t, err)
+	must(t, integration.Install(builder))
+	var enrollment error
+	must(t, commands.Register[Decide](builder, commands.Invoke(func(ctx context.Context, inv *commands.Invocation, _ Decide) (Changed, error) {
+		// The application ignores the refusal; the transaction must not commit.
+		enrollment = integration.EnrollDecision(ctx, inv, "evidence")
+		return Changed{Name: "unguarded"}, nil
+	}), commands.WithNoResponse[Decide]()))
+	result, err := start(t, builder).Commands().Execute(t.Context(), Decide{ID: "a"})
+	if !errors.Is(enrollment, tc.want) {
+		t.Fatal("enrollment", enrollment)
+	}
+	switch {
+	case result.IsSuccess(), err == nil, f.commits != 0, f.rollbacks != 1, result.Completion().Disposition != commands.NotCommitted:
+		t.Fatal(result.Details(), result.Completion(), err, "commits", f.commits, "rollbacks", f.rollbacks)
 	}
 }
 
@@ -129,7 +142,8 @@ func TestValidationOnlyDecisionEnrollmentNeverBegins(t *testing.T) {
 	if !result.IsSuccess() || err != nil {
 		t.Fatal(result.Details(), err)
 	}
-	if !errors.Is(enrollment, commands.ErrExecutionMismatch) || f.begins != 0 || len(f.enrolled) != 0 {
+	switch {
+	case !errors.Is(enrollment, commands.ErrExecutionMismatch), f.begins != 0, len(f.enrolled) != 0:
 		t.Fatal(enrollment, f.begins, f.enrolled)
 	}
 }

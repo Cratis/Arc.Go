@@ -37,14 +37,8 @@ const (
 
 // String returns the wire form: selectable, not-available or forbidden.
 func (a Access) String() string {
-	switch a {
-	case AccessSelectable:
-		return WireSelectable
-	case AccessNotAvailable:
-		return WireNotAvailable
-	default:
-		return WireForbidden
-	}
+	wire, _ := a.outcome()
+	return wire
 }
 
 // MarshalText writes the wire form.
@@ -68,13 +62,18 @@ func (a *Access) UnmarshalText(text []byte) error {
 // Refusal returns the refusal of a caller with this access, or Accepted when it may select the
 // rehearsal.
 func (a Access) Refusal() Refusal {
+	_, refusal := a.outcome()
+	return refusal
+}
+
+func (a Access) outcome() (string, Refusal) {
 	switch a {
 	case AccessSelectable:
-		return Accepted
+		return WireSelectable, Accepted
 	case AccessNotAvailable:
-		return NotAvailable
+		return WireNotAvailable, NotAvailable
 	default:
-		return NotPermitted
+		return WireForbidden, NotPermitted
 	}
 }
 
@@ -185,29 +184,39 @@ func (p GatesPolicy) decide(ctx context.Context, principal identity.Principal, r
 	// The gates are evaluated as in production: whatever they read must not see the rehearsal
 	// being decided.
 	ctx = WithContext(ctx, Context{})
-	if len(gates.Available) > 0 {
-		if p.Availability == nil {
-			return AccessNotAvailable, nil
-		}
-		available, err := p.Availability.AvailableTo(ctx, principal, gates.Available)
-		if err != nil {
-			return AccessForbidden, err
-		}
-		if !available {
-			return AccessNotAvailable, nil
-		}
+	available, err := p.availableTo(ctx, principal, gates.Available)
+	if err != nil {
+		return AccessForbidden, err
 	}
-	if gates.Authorize != "" {
-		if p.Authorizer == nil {
-			return AccessForbidden, nil
-		}
-		authorized, err := p.Authorizer.Authorized(ctx, principal, gates.Authorize, rehearsal)
-		if err != nil {
-			return AccessForbidden, err
-		}
-		if !authorized {
-			return AccessForbidden, nil
-		}
+	if !available {
+		return AccessNotAvailable, nil
+	}
+	return p.authorizationAccess(ctx, principal, rehearsal, gates.Authorize)
+}
+
+func (p GatesPolicy) availableTo(ctx context.Context, principal identity.Principal, gates []AvailabilityGate) (bool, error) {
+	if len(gates) == 0 {
+		return true, nil
+	}
+	if p.Availability == nil {
+		return false, nil
+	}
+	return p.Availability.AvailableTo(ctx, principal, gates)
+}
+
+func (p GatesPolicy) authorizationAccess(ctx context.Context, principal identity.Principal, rehearsal Definition, policy string) (Access, error) {
+	if policy == "" {
+		return AccessSelectable, nil
+	}
+	if p.Authorizer == nil {
+		return AccessForbidden, nil
+	}
+	authorized, err := p.Authorizer.Authorized(ctx, principal, policy, rehearsal)
+	if err != nil {
+		return AccessForbidden, err
+	}
+	if !authorized {
+		return AccessForbidden, nil
 	}
 	return AccessSelectable, nil
 }

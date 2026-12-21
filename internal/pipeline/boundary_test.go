@@ -37,7 +37,10 @@ func TestClassificationKeepsJoinedInfrastructureFailure(t *testing.T) {
 	invocation := &validation.InvocationError{Cause: errors.New("private")}
 	err := fmt.Errorf("outer: %w", errors.Join(validation.Reject(validation.Result{Severity: validation.Warning, Message: "business"}), cleanup, invocation))
 	failure := pipeline.Classify(err)
-	if len(failure.Findings) != 2 || len(failure.Exceptions) != 1 || failure.Exceptions[0] != cleanup {
+	if len(failure.Findings) != 2 || len(failure.Exceptions) != 1 {
+		t.Fatalf("classified = %+v", failure)
+	}
+	if failure.Exceptions[0] != cleanup {
 		t.Fatalf("classified = %+v", failure)
 	}
 	if failure.Findings[1].Message != "The value could not be validated." {
@@ -55,7 +58,10 @@ func TestCleanupIsBoundedAndRetainsValues(t *testing.T) {
 	}
 	defer stop()
 	deadline, ok := cleanup.Deadline()
-	if cleanup.Err() != nil || !ok || time.Until(deadline) > 30*time.Second || cleanup.Value(key{}) != "value" {
+	if cleanup.Err() != nil || !ok {
+		t.Fatal("invalid cleanup context")
+	}
+	if time.Until(deadline) > 30*time.Second || cleanup.Value(key{}) != "value" {
 		t.Fatal("invalid cleanup context")
 	}
 	if _, _, err := pipeline.CleanupContext(ctx, -1); !errors.Is(err, execution.ErrInvalidArgument) {

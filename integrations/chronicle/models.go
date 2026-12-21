@@ -71,34 +71,44 @@ func bindModel[M any](i *Integration, id string, external bool) error {
 		return commands.ErrFrozen
 	}
 	descriptor, ok := i.options.Models.Model(reflect.TypeFor[M]())
-	if !ok || descriptor.ID != id || (!external && !descriptor.HasProducer) {
+	if !ok || descriptor.ID != id {
+		return ErrNotRegistered
+	}
+	if !external && !descriptor.HasProducer {
 		return ErrNotRegistered
 	}
 	i.bindings = append(i.bindings, func(registry *commands.Registry) error {
 		return commands.RegisterReadModelProvider[M](registry, "chronicle:"+id, commands.DeclaredReadModel, func(ctx context.Context, inv *commands.Invocation, key string) (commands.ReadModelInstance[M], error) {
-			var result commands.ReadModelInstance[M]
-			frame, err := i.frameFor(ctx, inv)
-			if err != nil {
-				return result, err
-			}
-			document, err := i.readModel(ctx, inv, frame, reflect.TypeFor[M](), key)
-			if err != nil {
-				return result, err
-			}
-			if document.Exists {
-				value, ok := document.Value.(M)
-				if !ok {
-					return result, ErrInvalid
-				}
-				result.Value, result.Exists = value, true
-			}
-			return result, nil
+			return readModelInstance[M](ctx, i, inv, key)
 		})
 	})
 	return nil
 }
-func (i *Integration) readModel(ctx context.Context, inv *commands.Invocation, frame *commandFrame, model reflect.Type, key string) (ModelDocument, error) {
+
+func readModelInstance[M any](ctx context.Context, i *Integration, inv *commands.Invocation, key string) (commands.ReadModelInstance[M], error) {
+	var result commands.ReadModelInstance[M]
+	frame, err := i.frameFor(ctx, inv)
+	if err != nil {
+		return result, err
+	}
+	model := reflect.TypeFor[M]()
 	cacheKey := modelCacheKey{coordinates: frame.coordinates, key: key, model: model}
+	document, err := i.readModel(ctx, inv, frame, cacheKey)
+	if err != nil {
+		return result, err
+	}
+	if !document.Exists {
+		return result, nil
+	}
+	value, ok := document.Value.(M)
+	if !ok {
+		return result, ErrInvalid
+	}
+	result.Value, result.Exists = value, true
+	return result, nil
+}
+
+func (i *Integration) readModel(ctx context.Context, inv *commands.Invocation, frame *commandFrame, cacheKey modelCacheKey) (ModelDocument, error) {
 	frame.modelMu.Lock()
 	if frame.models == nil {
 		frame.models = map[modelCacheKey]ModelDocument{}
@@ -115,11 +125,11 @@ func (i *Integration) readModel(ctx context.Context, inv *commands.Invocation, f
 	frame.modelBusy[cacheKey] = true
 	frame.modelMu.Unlock()
 	defer func() { frame.modelMu.Lock(); delete(frame.modelBusy, cacheKey); frame.modelMu.Unlock() }()
-	document, err := i.options.Models.ReadModel(frame.context(ctx), ModelRequest{Coordinates: frame.coordinates, Type: model, Key: key})
+	document, err := i.options.Models.ReadModel(frame.context(ctx), ModelRequest{Coordinates: frame.coordinates, Type: cacheKey.model, Key: cacheKey.key})
 	if err != nil {
 		return ModelDocument{}, err
 	}
-	if document.Exists && (!document.Released || reflect.TypeOf(document.Value) != model) {
+	if !validModelDocument(document, cacheKey.model) {
 		return ModelDocument{}, ErrInvalid
 	}
 	if err := inv.Execution().Check(ctx); err != nil {
@@ -129,4 +139,11 @@ func (i *Integration) readModel(ctx context.Context, inv *commands.Invocation, f
 	frame.models[cacheKey] = document
 	frame.modelMu.Unlock()
 	return document, nil
+}
+
+func validModelDocument(document ModelDocument, model reflect.Type) bool {
+	if !document.Exists {
+		return true
+	}
+	return document.Released && reflect.TypeOf(document.Value) == model
 }

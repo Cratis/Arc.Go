@@ -36,7 +36,8 @@ func verifyProvenance(path, dll string) error {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
-	if p.Revision != sourceRevision || p.SDK != "10.0.401" || p.Runtime != "10.0.12" || p.DLL != dll {
+	switch {
+	case p.Revision != sourceRevision, p.SDK != "10.0.401", p.Runtime != "10.0.12", p.DLL != dll:
 		return fmt.Errorf("incomplete or incompatible executable provenance")
 	}
 	if p.Hashes[dll] == "" {

@@ -46,19 +46,7 @@ func TestQueryHealthIsAbsentWithoutExplicitOptIn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, endpoint := range a.Endpoints() {
-				if endpoint.Path == healthPath {
-					t.Fatal(endpoint)
-				}
-			}
-			if _, exists := a.Queries().Lookup(arc.QueryHealthName); exists {
-				t.Fatal("health registered by default")
-			}
-			w := httptest.NewRecorder()
-			a.ServeHTTP(w, httptest.NewRequest("GET", healthPath, nil))
-			if w.Code != 404 {
-				t.Fatal(w.Code)
-			}
+			assertQueryHealthNotInstalled(t, a)
 		})
 	}
 	for _, roles := range [][]string{nil, {}, {""}, {" "}, {" admin"}} {
@@ -107,57 +95,10 @@ func TestQueryHealthRolesAreCopiedAndPrivatePipelineBypassesApplicationFactories
 		if role == "" {
 			ctx = t.Context()
 		}
-		result, err := queries.Perform[arc.QueryHealth](ctx, a.Queries(), arc.QueryHealthName, queries.Request{})
-		if err != nil || result.IsAuthorized() != (role == "diagnostics") {
-			t.Fatal(role, result, err)
-		}
-		if role == "diagnostics" {
-			value, present := result.Data()
-			if !present || len(value.Observations) != 0 || len(value.Hubs) != 2 {
-				t.Fatal(value, present)
-			}
-		}
-		scope, err := execution.OpenScope(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scoped, err := a.Queries().PerformScoped(ctx, scope, arc.QueryHealthName, queries.Request{})
-		if err != nil || scoped.IsAuthorized() != (role == "diagnostics") {
-			t.Fatal(role, scoped, err)
-		}
-		if err := scope.Close(ctx); err != nil {
-			t.Fatal(err)
-		}
-		o, admission, err := a.Queries().(queries.ObservablePipeline).Open(ctx, arc.QueryHealthName, queries.Request{})
-		if err != nil || admission.IsAuthorized() != (role == "diagnostics") || (o != nil) != (role == "diagnostics") {
-			t.Fatal(role, o, admission, err)
-		}
-		if o != nil {
-			// Rebinding an observation to a different principal cannot expose a sample.
-			err := o.Run(identity.WithPrincipal(ctx, identity.System("wrong")), queries.ObservationOptions{}, func(queries.Result[any]) error { t.Fatal("changed identity emitted"); return nil })
-			if !errors.Is(err, execution.ErrIdentityChanged) {
-				t.Fatal(err)
-			}
-			if err := o.Close(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for _, method := range []string{"GET", "HEAD", "QUERY"} {
-			w := httptest.NewRecorder()
-			r := httptest.NewRequest(method, healthPath, strings.NewReader("{}"))
-			r.Header.Set("X-Test-Role", role)
-			a.ServeHTTP(w, r)
-			want := 403
-			if role == "diagnostics" {
-				want = 200
-				if method == "HEAD" {
-					want = 202
-				}
-			}
-			if w.Code != want || !strings.Contains(w.Header().Get("Cache-Control"), "private") || strings.Contains(w.Body.String(), "SECRET") {
-				t.Fatal(role, method, w.Code, w.Header(), w.Body.String())
-			}
-		}
+		assertQueryHealthPerformAuthorization(t, ctx, a, role)
+		assertQueryHealthScopedAuthorization(t, ctx, a, role)
+		assertQueryHealthObservationAuthorization(t, ctx, a, role)
+		assertQueryHealthHTTPAuthorization(t, a, role)
 	}
 }
 
@@ -177,22 +118,7 @@ func TestQueryHealthSamplingUsesConsumerLifetimeAndExcludesItself(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		count := 0
-		started := time.Now()
-		err = o.Run(ctx, queries.ObservationOptions{}, func(result queries.Result[any]) error {
-			value, present := result.Data()
-			if !present || len(value.(arc.QueryHealth).Observations) != 0 {
-				t.Fatal(value)
-			}
-			count++
-			if count == 3 {
-				cancel()
-			}
-			return nil
-		})
-		if !errors.Is(err, context.Canceled) || count != 3 || time.Since(started) != 2*time.Second {
-			t.Fatal(err, count, time.Since(started))
-		}
+		assertQueryHealthSampling(t, ctx, o, cancel)
 		if err := a.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -212,59 +138,14 @@ func TestQueryHealthHubSubscriptionsEnforceRolesAndExposeOnlyAggregates(t *testi
 	}
 	_, server := startSSEServer(t, b, false)
 	for _, role := range []string{"", "wrong", "diagnostics"} {
-		headers := http.Header{"X-Test-Role": []string{role}}
-		client := openTestHub(t, server, headers)
-		want := 401
-		if role == "diagnostics" {
-			want = 200
-		}
-		client.control(t, "/subscribe", "SECRET-control", 1, map[string]any{"queryName": string(arc.QueryHealthName), "transferMode": "full"}, headers, want)
-		message := readSSEResult(t, client.reader)
-		if role != "diagnostics" {
-			if message["type"] != "Unauthorized" {
-				t.Fatal(message)
-			}
-		} else {
-			if message["type"] != "QueryResult" {
-				t.Fatal(message)
-			}
-			data := message["payload"].(map[string]any)["data"]
-			body, err := json.Marshal(data)
-			if err != nil || strings.Contains(string(body), "SECRET") || strings.Contains(string(body), client.id) {
-				t.Fatal(string(body), err)
-			}
-			client.control(t, "/unsubscribe", "SECRET-control", 1, nil, headers, 200)
-		}
-		if err := client.response.Body.Close(); err != nil {
-			t.Fatal(err)
-		}
+		checkQueryHealthHubSubscription(t, server, role)
 	}
 }
 
 func TestQueryHealthStreamsKeepPrivateNoStoreCaching(t *testing.T) {
 	for _, method := range []string{"GET", "QUERY"} {
 		t.Run(method, func(t *testing.T) {
-			b, err := arc.NewBuilder(arc.Options{QueryHealth: &arc.QueryHealthOptions{Roles: []string{"diagnostics"}}, Authentication: []authentication.Handler{authentication.HandlerFunc(healthAuthentication)}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, server := startSSEServer(t, b, false)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			r, err := http.NewRequestWithContext(ctx, method, server.URL+healthPath, strings.NewReader("{}"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.Header.Set("Accept", "text/event-stream")
-			r.Header.Set("X-Test-Role", "diagnostics")
-			response, err := server.Client().Do(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = response.Body.Close() }()
-			if response.StatusCode != 200 || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") || response.Header.Get("Cache-Control") != "no-store, private" {
-				t.Fatal(response.StatusCode, response.Header)
-			}
+			checkQueryHealthPrivateStream(t, method)
 		})
 	}
 }
@@ -288,5 +169,174 @@ func TestQueryHealthQueryMethodFollowsRouteOptions(t *testing.T) {
 		if w.Code != want {
 			t.Fatal(method, w.Code, w.Body.String())
 		}
+	}
+}
+
+func assertQueryHealthPerformAuthorization(t *testing.T, ctx context.Context, a *arc.Application, role string) {
+	t.Helper()
+	result, err := queries.Perform[arc.QueryHealth](ctx, a.Queries(), arc.QueryHealthName, queries.Request{})
+	if err != nil || result.IsAuthorized() != (role == "diagnostics") {
+		t.Fatal(role, result, err)
+	}
+	if role == "diagnostics" {
+		value, present := result.Data()
+		switch {
+		case !present, len(value.Observations) != 0, len(value.Hubs) != 2:
+			t.Fatal(value, present)
+		}
+	}
+}
+
+func assertQueryHealthScopedAuthorization(t *testing.T, ctx context.Context, a *arc.Application, role string) {
+	t.Helper()
+	scope, err := execution.OpenScope(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := a.Queries().PerformScoped(ctx, scope, arc.QueryHealthName, queries.Request{})
+	if err != nil || scoped.IsAuthorized() != (role == "diagnostics") {
+		t.Fatal(role, scoped, err)
+	}
+	if err := scope.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertQueryHealthObservationAuthorization(t *testing.T, ctx context.Context, a *arc.Application, role string) {
+	t.Helper()
+	o, admission, err := a.Queries().(queries.ObservablePipeline).Open(ctx, arc.QueryHealthName, queries.Request{})
+	switch {
+	case err != nil, admission.IsAuthorized() != (role == "diagnostics"), (o != nil) != (role == "diagnostics"):
+		t.Fatal(role, o, admission, err)
+	}
+	if o != nil {
+		// Rebinding an observation to a different principal cannot expose a sample.
+		err := o.Run(identity.WithPrincipal(ctx, identity.System("wrong")), queries.ObservationOptions{}, func(queries.Result[any]) error { t.Fatal("changed identity emitted"); return nil })
+		if !errors.Is(err, execution.ErrIdentityChanged) {
+			t.Fatal(err)
+		}
+		if err := o.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertQueryHealthHTTPAuthorization(t *testing.T, a *arc.Application, role string) {
+	t.Helper()
+	for _, method := range []string{"GET", "HEAD", "QUERY"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, healthPath, strings.NewReader("{}"))
+		r.Header.Set("X-Test-Role", role)
+		a.ServeHTTP(w, r)
+		want := 403
+		if role == "diagnostics" {
+			want = 200
+			if method == "HEAD" {
+				want = 202
+			}
+		}
+		switch {
+		case w.Code != want, !strings.Contains(w.Header().Get("Cache-Control"), "private"), strings.Contains(w.Body.String(), "SECRET"):
+			t.Fatal(role, method, w.Code, w.Header(), w.Body.String())
+		}
+	}
+}
+
+func assertQueryHealthHubAggregatePayload(t *testing.T, message map[string]any, clientID string) {
+	t.Helper()
+	if message["type"] != "QueryResult" {
+		t.Fatal(message)
+	}
+	data := message["payload"].(map[string]any)["data"]
+	body, err := json.Marshal(data)
+	switch {
+	case err != nil, strings.Contains(string(body), "SECRET"), strings.Contains(string(body), clientID):
+		t.Fatal(string(body), err)
+	}
+}
+
+func checkQueryHealthHubSubscription(t *testing.T, server *httptest.Server, role string) {
+	t.Helper()
+	headers := http.Header{"X-Test-Role": []string{role}}
+	client := openTestHub(t, server, headers)
+	want := 401
+	if role == "diagnostics" {
+		want = 200
+	}
+	client.control(t, "/subscribe", "SECRET-control", 1, map[string]any{"queryName": string(arc.QueryHealthName), "transferMode": "full"}, headers, want)
+	message := readSSEResult(t, client.reader)
+	if role != "diagnostics" {
+		if message["type"] != "Unauthorized" {
+			t.Fatal(message)
+		}
+	} else {
+		assertQueryHealthHubAggregatePayload(t, message, client.id)
+		client.control(t, "/unsubscribe", "SECRET-control", 1, nil, headers, 200)
+	}
+	if err := client.response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkQueryHealthPrivateStream(t *testing.T, method string) {
+	b, err := arc.NewBuilder(arc.Options{QueryHealth: &arc.QueryHealthOptions{Roles: []string{"diagnostics"}}, Authentication: []authentication.Handler{authentication.HandlerFunc(healthAuthentication)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, server := startSSEServer(t, b, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, method, server.URL+healthPath, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Accept", "text/event-stream")
+	r.Header.Set("X-Test-Role", "diagnostics")
+	response, err := server.Client().Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	switch {
+	case response.StatusCode != 200, !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream"), response.Header.Get("Cache-Control") != "no-store, private":
+		t.Fatal(response.StatusCode, response.Header)
+	}
+}
+
+func assertQueryHealthNotInstalled(t *testing.T, a *arc.Application) {
+	t.Helper()
+	for _, endpoint := range a.Endpoints() {
+		if endpoint.Path == healthPath {
+			t.Fatal(endpoint)
+		}
+	}
+	if _, exists := a.Queries().Lookup(arc.QueryHealthName); exists {
+		t.Fatal("health registered by default")
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest("GET", healthPath, nil))
+	if w.Code != 404 {
+		t.Fatal(w.Code)
+	}
+}
+
+func assertQueryHealthSampling(t *testing.T, ctx context.Context, o *queries.Observation, cancel context.CancelFunc) {
+	t.Helper()
+	count := 0
+	started := time.Now()
+	err := o.Run(ctx, queries.ObservationOptions{}, func(result queries.Result[any]) error {
+		value, present := result.Data()
+		if !present || len(value.(arc.QueryHealth).Observations) != 0 {
+			t.Fatal(value)
+		}
+		count++
+		if count == 3 {
+			cancel()
+		}
+		return nil
+	})
+	switch {
+	case !errors.Is(err, context.Canceled), count != 3, time.Since(started) != 2*time.Second:
+		t.Fatal(err, count, time.Since(started))
 	}
 }

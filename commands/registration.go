@@ -81,14 +81,7 @@ func Register[C any](r Registrar, options ...Option[C]) error {
 	if nilValue(r) {
 		return ErrInvalidRegistration
 	}
-	namespace := ""
-	if defaults, ok := r.(interface{ commandNamespace() string }); ok {
-		namespace = defaults.commandNamespace()
-	} else if provider, ok := r.(commandRegistryProvider); ok {
-		if registry := provider.Commands(); registry != nil {
-			namespace = registry.commandNamespace()
-		}
-	}
+	namespace := commandNamespace(r)
 	t := reflect.TypeFor[C]()
 	model, err := metadata.InspectModel(t, namespace)
 	if err != nil {
@@ -97,61 +90,124 @@ func Register[C any](r Registrar, options ...Option[C]) error {
 	if model.Kind == metadata.ReadModel {
 		return ErrInvalidRegistration
 	}
-	c := configuration[C]{descriptor: metadata.Command{Type: model.Type, Path: model.Path, Authorization: model.Authorization, BlockOnValidationSeverity: model.BlockOnValidationSeverity, ExcludeFromDiscovery: model.ExcludeFromDiscovery}, seen: make(map[string]bool)}
-	// A complete descriptor precedes individual overrides regardless of option order.
-	for _, opt := range options {
-		if nilValue(opt) {
-			return ErrInvalidRegistration
-		}
-		if o, ok := opt.(option[C]); ok && o.name == "descriptor" {
-			if err := o.apply(&c); err != nil {
-				return err
-			}
-		}
+	c, ok, err := configureCommand(t, model, options)
+	if !ok {
+		return err
 	}
-	for _, opt := range options {
-		if o, ok := opt.(option[C]); ok && o.name == "descriptor" {
-			continue
-		}
-		if err := opt.apply(&c); err != nil {
-			return &RegistrationError{c.descriptor.Type.Identity(), err}
-		}
-	}
-	if c.handler == nil {
-		if !t.Implements(reflect.TypeFor[interface{ Handle(context.Context) error }]()) {
-			return &RegistrationError{c.descriptor.Type.Identity(), ErrMissingHandler}
-		}
-		h := Void(func(value C, ctx context.Context) error {
-			return any(value).(interface{ Handle(context.Context) error }).Handle(ctx)
-		})
-		c.handler = &h.adapter
-	}
-	merged := metadata.Model{Kind: metadata.CommandModel, Type: c.descriptor.Type, Path: c.descriptor.Path, Authorization: c.descriptor.Authorization, BlockOnValidationSeverity: c.descriptor.BlockOnValidationSeverity}
-	if err := merged.Validate(); err != nil {
-		return &RegistrationError{c.descriptor.Type.Identity(), errors.Join(ErrInvalidRegistration, err)}
-	}
-	key := taggedKey(t, model.KeyMember)
-	if c.key != nil {
-		key = func(value any) (string, bool, error) { key, present := c.key(value.(C)); return key, present, nil }
-	}
-	registration := Registration{descriptor: cloneDescriptor(c.descriptor), commandType: t, adapter: *c.handler, decode: decodeCommand[C], key: key, validators: slices.Clone(c.validators), withoutModel: c.withoutModel, dependencies: slices.Clone(c.dependencies), responseKind: c.handler.responseKind, responseType: c.handler.responseType, responseOverride: c.responseOverride, decisions: c.decisions}
-	registration.operations = c.operations || operationReturn(c.handler.returnType)
-	if bareOperationCollection(c.handler.returnType) || (c.operations && c.handler.returnType.Kind() == reflect.Interface && !operationReturn(c.handler.returnType)) {
-		return ErrInvalidOperation
-	}
-	if c.responseOverride {
-		if operationReturn(c.responseType) || bareOperationCollection(c.responseType) || (operationReturn(c.handler.returnType) && c.responseKind != ResponseNone) {
-			return ErrInvalidOperation
-		}
-		registration.responseKind, registration.responseType = c.responseKind, c.responseType
-	}
-	if operationReturn(registration.responseType) || bareOperationCollection(registration.responseType) {
+	registration := makeRegistration(t, model.KeyMember, c)
+	if !applyResponseContract(&registration, c) {
 		return ErrInvalidOperation
 	}
 	if err := checkDecisionRegistration(registration); err != nil {
 		return &RegistrationError{c.descriptor.Type.Identity(), errors.Join(ErrInvalidRegistration, err)}
 	}
 	return r.RegisterCommand(registration)
+}
+
+func commandNamespace(r Registrar) string {
+	if defaults, ok := r.(interface{ commandNamespace() string }); ok {
+		return defaults.commandNamespace()
+	}
+	provider, ok := r.(commandRegistryProvider)
+	if !ok {
+		return ""
+	}
+	if registry := provider.Commands(); registry != nil {
+		return registry.commandNamespace()
+	}
+	return ""
+}
+
+func configureCommand[C any](t reflect.Type, model metadata.Model, options []Option[C]) (*configuration[C], bool, error) {
+	c := &configuration[C]{descriptor: metadata.Command{Type: model.Type, Path: model.Path, Authorization: model.Authorization, BlockOnValidationSeverity: model.BlockOnValidationSeverity, ExcludeFromDiscovery: model.ExcludeFromDiscovery}, seen: make(map[string]bool)}
+	// A complete descriptor precedes individual overrides regardless of option order.
+	if ok, err := applyDescriptorOptions(c, options); !ok {
+		return nil, false, err
+	}
+	if ok, err := applyCommandOptions(c, options); !ok {
+		return nil, false, err
+	}
+	if !ensureCommandHandler(t, c) {
+		return nil, false, &RegistrationError{c.descriptor.Type.Identity(), ErrMissingHandler}
+	}
+	merged := metadata.Model{Kind: metadata.CommandModel, Type: c.descriptor.Type, Path: c.descriptor.Path, Authorization: c.descriptor.Authorization, BlockOnValidationSeverity: c.descriptor.BlockOnValidationSeverity}
+	if err := merged.Validate(); err != nil {
+		return nil, false, &RegistrationError{c.descriptor.Type.Identity(), errors.Join(ErrInvalidRegistration, err)}
+	}
+	return c, true, nil
+}
+
+func applyDescriptorOptions[C any](c *configuration[C], options []Option[C]) (bool, error) {
+	for _, opt := range options {
+		if nilValue(opt) {
+			return false, ErrInvalidRegistration
+		}
+		o, ok := opt.(option[C])
+		if !ok || o.name != "descriptor" {
+			continue
+		}
+		if err := o.apply(c); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func applyCommandOptions[C any](c *configuration[C], options []Option[C]) (bool, error) {
+	for _, opt := range options {
+		if o, ok := opt.(option[C]); ok && o.name == "descriptor" {
+			continue
+		}
+		if err := opt.apply(c); err != nil {
+			return false, &RegistrationError{c.descriptor.Type.Identity(), err}
+		}
+	}
+	return true, nil
+}
+
+func ensureCommandHandler[C any](t reflect.Type, c *configuration[C]) bool {
+	if c.handler != nil {
+		return true
+	}
+	if !t.Implements(reflect.TypeFor[interface{ Handle(context.Context) error }]()) {
+		return false
+	}
+	h := Void(func(value C, ctx context.Context) error {
+		return any(value).(interface{ Handle(context.Context) error }).Handle(ctx)
+	})
+	c.handler = &h.adapter
+	return true
+}
+
+func makeRegistration[C any](t reflect.Type, keyMember string, c *configuration[C]) Registration {
+	key := taggedKey(t, keyMember)
+	if c.key != nil {
+		key = func(value any) (string, bool, error) { key, present := c.key(value.(C)); return key, present, nil }
+	}
+	return Registration{descriptor: cloneDescriptor(c.descriptor), commandType: t, adapter: *c.handler, decode: decodeCommand[C], key: key, validators: slices.Clone(c.validators), withoutModel: c.withoutModel, dependencies: slices.Clone(c.dependencies), responseKind: c.handler.responseKind, responseType: c.handler.responseType, responseOverride: c.responseOverride, decisions: c.decisions}
+}
+
+func applyResponseContract[C any](registration *Registration, c *configuration[C]) bool {
+	returnType := c.handler.returnType
+	registration.operations = c.operations || operationReturn(returnType)
+	if bareOperationCollection(returnType) || invalidOperationInterface(returnType, c.operations) {
+		return false
+	}
+	if c.responseOverride {
+		if operationResponse(c.responseType) || (operationReturn(returnType) && c.responseKind != ResponseNone) {
+			return false
+		}
+		registration.responseKind, registration.responseType = c.responseKind, c.responseType
+	}
+	return !operationResponse(registration.responseType)
+}
+
+func invalidOperationInterface(returnType reflect.Type, operations bool) bool {
+	return operations && returnType.Kind() == reflect.Interface && !operationReturn(returnType)
+}
+
+func operationResponse(responseType reflect.Type) bool {
+	return operationReturn(responseType) || bareOperationCollection(responseType)
 }
 
 func cloneDescriptor(d metadata.Command) metadata.Command {

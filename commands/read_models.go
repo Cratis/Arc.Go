@@ -55,16 +55,17 @@ type readModelProvider struct {
 // infer coordinates/read modes. ResolveReadModel always validates the command key.
 func RegisterReadModelProvider[M any](r *Registry, name string, ownership ReadModelOwnership, resolve func(context.Context, *Invocation, string) (ReadModelInstance[M], error)) error {
 	model := reflect.TypeFor[M]()
-	if r == nil || !validExtensionName(name) || ownership > OverrideReadModel || resolve == nil || model.Kind() != reflect.Struct {
+	if r == nil || !validReadModelClaim(name, ownership) {
+		return ErrInvalidRegistration
+	}
+	if resolve == nil || model.Kind() != reflect.Struct {
 		return ErrInvalidRegistration
 	}
 	if r.frozen {
 		return ErrFrozen
 	}
-	for _, existing := range r.models[model] {
-		if existing.ownership == ownership {
-			return ErrDuplicate
-		}
+	if r.hasReadModelClaim(model, ownership) {
+		return ErrDuplicate
 	}
 	if r.models == nil {
 		r.models = make(map[reflect.Type][]readModelProvider)
@@ -74,6 +75,19 @@ func RegisterReadModelProvider[M any](r *Registry, name string, ownership ReadMo
 		return readModelValue{value: instance.Value, exists: instance.Exists}, err
 	}})
 	return nil
+}
+
+func validReadModelClaim(name string, ownership ReadModelOwnership) bool {
+	return validExtensionName(name) && ownership <= OverrideReadModel
+}
+
+func (r *Registry) hasReadModelClaim(model reflect.Type, ownership ReadModelOwnership) bool {
+	for _, existing := range r.models[model] {
+		if existing.ownership == ownership {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Registry) readModelProviders() map[reflect.Type]readModelProvider {
@@ -108,14 +122,9 @@ func ResolveReadModel[M any](ctx context.Context, inv *Invocation) (ReadModelIns
 	if err != nil {
 		return result, err
 	}
-	key, present := inv.CommandContext().ResolvedKey()
-	if !present || strings.TrimSpace(key) == "" {
-		finding := validation.Result{Severity: validation.Error, Reason: validation.MalformedRequest, Message: "A read-model key is required."}
-		if localization.DescriptorsEnabled(ctx) {
-			finding.Reason = validation.DependencyUnavailable
-			finding.ReasonDetail = new("Arc.TargetKeyMissing")
-		}
-		return result, validation.Reject(finding)
+	key, err := readModelKey(ctx, inv)
+	if err != nil {
+		return result, err
 	}
 	err = boundary.Call(ctx, func(ctx context.Context) error {
 		value, err := provider.resolve(ctx, inv, key)
@@ -131,6 +140,19 @@ func ResolveReadModel[M any](ctx context.Context, inv *Invocation) (ReadModelIns
 		return ReadModelInstance[M]{}, err
 	}
 	return result, nil
+}
+
+func readModelKey(ctx context.Context, inv *Invocation) (string, error) {
+	key, present := inv.CommandContext().ResolvedKey()
+	if present && strings.TrimSpace(key) != "" {
+		return key, nil
+	}
+	finding := validation.Result{Severity: validation.Error, Reason: validation.MalformedRequest, Message: "A read-model key is required."}
+	if localization.DescriptorsEnabled(ctx) {
+		finding.Reason = validation.DependencyUnavailable
+		finding.ReasonDetail = new("Arc.TargetKeyMissing")
+	}
+	return "", validation.Reject(finding)
 }
 
 // RequireReadModel resolves M and reports absent instances as dependencyUnavailable.

@@ -29,12 +29,18 @@ func sameAuthorization(a, b *metadata.Authorization) bool {
 		return false
 	}
 	for i, requirement := range a.Requirements {
-		other := b.Requirements[i]
-		if requirement.Policy != other.Policy || !slices.Equal(requirement.Roles, other.Roles) || !slices.Equal(requirement.AuthenticationSchemes, other.AuthenticationSchemes) {
+		if !sameRequirement(requirement, b.Requirements[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameRequirement(a, b metadata.AuthorizationRequirement) bool {
+	if a.Policy != b.Policy {
+		return false
+	}
+	return slices.Equal(a.Roles, b.Roles) && slices.Equal(a.AuthenticationSchemes, b.AuthenticationSchemes)
 }
 
 func (r *Registry) compile(target Target, source *metadata.Authorization) (declaration, error) {
@@ -46,34 +52,54 @@ func (r *Registry) compile(target Target, source *metadata.Authorization) (decla
 	}
 	compiled := declaration{public: source.AllowAnonymous, guest: len(source.Requirements) > 0}
 	for _, item := range source.Requirements {
-		for _, role := range item.Roles {
-			if !validName(role) {
-				return declaration{}, configuration(target, item.Policy, ErrInvalidConfiguration)
-			}
+		registration, err := r.compileRegistration(target, item)
+		if err != nil {
+			return declaration{}, err
 		}
-		if item.Policy != "" && !validName(item.Policy) {
-			return declaration{}, configuration(target, item.Policy, ErrInvalidConfiguration)
-		}
-		for _, scheme := range item.AuthenticationSchemes {
-			if !validName(scheme) {
-				return declaration{}, configuration(target, item.Policy, ErrInvalidConfiguration)
-			}
-		}
-		if len(item.AuthenticationSchemes) > 0 {
-			return declaration{}, configuration(target, item.Policy, ErrUnsupportedScheme)
-		}
-		registration := registration{}
-		if item.Policy != "" {
-			var exists bool
-			registration, exists = r.policies[item.Policy]
-			if !exists {
-				return declaration{}, configuration(target, item.Policy, ErrUnknownPolicy)
-			}
-		}
-		if len(item.Roles) > 0 || item.Policy == "" || !registration.anonymous {
+		if !allowsGuest(item, registration) {
 			compiled.guest = false
 		}
 		compiled.requirements = append(compiled.requirements, requirement{roles: slices.Clone(item.Roles), registration: registration})
 	}
 	return compiled, nil
+}
+
+func (r *Registry) compileRegistration(target Target, item metadata.AuthorizationRequirement) (registration, error) {
+	if !validRequirementNames(item) {
+		return registration{}, configuration(target, item.Policy, ErrInvalidConfiguration)
+	}
+	if len(item.AuthenticationSchemes) > 0 {
+		return registration{}, configuration(target, item.Policy, ErrUnsupportedScheme)
+	}
+	if item.Policy == "" {
+		return registration{}, nil
+	}
+	policy, exists := r.policies[item.Policy]
+	if !exists {
+		return registration{}, configuration(target, item.Policy, ErrUnknownPolicy)
+	}
+	return policy, nil
+}
+
+func validRequirementNames(item metadata.AuthorizationRequirement) bool {
+	if !validNames(item.Roles) {
+		return false
+	}
+	if item.Policy != "" && !validName(item.Policy) {
+		return false
+	}
+	return validNames(item.AuthenticationSchemes)
+}
+
+func validNames(names []string) bool {
+	for _, name := range names {
+		if !validName(name) {
+			return false
+		}
+	}
+	return true
+}
+
+func allowsGuest(item metadata.AuthorizationRequirement, policy registration) bool {
+	return len(item.Roles) == 0 && item.Policy != "" && policy.anonymous
 }

@@ -81,54 +81,8 @@ func TestOpenAPIRendererExactGraphProjection(t *testing.T) {
 		t.Fatal(decoded)
 	}
 	components := decoded["components"].(map[string]any)["schemas"].(map[string]any)
-	input := components["Model.Shop.Save.Input"].(map[string]any)
-	output := components["Model.Shop.Save.Output"].(map[string]any)
-	if _, exists := input["required"]; exists {
-		t.Fatal("zero-bound command fields are not JSON-required", input)
-	}
-	properties := input["properties"].(map[string]any)
-	for _, tc := range []struct{ field, key, value string }{
-		{"signed", "minimum", "-9223372036854775808"},
-		{"signed", "maximum", "9223372036854775807"},
-		{"unsigned", "maximum", "18446744073709551615"},
-		{"narrow", "minimum", "-128"},
-	} {
-		got := properties[tc.field].(map[string]any)[tc.key]
-		if got != json.Number(tc.value) {
-			t.Fatalf("%s.%s = %v (%T)", tc.field, tc.key, got, got)
-		}
-	}
-	if properties["maybe"].(map[string]any)["anyOf"] == nil || output["properties"].(map[string]any)["maybe"].(map[string]any)["anyOf"] != nil {
-		t.Fatal("input null acceptance and output nil-property omission were conflated")
-	}
-	if output["properties"].(map[string]any)["choice"].(map[string]any)["anyOf"] == nil {
-		t.Fatal("Optional explicit null disappeared")
-	}
-	enum := components["Model.Shop.State.Input"].(map[string]any)
-	if enum["enum"] != nil || enum["maximum"] != json.Number("18446744073709551615") {
-		t.Fatal("enum closed its open underlying numeric domain", enum)
-	}
-	paths := decoded["paths"].(map[string]any)
-	if len(paths) != 5 {
-		t.Fatal("wrong route inventory", paths)
-	}
-	post := paths["/api/shop/save"].(map[string]any)["post"].(map[string]any)
-	if post["operationId"] != "Execute.Shop.Save.POST" || post["requestBody"].(map[string]any)["required"] != true {
-		t.Fatal(post)
-	}
-	validation := components["Operation.Shop.Save.Validate"].(map[string]any)["properties"].(map[string]any)
-	if validation["response"] != nil {
-		t.Fatal("validation operation acquired execution response")
-	}
-	query := paths["/api/shop/all"].(map[string]any)
-	if query["get"] == nil || query["head"] == nil || query["post"] != nil || query["query"] != nil {
-		t.Fatal(query)
-	}
-	for _, response := range query["head"].(map[string]any)["responses"].(map[string]any) {
-		if response.(map[string]any)["content"] != nil {
-			t.Fatal("HEAD advertises a response body")
-		}
-	}
+	assertOpenAPICommandSchemas(t, components)
+	assertOpenAPIProjectionRoutes(t, decoded["paths"].(map[string]any), components)
 }
 
 func TestOpenAPIRendererOwnershipAndOrdering(t *testing.T) {
@@ -170,10 +124,7 @@ func TestOpenAPIRendererOwnershipAndOrdering(t *testing.T) {
 
 func TestOpenAPIRendererRefusesWholeDocument(t *testing.T) {
 	graph := openAPIFixture(t)
-	for _, tc := range []struct {
-		name, message string
-		mutate        func(*Graph)
-	}{
+	for _, tc := range []openAPIGraphRefusalCase{
 		{"v1", "finalized v2", func(g *Graph) { g.FormatVersion = GraphVersion }},
 		{"missing assertions", "explicit OpenAPI/server", func(g *Graph) { g.Assertions = nil }},
 		{"framework endpoints", "framework routes", func(g *Graph) { g.Profile.OpenAPI.IncludeFrameworkEndpoints = true }},
@@ -182,18 +133,10 @@ func TestOpenAPIRendererRefusesWholeDocument(t *testing.T) {
 		{"server URI", "server URL", func(g *Graph) { g.Profile.OpenAPI.Servers = []string{"https://example.test"} }},
 		{"duplicate node", "duplicate or empty type", func(g *Graph) { g.Types = append(g.Types, g.Types[0]) }},
 		{"malformed enum scalar", "open integer domain", func(g *Graph) {
-			for i := range g.Types {
-				if g.Types[i].Kind == "enum" {
-					g.Types[i].Scalar.Representation = "string"
-				}
-			}
+			mutateOpenAPIEnumScalars(g, func(i int) { g.Types[i].Scalar.Representation = "string" })
 		}},
 		{"rounded bound", "width/signedness", func(g *Graph) {
-			for i := range g.Types {
-				if g.Types[i].Kind == "enum" {
-					g.Types[i].Scalar.Maximum = "18446744073709552000"
-				}
-			}
+			mutateOpenAPIEnumScalars(g, func(i int) { g.Types[i].Scalar.Maximum = "18446744073709552000" })
 		}},
 		{"duplicate endpoint", "endpoint inventory", func(g *Graph) { g.Endpoints = append(g.Endpoints, g.Endpoints[0]) }},
 		{"duplicate command", "duplicate or inconsistent command", func(g *Graph) { g.Commands = append(g.Commands, g.Commands[0]) }},
@@ -206,30 +149,14 @@ func TestOpenAPIRendererRefusesWholeDocument(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate := openAPICloneGraph(t, graph)
-			tc.mutate(candidate)
-			before, _ := json.Marshal(candidate)
-			document, err := renderOpenAPI(candidate)
-			if err == nil || !strings.Contains(err.Error(), tc.message) || len(document.bytes()) != 0 {
-				t.Fatalf("got document=%s error=%v; want %q", document.bytes(), err, tc.message)
-			}
-			after, _ := json.Marshal(candidate)
-			if !bytes.Equal(before, after) {
-				t.Fatal("refusal mutated graph")
-			}
-			slices.Reverse(candidate.Types)
-			slices.Reverse(candidate.Commands)
-			slices.Reverse(candidate.Endpoints)
-			_, reorderedError := renderOpenAPI(candidate)
-			if reorderedError == nil || reorderedError.Error() != err.Error() {
-				t.Fatalf("reordering changed refusal: %v / %v", err, reorderedError)
-			}
+			assertOpenAPIGraphRefusal(t, graph, tc)
 		})
 	}
 }
 
 func TestOpenAPIRendererRefusesActualUnsupportedGraphs(t *testing.T) {
-	for _, tc := range []struct{ name, source, message string }{
+	type openAPISourceRefusalCase struct{ name, source, message string }
+	for _, tc := range []openAPISourceRefusalCase{
 		{"query float argument", "//arc:readmodel\ntype Row struct { ID string }; type Args struct { Ratio float64 }; func (Row) All(Args) ([]Row, error) { return nil, nil }", "special-value codec"},
 		{"float codec", "//arc:command\ntype Save struct { Number float64 }; func (Save) Handle() error { return nil }", "special-value codec"},
 		{"date codec", "import \"time\"\n//arc:command\ntype Save struct { Date time.Time }; func (Save) Handle() error { return nil }", "unsupported wire kind"},
@@ -241,7 +168,8 @@ func TestOpenAPIRendererRefusesActualUnsupportedGraphs(t *testing.T) {
 				t.Fatal(err)
 			}
 			document, err := renderOpenAPI(graph)
-			if err == nil || !strings.Contains(err.Error(), tc.message) || len(document.bytes()) > 0 {
+			switch {
+			case err == nil, !strings.Contains(err.Error(), tc.message), len(document.bytes()) > 0:
 				t.Fatalf("error=%v bytes=%s", err, document.bytes())
 			}
 		})
@@ -263,7 +191,8 @@ func TestOpenAPIIntegerAdmissionHasNoFloatRoundTrip(t *testing.T) {
 	for _, value := range []string{"-9223372036854775808", "9223372036854775807", "18446744073709551615"} {
 		number, err := openAPIInteger(value)
 		data, marshalErr := json.Marshal(number)
-		if err != nil || marshalErr != nil || string(data) != value {
+		switch {
+		case err != nil, marshalErr != nil, string(data) != value:
 			t.Fatalf("%s => %s (%v, %v)", value, data, err, marshalErr)
 		}
 	}
@@ -292,5 +221,107 @@ func TestOpenAPIValidationMessageArgumentsAreOptionalScalars(t *testing.T) {
 	want := map[string]any{"type": "object", "additionalProperties": map[string]any{"type": []any{"string", "number", "boolean"}}}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("message argument schema = %v, want %v", args, want)
+	}
+}
+
+func assertOpenAPICommandSchemas(t *testing.T, components map[string]any) {
+	t.Helper()
+	input := components["Model.Shop.Save.Input"].(map[string]any)
+	output := components["Model.Shop.Save.Output"].(map[string]any)
+	if _, exists := input["required"]; exists {
+		t.Fatal("zero-bound command fields are not JSON-required", input)
+	}
+	properties := input["properties"].(map[string]any)
+	assertOpenAPIIntegerBounds(t, properties)
+	if properties["maybe"].(map[string]any)["anyOf"] == nil || output["properties"].(map[string]any)["maybe"].(map[string]any)["anyOf"] != nil {
+		t.Fatal("input null acceptance and output nil-property omission were conflated")
+	}
+	if output["properties"].(map[string]any)["choice"].(map[string]any)["anyOf"] == nil {
+		t.Fatal("Optional explicit null disappeared")
+	}
+	enum := components["Model.Shop.State.Input"].(map[string]any)
+	if enum["enum"] != nil || enum["maximum"] != json.Number("18446744073709551615") {
+		t.Fatal("enum closed its open underlying numeric domain", enum)
+	}
+}
+
+func assertOpenAPIIntegerBounds(t *testing.T, properties map[string]any) {
+	t.Helper()
+	type openAPIBoundCase struct{ field, key, value string }
+	for _, tc := range []openAPIBoundCase{
+		{"signed", "minimum", "-9223372036854775808"},
+		{"signed", "maximum", "9223372036854775807"},
+		{"unsigned", "maximum", "18446744073709551615"},
+		{"narrow", "minimum", "-128"},
+	} {
+		got := properties[tc.field].(map[string]any)[tc.key]
+		if got != json.Number(tc.value) {
+			t.Fatalf("%s.%s = %v (%T)", tc.field, tc.key, got, got)
+		}
+	}
+}
+
+func assertOpenAPIProjectionRoutes(t *testing.T, paths, components map[string]any) {
+	t.Helper()
+	if len(paths) != 5 {
+		t.Fatal("wrong route inventory", paths)
+	}
+	post := paths["/api/shop/save"].(map[string]any)["post"].(map[string]any)
+	if post["operationId"] != "Execute.Shop.Save.POST" || post["requestBody"].(map[string]any)["required"] != true {
+		t.Fatal(post)
+	}
+	validation := components["Operation.Shop.Save.Validate"].(map[string]any)["properties"].(map[string]any)
+	if validation["response"] != nil {
+		t.Fatal("validation operation acquired execution response")
+	}
+	assertOpenAPIQueryRoute(t, paths["/api/shop/all"].(map[string]any))
+}
+
+func assertOpenAPIQueryRoute(t *testing.T, query map[string]any) {
+	t.Helper()
+	switch {
+	case query["get"] == nil, query["head"] == nil, query["post"] != nil, query["query"] != nil:
+		t.Fatal(query)
+	}
+	for _, response := range query["head"].(map[string]any)["responses"].(map[string]any) {
+		if response.(map[string]any)["content"] != nil {
+			t.Fatal("HEAD advertises a response body")
+		}
+	}
+}
+
+func assertOpenAPIGraphRefusal(t *testing.T, graph *Graph, tc openAPIGraphRefusalCase) {
+	t.Helper()
+	candidate := openAPICloneGraph(t, graph)
+	tc.mutate(candidate)
+	before, _ := json.Marshal(candidate)
+	document, err := renderOpenAPI(candidate)
+	switch {
+	case err == nil, !strings.Contains(err.Error(), tc.message), len(document.bytes()) != 0:
+		t.Fatalf("got document=%s error=%v; want %q", document.bytes(), err, tc.message)
+	}
+	after, _ := json.Marshal(candidate)
+	if !bytes.Equal(before, after) {
+		t.Fatal("refusal mutated graph")
+	}
+	slices.Reverse(candidate.Types)
+	slices.Reverse(candidate.Commands)
+	slices.Reverse(candidate.Endpoints)
+	_, reorderedError := renderOpenAPI(candidate)
+	if reorderedError == nil || reorderedError.Error() != err.Error() {
+		t.Fatalf("reordering changed refusal: %v / %v", err, reorderedError)
+	}
+}
+
+type openAPIGraphRefusalCase struct {
+	name, message string
+	mutate        func(*Graph)
+}
+
+func mutateOpenAPIEnumScalars(graph *Graph, mutate func(int)) {
+	for i := range graph.Types {
+		if graph.Types[i].Kind == "enum" {
+			mutate(i)
+		}
 	}
 }

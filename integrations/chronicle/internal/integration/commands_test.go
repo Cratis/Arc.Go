@@ -136,15 +136,22 @@ func TestHTTPCommandCommitInputRejectionAndUniqueConstraint(t *testing.T) {
 		t.Fatal(invalid)
 	}
 	rejected, err := app.Commands().Execute(ctx, CreateAuthor{ID: "b", Name: "Ada"})
+	assertChronicleAuthorConstraint(t, rejected, err)
+	if got := history(t, ctx, client, store, "Default", "b"); len(got) != 0 {
+		t.Fatal("rejected event persisted", got)
+	}
+}
+
+func assertChronicleAuthorConstraint(t *testing.T, rejected commands.Result[any], err error) {
+	t.Helper()
 	if err == nil || rejected.IsSuccess() {
 		t.Fatal(rejected, err)
 	}
 	findings := rejected.Details().ValidationResults
-	if len(findings) == 0 || findings[0].Reason != validation.ConstraintViolation || len(findings[0].Members) == 0 || findings[0].Members[0] != "name" {
+	switch {
+	case len(findings) == 0, findings[0].Reason != validation.ConstraintViolation,
+		len(findings[0].Members) == 0, findings[0].Members[0] != "name":
 		t.Fatal(rejected.Details(), err)
-	}
-	if got := history(t, ctx, client, store, "Default", "b"); len(got) != 0 {
-		t.Fatal("rejected event persisted", got)
 	}
 }
 func TestNestedOrderingAndTenantIsolation(t *testing.T) {
@@ -170,7 +177,9 @@ func TestNestedOrderingAndTenantIsolation(t *testing.T) {
 	require(t, err)
 	result, err = app.Commands().Execute(tenancy.WithTenant(ctx, tenant), CreateAuthor{ID: "pair", Name: "nested"})
 	require(t, err)
-	if !result.IsSuccess() || len(history(t, ctx, client, store, "other", "pair")) != 1 || len(history(t, ctx, client, store, "Default", "pair")) != 2 {
+	switch {
+	case !result.IsSuccess(), len(history(t, ctx, client, store, "other", "pair")) != 1,
+		len(history(t, ctx, client, store, "Default", "pair")) != 2:
 		t.Fatal(result)
 	}
 }

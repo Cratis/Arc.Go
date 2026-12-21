@@ -60,16 +60,20 @@ func TestStartRollbackIncludesFailingHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Start(t.Context()); !errors.Is(err, wantErr) {
-		t.Fatal(err)
-	}
+	requireLifecycleStartError(t, a, wantErr)
 	if !slices.Equal(order, []string{"start one", "start two", "stop two", "stop one"}) {
 		t.Fatal(order)
 	}
-	if err := a.Start(t.Context()); !errors.Is(err, wantErr) {
+	requireLifecycleStartError(t, a, wantErr)
+}
+
+func requireLifecycleStartError(t *testing.T, a *arc.Application, want error) {
+	t.Helper()
+	if err := a.Start(t.Context()); !errors.Is(err, want) {
 		t.Fatal(err)
 	}
 }
+
 func TestShutdownCancelsThenJoinsDirectOperations(t *testing.T) {
 	entered := make(chan struct{})
 	canceled := make(chan struct{})
@@ -95,12 +99,7 @@ func TestShutdownCancelsThenJoinsDirectOperations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Commands().Execute(t.Context(), builderCommand{}); !errors.Is(err, arc.ErrNotStarted) {
-		t.Fatal(err)
-	}
-	if err := a.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	requireLifecycleDirectOperationStart(t, a)
 	done := make(chan error, 1)
 	go func() { _, err := a.Commands().Execute(t.Context(), builderCommand{}); done <- err }()
 	<-entered
@@ -115,16 +114,30 @@ func TestShutdownCancelsThenJoinsDirectOperations(t *testing.T) {
 	}
 	close(release)
 	<-done
-	if err := a.Shutdown(t.Context()); err != nil {
+	requireLifecycleShutdownComplete(t, a, &stopped)
+}
+
+func requireLifecycleDirectOperationStart(t *testing.T, a *arc.Application) {
+	t.Helper()
+	if _, err := a.Commands().Execute(t.Context(), builderCommand{}); !errors.Is(err, arc.ErrNotStarted) {
 		t.Fatal(err)
 	}
-	if !stopped {
-		t.Fatal("not stopped")
-	}
-	if err := a.Start(t.Context()); !errors.Is(err, arc.ErrStopped) {
+	if err := a.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
+
+func requireLifecycleShutdownComplete(t *testing.T, a *arc.Application, stopped *bool) {
+	t.Helper()
+	if err := a.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !*stopped {
+		t.Fatal("not stopped")
+	}
+	requireLifecycleStartError(t, a, arc.ErrStopped)
+}
+
 func TestRealListenerHEADAndGracefulShutdown(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{Environment: "Development"})
 	if err != nil {
@@ -146,6 +159,20 @@ func TestRealListenerHEADAndGracefulShutdown(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- a.Serve(ctx, listener) }()
+	requireLifecycleHEADResponse(t, listener)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest("GET", "/.cratis/users", nil))
+	if w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+}
+
+func requireLifecycleHEADResponse(t *testing.T, listener net.Listener) {
+	t.Helper()
 	client := &http.Client{Timeout: time.Second}
 	request, err := http.NewRequest("HEAD", "http://"+listener.Addr().String()+"/.cratis/users", nil)
 	if err != nil {
@@ -162,16 +189,8 @@ func TestRealListenerHEADAndGracefulShutdown(t *testing.T) {
 	if err := response.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != 200 || len(body) != 0 || response.ContentLength != 2 {
+	switch {
+	case response.StatusCode != 200, len(body) != 0, response.ContentLength != 2:
 		t.Fatal(response.StatusCode, len(body), response.ContentLength)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	a.ServeHTTP(w, httptest.NewRequest("GET", "/.cratis/users", nil))
-	if w.Code != 503 {
-		t.Fatal(w.Code)
 	}
 }

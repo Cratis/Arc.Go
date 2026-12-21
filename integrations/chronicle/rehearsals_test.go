@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	arc "github.com/cratis/arc.go"
 	"github.com/cratis/arc.go/commands"
 	"github.com/cratis/arc.go/identity"
 	c "github.com/cratis/arc.go/integrations/chronicle"
@@ -22,11 +23,12 @@ func TestRehearsalNamespacesFollowChronicle(t *testing.T) {
 	if got := c.RehearsalNamespace("acme", ""); got != "acme" {
 		t.Fatal(got)
 	}
-	for namespace, want := range map[c.Namespace]struct {
+	type namespaceParts struct {
 		production c.Namespace
 		rehearsal  string
 		ok         bool
-	}{
+	}
+	for namespace, want := range map[c.Namespace]namespaceParts{
 		"Default":                {"Default", "", false},
 		"Default~staging":        {"Default", "staging", true},
 		"Default~staging~abcdef": {"Default", "staging", true},
@@ -35,7 +37,8 @@ func TestRehearsalNamespacesFollowChronicle(t *testing.T) {
 		"Default~a~b~c":          {"Default", "", false},
 	} {
 		rehearsal, ok := c.RehearsalOf(namespace)
-		if production := c.ProductionNamespaceOf(namespace); production != want.production || rehearsal != want.rehearsal || ok != want.ok {
+		switch production := c.ProductionNamespaceOf(namespace); {
+		case production != want.production, rehearsal != want.rehearsal, ok != want.ok:
 			t.Fatal(namespace, production, rehearsal, ok)
 		}
 	}
@@ -63,10 +66,7 @@ func TestCommandsInARehearsalAppendToItsEventStore(t *testing.T) {
 	must(t, integration.Install(builder))
 	must(t, builder.WithRehearsal(rehearsals.Definition{Name: "Staging"}))
 	var seen []rehearsals.Name
-	must(t, commands.Register[Change](builder, commands.Handle(func(_ Change, ctx context.Context) (Changed, error) {
-		seen = append(seen, rehearsals.FromContext(ctx).Name())
-		return Changed{Name: "changed"}, nil
-	}), commands.WithNoResponse[Change]()))
+	recordCommandRehearsals(t, builder, &seen)
 	app := start(t, builder)
 
 	staging, err := app.Rehearsals().Enter(t.Context(), "staging")
@@ -77,7 +77,8 @@ func TestCommandsInARehearsalAppendToItsEventStore(t *testing.T) {
 			t.Fatal(result.Details(), err)
 		}
 	}
-	if len(f.coordinates) != 2 || f.coordinates[0].Namespace != "Default" || f.coordinates[1].Namespace != "Default~staging" || seen[1] != "Staging" {
+	switch {
+	case len(f.coordinates) != 2, f.coordinates[0].Namespace != "Default", f.coordinates[1].Namespace != "Default~staging", seen[1] != "Staging":
 		t.Fatal(f.coordinates, seen)
 	}
 
@@ -126,21 +127,31 @@ func TestReactorCommandsRunInTheRehearsalOfTheirDelivery(t *testing.T) {
 	}
 	acme, err := tenancy.ParseID("acme")
 	must(t, err)
-	if len(runs) != 3 || runs[0] != (ran{"Staging", "Against partners' test systems", acme}) || runs[1] != (ran{"retired", "", acme}) || runs[2] != (ran{"", "", acme}) {
+	switch {
+	case len(runs) != 3, runs[0] != (ran{"Staging", "Against partners' test systems", acme}), runs[1] != (ran{"retired", "", acme}), runs[2] != (ran{"", "", acme}):
 		t.Fatal(runs)
 	}
-	if len(f.coordinates) != 3 || f.coordinates[0].Namespace != "acme~staging" || f.coordinates[1].Namespace != "acme~retired" || f.coordinates[2].Namespace != "acme" {
+	switch {
+	case len(f.coordinates) != 3, f.coordinates[0].Namespace != "acme~staging", f.coordinates[1].Namespace != "acme~retired", f.coordinates[2].Namespace != "acme":
 		t.Fatal(f.coordinates)
 	}
+	checkReactorCommandsAppendToTheirBranch(t, inherited, bridge, f)
+	switch {
+	case len(runs) != 5, runs[3].rehearsal != "Staging", runs[4].rehearsal != "":
+		t.Fatal(runs)
+	}
+}
+
+func checkReactorCommandsAppendToTheirBranch(t *testing.T, ctx context.Context, bridge *c.ReactorCommands, f *routedFactory) {
+	t.Helper()
 	// A delivery in a branch runs its commands in the branch, and in its rehearsal.
 	for _, branch := range []c.Namespace{"acme~staging~abcdefghij", "acme~main~abcdefghij"} {
-		must(t, bridge.Execute(inherited, in(branch), Change{ID: "source"}))
+		value := delivery(t)
+		value.Coordinates.Namespace = branch
+		must(t, bridge.Execute(ctx, value, Change{ID: "source"}))
 		if last := f.coordinates[len(f.coordinates)-1]; last.Namespace != branch {
 			t.Fatal("commands from a branch append to the branch", branch, f.coordinates)
 		}
-	}
-	if len(runs) != 5 || runs[3].rehearsal != "Staging" || runs[4].rehearsal != "" {
-		t.Fatal(runs)
 	}
 }
 
@@ -171,10 +182,7 @@ func TestCommandsInABranchAppendToIt(t *testing.T) {
 	must(t, integration.Install(builder))
 	must(t, builder.WithRehearsal(rehearsals.Definition{Name: "Staging"}))
 	var seen []rehearsals.Name
-	must(t, commands.Register[Change](builder, commands.Handle(func(_ Change, ctx context.Context) (Changed, error) {
-		seen = append(seen, rehearsals.FromContext(ctx).Name())
-		return Changed{Name: "changed"}, nil
-	}), commands.WithNoResponse[Change]()))
+	recordCommandRehearsals(t, builder, &seen)
 	app := start(t, builder)
 
 	ofProduction, err := c.EnterBranch(t.Context(), app.Rehearsals(), "Default~main~abcdefghij")
@@ -186,8 +194,9 @@ func TestCommandsInABranchAppendToIt(t *testing.T) {
 			t.Fatal(result.Details(), err)
 		}
 	}
-	if len(f.coordinates) != 2 || f.coordinates[0].Namespace != "Default~main~abcdefghij" || f.coordinates[1].Namespace != "Default~staging~abcdefghij" ||
-		seen[0] != "" || seen[1] != "Staging" {
+	switch {
+	case len(f.coordinates) != 2, f.coordinates[0].Namespace != "Default~main~abcdefghij", f.coordinates[1].Namespace != "Default~staging~abcdefghij",
+		seen[0] != "", seen[1] != "Staging":
 		t.Fatal("a command in a branch appends to it, in the branch's rehearsal", f.coordinates, seen)
 	}
 	if got := c.CurrentNamespace(ofStaging, "Default"); got != "Default~staging~abcdefghij" {
@@ -196,11 +205,15 @@ func TestCommandsInABranchAppendToIt(t *testing.T) {
 	if got := c.CurrentNamespace(ofStaging, "acme"); got != "acme~staging" {
 		t.Fatal("another tenant's namespace is not the branch's", got)
 	}
+	checkCommandsRejectForeignBranches(t, ofStaging, app, f)
+}
 
+func checkCommandsRejectForeignBranches(t *testing.T, stagingBranch context.Context, app *arc.Application, f *routedFactory) {
+	t.Helper()
 	// Work never lands in another tenant's branch, nor in a branch of a rehearsal it left.
 	ofAcme, err := c.EnterBranch(t.Context(), app.Rehearsals(), "acme~main~abcdefghij")
 	must(t, err)
-	left := rehearsals.WithContext(ofStaging, rehearsals.Context{})
+	left := rehearsals.WithContext(stagingBranch, rehearsals.Context{})
 	for _, ctx := range []context.Context{ofAcme, left} {
 		if result, _ := app.Commands().Execute(ctx, Change{ID: "source"}); result.IsSuccess() || len(f.coordinates) != 2 {
 			t.Fatal("the branch must belong to the work's namespace and rehearsal", result.Details(), f.coordinates)
@@ -210,4 +223,12 @@ func TestCommandsInABranchAppendToIt(t *testing.T) {
 
 func committed() commands.CompletionReport {
 	return commands.CompletionReport{Disposition: commands.Committed}
+}
+
+func recordCommandRehearsals(t *testing.T, builder *arc.Builder, seen *[]rehearsals.Name) {
+	t.Helper()
+	must(t, commands.Register[Change](builder, commands.Handle(func(_ Change, ctx context.Context) (Changed, error) {
+		*seen = append(*seen, rehearsals.FromContext(ctx).Name())
+		return Changed{Name: "changed"}, nil
+	}), commands.WithNoResponse[Change]()))
 }

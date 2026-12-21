@@ -7,11 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
-
-	"github.com/cratis/arc.go/metadata"
 )
 
 const openAPIDialect = "https://json-schema.org/draft/2020-12/schema"
@@ -53,60 +50,103 @@ func renderOpenAPI(graph *Graph) (openAPIDocument, error) {
 	r := &openAPIRenderer{graph: graph, names: map[string]string{}, framework: map[string]FrameworkContract{}, components: openAPIObject{}}
 	nodes := slices.Clone(graph.Types)
 	slices.SortFunc(nodes, func(a, b TypeDescriptor) int { return strings.Compare(a.Key, b.Key) })
+	if err := r.indexModels(nodes); err != nil {
+		return openAPIDocument{}, err
+	}
+	if err := r.indexFramework(); err != nil {
+		return openAPIDocument{}, err
+	}
+	if err := r.renderSchemas(nodes); err != nil {
+		return openAPIDocument{}, err
+	}
+	return r.renderDocument()
+}
+
+func (r *openAPIRenderer) indexModels(nodes []TypeDescriptor) error {
 	identities := map[string]bool{}
 	for _, node := range nodes {
-		identity := node.Name.Identity()
-		if node.Key == "" || node.Name.Name == "" || r.names[node.Key] != "" || identities[identity] {
-			return openAPIDocument{}, fmt.Errorf("openapi: duplicate or empty type identity %q (%s)", identity, node.Key)
+		if err := r.indexModel(node, identities); err != nil {
+			return err
 		}
-		identities[identity] = true
-		r.names[node.Key] = "Model." + openAPIName(identity)
 	}
-	for _, contract := range graph.Framework {
+	return nil
+}
+
+func (r *openAPIRenderer) indexModel(node TypeDescriptor, identities map[string]bool) error {
+	identity := node.Name.Identity()
+	invalid := node.Key == "" || node.Name.Name == "" || r.names[node.Key] != "" || identities[identity]
+	if invalid {
+		return fmt.Errorf("openapi: duplicate or empty type identity %q (%s)", identity, node.Key)
+	}
+	identities[identity] = true
+	r.names[node.Key] = "Model." + openAPIName(identity)
+	return nil
+}
+
+func (r *openAPIRenderer) indexFramework() error {
+	for _, contract := range r.graph.Framework {
 		if _, exists := r.framework[contract.Key]; exists || contract.Key == "" {
-			return openAPIDocument{}, fmt.Errorf("openapi: duplicate or empty framework identity %q", contract.Key)
+			return fmt.Errorf("openapi: duplicate or empty framework identity %q", contract.Key)
 		}
 		r.framework[contract.Key] = contract
 	}
+	return nil
+}
+
+func (r *openAPIRenderer) renderSchemas(nodes []TypeDescriptor) error {
 	for _, node := range nodes {
-		for _, direction := range []string{"Input", "Output"} {
-			schema, err := r.model(node, direction)
-			if err != nil {
-				return openAPIDocument{}, fmt.Errorf("openapi: %s.%s: %w", node.Key, direction, err)
-			}
-			r.components[r.names[node.Key]+"."+direction] = schema
+		if err := r.renderModelSchemas(node); err != nil {
+			return err
 		}
 	}
-	for _, key := range []string{"Cratis.ValidationResult", "Cratis.PagingInfo"} {
-		contract, exists := r.framework[key]
-		if !exists {
-			return openAPIDocument{}, fmt.Errorf("openapi: missing framework contract %s", key)
-		}
-		schema, err := r.fields(contract.Fields, "Output", true)
+	return r.renderFrameworkSchemas()
+}
+
+func (r *openAPIRenderer) renderModelSchemas(node TypeDescriptor) error {
+	for _, direction := range []string{"Input", "Output"} {
+		schema, err := r.model(node, direction)
 		if err != nil {
-			return openAPIDocument{}, fmt.Errorf("openapi: %s: %w", key, err)
+			return fmt.Errorf("openapi: %s.%s: %w", node.Key, direction, err)
 		}
-		r.components[key] = schema
+		r.components[r.names[node.Key]+"."+direction] = schema
 	}
+	return nil
+}
+
+func (r *openAPIRenderer) renderFrameworkSchemas() error {
+	for _, key := range []string{"Cratis.ValidationResult", "Cratis.PagingInfo"} {
+		if err := r.renderFrameworkSchema(key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *openAPIRenderer) renderFrameworkSchema(key string) error {
+	contract, exists := r.framework[key]
+	if !exists {
+		return fmt.Errorf("openapi: missing framework contract %s", key)
+	}
+	schema, err := r.fields(contract.Fields, "Output", true)
+	if err != nil {
+		return fmt.Errorf("openapi: %s: %w", key, err)
+	}
+	r.components[key] = schema
+	return nil
+}
+
+func (r *openAPIRenderer) renderDocument() (openAPIDocument, error) {
 	paths, err := r.paths()
 	if err != nil {
 		return openAPIDocument{}, err
 	}
-	servers := make([]openAPIObject, len(graph.Profile.OpenAPI.Servers))
-	for i, server := range graph.Profile.OpenAPI.Servers {
-		// This checkpoint admits only the source-backed relative deployment root.
-		// General URI admission belongs to the reviewed validator integration.
-		if server != "/" {
-			return openAPIDocument{}, fmt.Errorf("openapi: server URL outside checkpoint profile: %q", server)
-		}
-		servers[i] = openAPIObject{"url": server}
-	}
-	if len(servers) == 0 {
-		servers = []openAPIObject{{"url": "/"}}
+	servers, err := renderOpenAPIServers(r.graph)
+	if err != nil {
+		return openAPIDocument{}, err
 	}
 	document := openAPIObject{
 		"openapi": "3.1.1", "jsonSchemaDialect": openAPIDialect,
-		"info":    openAPIObject{"title": graph.Profile.OpenAPI.Title, "version": graph.Profile.OpenAPI.Version},
+		"info":    openAPIObject{"title": r.graph.Profile.OpenAPI.Title, "version": r.graph.Profile.OpenAPI.Version},
 		"servers": servers, "paths": paths, "components": openAPIObject{"schemas": r.components},
 		openAPIGeneratedMember: openAPIGeneratedMarker,
 		"x-cratis-profile":     openAPIObject{"provenance": "application-profile-assertion", "coverage": "application-operations", "securityVerified": false, "schemaVerified": false, "query": "Cratis-aware consumer required"},
@@ -118,64 +158,20 @@ func renderOpenAPI(graph *Graph) (openAPIDocument, error) {
 	return openAPIDocument{data: data}, nil
 }
 
-func admitOpenAPIGraph(graph *Graph) error {
-	if graph == nil || graph.FormatVersion != ContractGraphVersion || graph.Profile.OpenAPI == nil || graph.Profile.Server == nil || graph.Assertions == nil {
-		return fmt.Errorf("openapi: finalized v2 graph with explicit OpenAPI/server assertions required")
+func renderOpenAPIServers(graph *Graph) ([]openAPIObject, error) {
+	servers := make([]openAPIObject, len(graph.Profile.OpenAPI.Servers))
+	for i, server := range graph.Profile.OpenAPI.Servers {
+		// This checkpoint admits only the source-backed relative deployment root.
+		// General URI admission belongs to the reviewed validator integration.
+		if server != "/" {
+			return nil, fmt.Errorf("openapi: server URL outside checkpoint profile: %q", server)
+		}
+		servers[i] = openAPIObject{"url": server}
 	}
-	if err := validateProfile(graph.Profile); err != nil {
-		return fmt.Errorf("openapi: profile: %w", err)
+	if len(servers) == 0 {
+		servers = []openAPIObject{{"url": "/"}}
 	}
-	if graph.Profile.OpenAPI.IncludeFrameworkEndpoints || graph.Profile.OpenAPI.Streaming != "" && graph.Profile.OpenAPI.Streaming != "error" {
-		return fmt.Errorf("openapi: framework routes and streaming metadata are outside checkpoint profile")
-	}
-	if len(graph.Diagnostics) != 0 || len(graph.Profile.WireSchemas) != 0 {
-		return fmt.Errorf("openapi: diagnostics and opaque wire schemas require the exact validator integration")
-	}
-	if len(graph.Profile.ResponseFields) != 1 || len(graph.Profile.ResponseFields["Cratis.ValidationResult"]) != 1 || !graph.Profile.ResponseFields["Cratis.ValidationResult"]["state"].Absent {
-		return fmt.Errorf("openapi: checkpoint requires exactly the absent validation state assertion")
-	}
-	server := graph.Profile.Server
-	if len(server.Authentication.Schemes) != 0 || len(server.Authentication.Handlers) != 0 || server.Authorization.Fallback != nil || len(server.Authorization.Policies) != 0 || server.Identity.DetailsType != "" {
-		return fmt.Errorf("openapi: authentication, authorization and identity customizations require a separate witnessed profile")
-	}
-	assertions, err := normalizeAssertions(graph)
-	if err != nil {
-		return fmt.Errorf("openapi: normalize assertions: %w", err)
-	}
-	// The private analysis flag is not serialized. It must not turn a decoded
-	// graph into a different contract or establish runtime verification here.
-	assertions.RouteVerification = graph.Assertions.RouteVerification
-	if !reflect.DeepEqual(assertions, graph.Assertions) {
-		return fmt.Errorf("openapi: inconsistent normalized server assertions")
-	}
-	expectedFramework, err := frameworkContracts(graph, nil)
-	if err != nil {
-		return fmt.Errorf("openapi: framework contracts: %w", err)
-	}
-	actualFramework := slices.Clone(graph.Framework)
-	orderFramework := func(values []FrameworkContract) {
-		slices.SortFunc(values, func(a, b FrameworkContract) int { return strings.Compare(a.Key, b.Key) })
-	}
-	orderFramework(expectedFramework)
-	orderFramework(actualFramework)
-	if !reflect.DeepEqual(actualFramework, expectedFramework) {
-		return fmt.Errorf("openapi: framework inventory differs from the admitted absent-state profile")
-	}
-	// Resolve is the existing shared route authority, not a renderer router.
-	resolved, err := metadata.Resolve(graph.Catalog, graph.Profile.routeOptions())
-	if err != nil {
-		return fmt.Errorf("openapi: routes: %w", err)
-	}
-	actual := slices.Clone(graph.Endpoints)
-	sortEndpoints := func(endpoints []metadata.Endpoint) {
-		slices.SortFunc(endpoints, func(a, b metadata.Endpoint) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
-	}
-	sortEndpoints(resolved)
-	sortEndpoints(actual)
-	if !reflect.DeepEqual(resolved, actual) {
-		return fmt.Errorf("openapi: endpoint inventory disagrees with shared route authority")
-	}
-	return nil
+	return servers, nil
 }
 
 // Encode every non-ASCII component byte and underscore to keep names injective.
@@ -183,13 +179,21 @@ func openAPIName(identity string) string {
 	var name strings.Builder
 	for i := 0; i < len(identity); i++ {
 		c := identity[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' {
+		if isUnescapedOpenAPINameByte(c) {
 			name.WriteByte(c)
 		} else {
 			fmt.Fprintf(&name, "_%02X", c)
 		}
 	}
 	return name.String()
+}
+
+func isUnescapedOpenAPINameByte(c byte) bool {
+	return isASCIILetter(c) || c >= '0' && c <= '9' || c == '.' || c == '-'
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func openAPIRef(name string) openAPIObject {

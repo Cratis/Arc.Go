@@ -48,7 +48,10 @@ func TestInvalidValidationTagsFailExplicitly(t *testing.T) {
 		}
 	}
 	got, err := validation.ParseTags("required,skipConcept")
-	if err != nil || !got.Required || !got.SkipConcept {
+	if err != nil {
+		t.Fatal(got, err)
+	}
+	if !got.Required || !got.SkipConcept {
 		t.Fatal(got, err)
 	}
 }
@@ -59,7 +62,10 @@ func FuzzValidationTags(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, text string) {
 		tags, err := validation.ParseTags(text)
-		if err == nil && text != "" && !tags.Required && !tags.SkipConcept {
+		if err != nil || text == "" {
+			return
+		}
+		if !tags.Required && !tags.SkipConcept {
 			t.Fatal("accepted unsupported tags")
 		}
 	})

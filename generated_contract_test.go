@@ -58,33 +58,50 @@ func TestGeneratedEndpointContractRejectsRouteDriftBeforeBuild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			switch change {
-			case "prefix":
-				expected[0].Path = "/different"
-			case "namespace":
-				for i := range expected {
-					expected[i].Identity = "Elsewhere.Register"
-				}
-			case "manual-collision":
-				if err := commands.Register[manualCommand](builder, commands.WithDescriptor[manualCommand](metadata.Command{Type: metadata.TypeName{Namespace: "Shop.Tasks", Name: "Manual"}}), commands.Void(func(manualCommand, context.Context) error { return nil })); err != nil {
-					t.Fatal(err)
-				}
-			case "missing-validation":
-				expected = slices.DeleteFunc(expected, func(e metadata.Endpoint) bool { return e.ValidateOnly })
-			case "missing-artifact":
-				for i := range expected {
-					expected[i].Identity = "Shop.Tasks.Absent"
-				}
-			}
+			expected = applyGeneratedContractRouteDrift(t, builder, expected, change)
 			if err := builder.ExpectGeneratedEndpoints("profile", expected); err != nil {
 				t.Fatal(err)
 			}
 			_, err = builder.Build()
-			var mismatch *metadata.GeneratedContractMismatchError
-			if !errors.As(err, &mismatch) || !strings.Contains(err.Error(), "expected endpoints") || !strings.Contains(err.Error(), "actual endpoints") {
-				t.Fatal("missing inspectable drift diagnostic", err)
-			}
+			assertGeneratedContractDriftDiagnostic(t, err)
 		})
+	}
+}
+
+func applyGeneratedContractRouteDrift(t *testing.T, builder *arc.Builder, expected []metadata.Endpoint, change string) []metadata.Endpoint {
+	t.Helper()
+	switch change {
+	case "prefix":
+		expected[0].Path = "/different"
+	case "namespace":
+		for i := range expected {
+			expected[i].Identity = "Elsewhere.Register"
+		}
+	case "manual-collision":
+		registerGeneratedContractCollision(t, builder)
+	case "missing-validation":
+		expected = slices.DeleteFunc(expected, func(e metadata.Endpoint) bool { return e.ValidateOnly })
+	case "missing-artifact":
+		for i := range expected {
+			expected[i].Identity = "Shop.Tasks.Absent"
+		}
+	}
+	return expected
+}
+
+func registerGeneratedContractCollision(t *testing.T, builder *arc.Builder) {
+	t.Helper()
+	if err := commands.Register[manualCommand](builder, commands.WithDescriptor[manualCommand](metadata.Command{Type: metadata.TypeName{Namespace: "Shop.Tasks", Name: "Manual"}}), commands.Void(func(manualCommand, context.Context) error { return nil })); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertGeneratedContractDriftDiagnostic(t *testing.T, err error) {
+	t.Helper()
+	var mismatch *metadata.GeneratedContractMismatchError
+	switch {
+	case !errors.As(err, &mismatch), !strings.Contains(err.Error(), "expected endpoints"), !strings.Contains(err.Error(), "actual endpoints"):
+		t.Fatal("missing inspectable drift diagnostic", err)
 	}
 }
 

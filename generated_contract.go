@@ -33,14 +33,21 @@ func (b *Builder) ExpectGeneratedEndpoints(profile string, endpoints []metadata.
 		return err
 	}
 	for _, old := range b.generatedContracts {
-		for _, prior := range old.endpoints {
-			for _, endpoint := range endpoints {
-				if prior.Identity == endpoint.Identity {
-					return fmt.Errorf("generated contract identity %q already owned by profile %q", endpoint.Identity, old.profile)
-				}
-			}
+		if err := old.checkIdentityOverlap(endpoints); err != nil {
+			return err
 		}
 	}
 	b.generatedContracts = append(b.generatedContracts, generatedContract{profile, slices.Clone(endpoints)})
+	return nil
+}
+
+func (c generatedContract) checkIdentityOverlap(endpoints []metadata.Endpoint) error {
+	for _, prior := range c.endpoints {
+		for _, endpoint := range endpoints {
+			if prior.Identity == endpoint.Identity {
+				return fmt.Errorf("generated contract identity %q already owned by profile %q", endpoint.Identity, c.profile)
+			}
+		}
+	}
 	return nil
 }

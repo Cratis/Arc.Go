@@ -27,13 +27,19 @@ func TestFailuresWithoutStagedWorkHaveNoPersistenceDisposition(t *testing.T) {
 				return commands.NoResponse{}, cause
 			})))
 			result, err := start(t, builder).Commands().Execute(t.Context(), Change{ID: "a"})
-			var completion *commands.CompletionError
-			if result.IsSuccess() || err == nil || errors.As(err, &completion) || result.Completion().Disposition != commands.NoPersistedWork || f.begins != 0 || f.commits != 0 || f.rollbacks != 0 {
-				t.Fatal(result, err, f)
-			}
+			assertNoWorkFailure(t, result, err, f)
 			if !poison && !errors.Is(err, cause) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func assertNoWorkFailure(t *testing.T, result commands.Result[any], err error, f *fakeFactory) {
+	t.Helper()
+	var completion *commands.CompletionError
+	switch {
+	case result.IsSuccess(), err == nil, errors.As(err, &completion), result.Completion().Disposition != commands.NoPersistedWork, f.begins != 0, f.commits != 0, f.rollbacks != 0:
+		t.Fatal(result, err, f)
 	}
 }
