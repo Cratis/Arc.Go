@@ -37,29 +37,14 @@ func TestDeclaredDerivedRoundTripAndFailureAtomicity(t *testing.T) {
 	if err := serialization.RegisterDerivedTypes(declaration); err != nil {
 		t.Fatal("idempotent declaration", err)
 	}
-	body, err := serialization.Marshal(wireEnvelope{Notice: wireUrgent{Title: "urgent", Priority: 7}})
-	if err != nil || !bytes.Contains(body, []byte(`"_derivedTypeId":"`+urgentID+`"`)) {
-		t.Fatal(string(body), err)
-	}
 	var result wireEnvelope
-	if err := serialization.Unmarshal(body, &result); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := result.Notice.(wireUrgent); !ok || got.Priority != 7 || got.Title != "urgent" {
-		t.Fatal(result.Notice)
-	}
+	roundTripDeclaredDerivedNotice(t, &result)
 	for _, payload := range []string{
 		`{"notice":{"title":"missing"}}`,
 		`{"notice":{"_derivedTypeId":"unknown","title":"wrong"}}`,
 		`{"notice":{"_derivedTypeId":"` + urgentID + `","_derivedTypeId":"` + urgentID + `"}}`,
 	} {
-		before := result
-		if err := serialization.Unmarshal([]byte(payload), &result); err == nil {
-			t.Fatal("accepted", payload)
-		}
-		if !reflect.DeepEqual(result, before) {
-			t.Fatal("failed bind mutated target")
-		}
+		assertDerivedNoticeBindFailure(t, payload, &result)
 	}
 	if _, err := serialization.Marshal(wireEnvelope{Notice: wireOther{Title: "undeclared"}}); err == nil {
 		t.Fatal("undeclared implementation encoded")
@@ -70,6 +55,33 @@ func TestDeclaredDerivedRoundTripAndFailureAtomicity(t *testing.T) {
 	var duplicate *serialization.DuplicateMemberError
 	if err := serialization.Unmarshal([]byte(`{"notice":{"_derivedTypeId":"`+urgentID+`","_derivedTypeId":"`+urgentID+`"}}`), &result); !errors.As(err, &duplicate) {
 		t.Fatal(err)
+	}
+}
+
+func roundTripDeclaredDerivedNotice(t *testing.T, result *wireEnvelope) {
+	t.Helper()
+	body, err := serialization.Marshal(wireEnvelope{Notice: wireUrgent{Title: "urgent", Priority: 7}})
+	if err != nil || !bytes.Contains(body, []byte(`"_derivedTypeId":"`+urgentID+`"`)) {
+		t.Fatal(string(body), err)
+	}
+	if err := serialization.Unmarshal(body, result); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.Notice.(wireUrgent)
+	switch {
+	case !ok, got.Priority != 7, got.Title != "urgent":
+		t.Fatal(result.Notice)
+	}
+}
+
+func assertDerivedNoticeBindFailure(t *testing.T, payload string, result *wireEnvelope) {
+	t.Helper()
+	before := *result
+	if err := serialization.Unmarshal([]byte(payload), result); err == nil {
+		t.Fatal("accepted", payload)
+	}
+	if !reflect.DeepEqual(*result, before) {
+		t.Fatal("failed bind mutated target")
 	}
 }
 
