@@ -88,7 +88,7 @@ type staticSiteReply struct {
 	readErr error
 }
 
-func (h *staticSiteHost) request(t *testing.T, method, target, credentials string, headers ...http.Header) staticSiteReply {
+func (h *staticSiteHost) request(t *testing.T, method, target string, headers ...http.Header) staticSiteReply {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -99,9 +99,6 @@ func (h *staticSiteHost) request(t *testing.T, method, target, credentials strin
 	request, err := http.NewRequestWithContext(ctx, method, h.server.URL+target, bodyReader)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if credentials != "" {
-		request.Header.Set("Authorization", credentials)
 	}
 	for _, header := range headers {
 		for key, values := range header {
@@ -128,15 +125,20 @@ func embeddedStaticSite(t *testing.T) fs.FS {
 	return site
 }
 
+func (reply staticSiteReply) exposesSiteContent() bool {
+	return strings.Contains(reply.body, "Arc static shell") || strings.Contains(reply.body, "private failure")
+}
+
 func assertStaticSiteReply(t *testing.T, reply staticSiteReply, status int) {
 	t.Helper()
-	if reply.status != status || reply.readErr != nil {
+	switch {
+	case reply.status != status, reply.readErr != nil:
 		t.Fatalf("status=%d want=%d read=%v body=%q", reply.status, status, reply.readErr, reply.body)
 	}
 	if reply.header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("site cache header=%q", reply.header.Get("Cache-Control"))
 	}
-	if status != http.StatusOK && (strings.Contains(reply.body, "Arc static shell") || strings.Contains(reply.body, "private failure")) {
+	if status != http.StatusOK && reply.exposesSiteContent() {
 		t.Fatalf("failure exposed shell or filesystem error: %q", reply.body)
 	}
 }
@@ -151,13 +153,14 @@ func TestStaticSiteActualAssetBytesMediaLengthAndEmptyHEAD(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, method := range []string{"GET", "HEAD"} {
-				reply := host.request(t, method, "/"+name, "")
+				reply := host.request(t, method, "/"+name)
 				assertStaticSiteReply(t, reply, 200)
 				wantBody := string(want)
 				if method == "HEAD" {
 					wantBody = ""
 				}
-				if reply.body != wantBody || reply.header.Get("Content-Length") != strconv.Itoa(len(want)) || reply.header.Get("Content-Type") != mime.TypeByExtension(path.Ext(name)) {
+				switch {
+				case reply.body != wantBody, reply.header.Get("Content-Length") != strconv.Itoa(len(want)), reply.header.Get("Content-Type") != mime.TypeByExtension(path.Ext(name)):
 					t.Fatalf("%s: body=%q headers=%v", method, reply.body, reply.header)
 				}
 			}
@@ -173,21 +176,10 @@ func TestStaticSiteFixedShellRootAndNestedExtensionlessRoutes(t *testing.T) {
 	}
 	tracked := &staticWitnessFS{base: site}
 	host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
-	for _, target := range []string{"/", "/app", "/app/tasks", "/app/tasks/active?view=all"} {
-		for _, method := range []string{"GET", "HEAD"} {
-			reply := host.request(t, method, target, "")
-			assertStaticSiteReply(t, reply, 200)
-			body := string(want)
-			if method == "HEAD" {
-				body = ""
-			}
-			if reply.body != body || reply.header.Get("Content-Type") != "text/html; charset=utf-8" || reply.header.Get("Content-Length") != strconv.Itoa(len(want)) {
-				t.Fatalf("%s %s body=%q headers=%v", method, target, reply.body, reply.header)
-			}
-		}
-	}
+	assertStaticShellRoutes(t, host, want)
 	names, closes := tracked.snapshot()
-	if len(names) != 8 || closes != 8 {
+	switch {
+	case len(names) != 8, closes != 8:
 		t.Fatalf("opened=%v closed=%d", names, closes)
 	}
 	for _, name := range names {
@@ -197,18 +189,37 @@ func TestStaticSiteFixedShellRootAndNestedExtensionlessRoutes(t *testing.T) {
 	}
 }
 
+func assertStaticShellRoutes(t *testing.T, host *staticSiteHost, want []byte) {
+	t.Helper()
+	for _, target := range []string{"/", "/app", "/app/tasks", "/app/tasks/active?view=all"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			reply := host.request(t, method, target)
+			assertStaticSiteReply(t, reply, 200)
+			body := string(want)
+			if method == "HEAD" {
+				body = ""
+			}
+			switch {
+			case reply.body != body, reply.header.Get("Content-Type") != "text/html; charset=utf-8", reply.header.Get("Content-Length") != strconv.Itoa(len(want)):
+				t.Fatalf("%s %s body=%q headers=%v", method, target, reply.body, reply.header)
+			}
+		}
+	}
+}
+
 func TestStaticSiteMissingAssetAndIndexNeverFallBack(t *testing.T) {
 	for _, target := range []string{"/assets/missing.js", "/", "/app/tasks"} {
 		t.Run(target, func(t *testing.T) {
 			tracked := &staticWitnessFS{openErr: fs.ErrNotExist}
 			host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
-			assertStaticSiteReply(t, host.request(t, "GET", target, ""), 404)
+			assertStaticSiteReply(t, host.request(t, "GET", target), 404)
 			names, closes := tracked.snapshot()
 			want := "index.html"
 			if strings.HasPrefix(target, "/assets/") {
 				want = "assets/missing.js"
 			}
-			if !slices.Equal(names, []string{want}) || closes != 0 {
+			switch {
+			case !slices.Equal(names, []string{want}), closes != 0:
 				t.Fatalf("opened=%v closed=%d", names, closes)
 			}
 		})
@@ -220,7 +231,7 @@ func TestStaticSiteNarrowEligibilityAndMethodsDoNotOpenFiles(t *testing.T) {
 	host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
 	for _, target := range []string{"/assets/app.js", "/", "/app/tasks"} {
 		for _, method := range []string{"POST", "QUERY", "OPTIONS", "DELETE"} {
-			reply := host.request(t, method, target, "")
+			reply := host.request(t, method, target)
 			assertStaticSiteReply(t, reply, 405)
 			if reply.header.Get("Allow") != "GET, HEAD" {
 				t.Fatal(method, target, reply.header)
@@ -229,10 +240,11 @@ func TestStaticSiteNarrowEligibilityAndMethodsDoNotOpenFiles(t *testing.T) {
 	}
 	for _, target := range []string{"/app/missing.js", "/unrelated", "/other.html", "/app/tasks.v1", "/assets", "/assets/", "/app/", "/assets/.secret", "/assets/private/.secret", "/api", "/api/unknown", "/API/unknown"} {
 		for _, method := range []string{"GET", "POST"} {
-			assertStaticSiteReply(t, host.request(t, method, target, ""), 404)
+			assertStaticSiteReply(t, host.request(t, method, target), 404)
 		}
 	}
-	if names, closes := tracked.snapshot(); len(names) != 0 || closes != 0 {
+	switch names, closes := tracked.snapshot(); {
+	case len(names) != 0, closes != 0:
 		t.Fatalf("ineligible/method rejection touched FS: %v %d", names, closes)
 	}
 }
@@ -243,6 +255,11 @@ func registerStaticSiteQuery(t *testing.T, builder *arc.Builder, name, target st
 		queries.WithPath[queries.NoArguments](target), queries.WithAuthorization[queries.NoArguments](declaration)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type staticSiteQueryCase struct {
+	method, target string
+	status         int
 }
 
 func TestStaticSiteArcQuerySuccessRedactedFailureDenialAnd405BypassSiteCallback(t *testing.T) {
@@ -263,29 +280,13 @@ func TestStaticSiteArcQuerySuccessRedactedFailureDenialAnd405BypassSiteCallback(
 				return siteMessage{Message: "must not execute"}, nil
 			})
 	})
-	for _, tc := range []struct {
-		method, target string
-		status         int
-	}{
+	for _, tc := range []staticSiteQueryCase{
 		{"GET", "/api/site-message", 200}, {"QUERY", "/api/site-message", 200},
 		{"GET", "/assets/app.js", 200}, {"HEAD", "/assets/app.js", 200}, {"QUERY", "/assets/app.js", 200},
 		{"GET", "/app/tasks", 200}, {"GET", "/assets/failed.js", 500}, {"GET", "/assets/denied.js", 403},
 		{"POST", "/assets/app.js", 405}, {"OPTIONS", "/assets/app.js", 405}, {"DELETE", "/assets/app.js", 405},
 	} {
-		reply := host.request(t, tc.method, tc.target, "")
-		wantCache := ""
-		if tc.method == "QUERY" {
-			wantCache = "no-store" // Native Arc QUERY behavior, not the site's header.
-		}
-		if reply.status != tc.status || reply.readErr != nil || reply.header.Get("Cache-Control") != wantCache || strings.Contains(reply.body, "Arc static shell") || strings.Contains(reply.body, "private failure") {
-			t.Fatalf("%+v: %+v", tc, reply)
-		}
-		if tc.method == "GET" && tc.status == 200 && !strings.Contains(reply.body, "Arc query") {
-			t.Fatal("query did not execute", reply.body)
-		}
-		if tc.status == 405 && reply.header.Get("Allow") != "GET, HEAD, QUERY" {
-			t.Fatal(reply.header)
-		}
+		assertStaticQueryBypassesSite(t, host, tc)
 	}
 	if host.entered.Load() != 0 {
 		t.Fatal("Arc route entered the site callback", host.entered.Load())
@@ -295,41 +296,82 @@ func TestStaticSiteArcQuerySuccessRedactedFailureDenialAnd405BypassSiteCallback(
 	}
 }
 
+func assertStaticQueryBypassesSite(t *testing.T, host *staticSiteHost, tc staticSiteQueryCase) {
+	t.Helper()
+	reply := host.request(t, tc.method, tc.target)
+	wantCache := ""
+	if tc.method == "QUERY" {
+		wantCache = "no-store" // Native Arc QUERY behavior, not the site's header.
+	}
+	switch {
+	case reply.status != tc.status, reply.readErr != nil, reply.header.Get("Cache-Control") != wantCache, reply.exposesSiteContent():
+		t.Fatalf("%+v: %+v", tc, reply)
+	}
+	if tc.expectsQueryBody() && !strings.Contains(reply.body, "Arc query") {
+		t.Fatal("query did not execute", reply.body)
+	}
+	if tc.status == 405 && reply.header.Get("Allow") != "GET, HEAD, QUERY" {
+		t.Fatal(reply.header)
+	}
+}
+
+func (tc staticSiteQueryCase) expectsQueryBody() bool {
+	return tc.method == "GET" && tc.status == 200
+}
+
 func TestStaticSiteReservedMappedUnmappedDisabledAndMixedCaseBypassSiteCallback(t *testing.T) {
 	for _, development := range []bool{false, true} {
 		for _, disabled := range []bool{false, true} {
 			t.Run(strconv.FormatBool(development)+"/disabled="+strconv.FormatBool(disabled), func(t *testing.T) {
-				options := arc.Options{}
-				if development {
-					options.Environment = "Development"
-				}
-				if disabled {
-					enabled := false
-					options.Introspection.Enabled = &enabled
-				}
-				tracked := &staticWitnessFS{base: embeddedStaticSite(t)}
-				host := newStaticSiteHost(t, tracked, options, nil)
-				for _, target := range []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/unknown", "/.CRATIS/me", "/.CrAtIs/unknown", "/.cratis"} {
-					reply := host.request(t, "GET", target, "")
-					want := 404
-					if target == "/.cratis/me" {
-						want = 401
-					} else if development && !disabled && (target == "/.cratis/commands" || target == "/.cratis/queries") {
-						want = 200
-					}
-					if reply.status != want || reply.readErr != nil || strings.Contains(reply.body, "Arc static shell") || reply.header.Get("Cache-Control") == "no-store" {
-						t.Fatal(target, reply)
-					}
-				}
-				if host.entered.Load() != 0 {
-					t.Fatal("reserved path entered site callback")
-				}
-				if names, _ := tracked.snapshot(); len(names) != 0 {
-					t.Fatal(names)
-				}
+				assertReservedStaticPathsBypassSite(t, development, disabled)
 			})
 		}
 	}
+}
+
+func assertReservedStaticPathsBypassSite(t *testing.T, development, disabled bool) {
+	t.Helper()
+	options := arc.Options{}
+	if development {
+		options.Environment = "Development"
+	}
+	if disabled {
+		enabled := false
+		options.Introspection.Enabled = &enabled
+	}
+	tracked := &staticWitnessFS{base: embeddedStaticSite(t)}
+	host := newStaticSiteHost(t, tracked, options, nil)
+	assertStaticReservedReplies(t, host, development && !disabled)
+	if host.entered.Load() != 0 {
+		t.Fatal("reserved path entered site callback")
+	}
+	if names, _ := tracked.snapshot(); len(names) != 0 {
+		t.Fatal(names)
+	}
+}
+
+func assertStaticReservedReplies(t *testing.T, host *staticSiteHost, introspection bool) {
+	t.Helper()
+	for _, target := range []string{"/.cratis/me", "/.cratis/commands", "/.cratis/queries", "/.cratis/unknown", "/.CRATIS/me", "/.CrAtIs/unknown", "/.cratis"} {
+		reply := host.request(t, "GET", target)
+		want := staticReservedStatus(target, introspection)
+		switch {
+		case reply.status != want, reply.readErr != nil, strings.Contains(reply.body, "Arc static shell"), reply.header.Get("Cache-Control") == "no-store":
+			t.Fatal(target, reply)
+		}
+	}
+}
+
+func staticReservedStatus(target string, introspection bool) int {
+	switch target {
+	case "/.cratis/me":
+		return 401
+	case "/.cratis/commands", "/.cratis/queries":
+		if introspection {
+			return 200
+		}
+	}
+	return 404
 }
 
 func TestStaticSiteCanonicalRejectionsNeverAccessOutsideOrInsideFS(t *testing.T) {
@@ -337,17 +379,19 @@ func TestStaticSiteCanonicalRejectionsNeverAccessOutsideOrInsideFS(t *testing.T)
 	host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
 	for _, target := range []string{"/assets/../index.html", "/assets/./app.js", "//assets/app.js", "/assets//app.js", "/assets/..\\outside.js", "/assets/%2e%2e/outside.js", "/assets/%2Foutside.js", "/assets/%5coutside.js", "/assets/%61pp.js", "/assets/%252e%252e/outside.js", "/assets/%252Foutside.js"} {
 		t.Run(target, func(t *testing.T) {
-			reply := host.request(t, "GET", target, "")
+			reply := host.request(t, "GET", target)
 			want := 400 // Existing Arc canonical-path rejection is authoritative.
 			if strings.Contains(target, "%25") {
 				want = 404 // Never double-unescape the residual percent spelling.
 			}
-			if reply.status != want || reply.readErr != nil || reply.header.Get("Location") != "" || strings.Contains(reply.body, "Arc static shell") {
+			switch {
+			case reply.status != want, reply.readErr != nil, reply.header.Get("Location") != "", strings.Contains(reply.body, "Arc static shell"):
 				t.Fatal(reply)
 			}
 		})
 	}
-	if names, closes := tracked.snapshot(); len(names) != 0 || closes != 0 {
+	switch names, closes := tracked.snapshot(); {
+	case len(names) != 0, closes != 0:
 		t.Fatalf("unsafe path opened FS names=%v closed=%d", names, closes)
 	}
 }
@@ -373,13 +417,14 @@ func TestStaticSitePrepublicationFailuresAndDirectoriesCloseWithoutErrorHTML(t *
 			tracked := &staticWitnessFS{base: embeddedStaticSite(t)}
 			tc.setup(tracked)
 			host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
-			reply := host.request(t, "GET", "/assets/app.js", "")
+			reply := host.request(t, "GET", "/assets/app.js")
 			assertStaticSiteReply(t, reply, tc.status)
 			if strings.HasPrefix(reply.header.Get("Content-Type"), "text/html") {
 				t.Fatal("error HTML", reply)
 			}
 			names, closes := tracked.snapshot()
-			if !slices.Equal(names, []string{"assets/app.js"}) || closes != tc.closed {
+			switch {
+			case !slices.Equal(names, []string{"assets/app.js"}), closes != tc.closed:
 				t.Fatalf("opened=%v closed=%d", names, closes)
 			}
 		})
@@ -391,8 +436,9 @@ func TestStaticSiteReadAndCloseFailureNeverAppendShellOrRetractPublication(t *te
 		t.Run("read="+strconv.FormatBool(readFailure), func(t *testing.T) {
 			tracked := &staticWitnessFS{base: embeddedStaticSite(t), readFailure: readFailure, closeFailure: !readFailure}
 			host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
-			reply := host.request(t, "GET", "/assets/app.js", "")
-			if reply.status != 200 || strings.Contains(reply.body, "Arc static shell</") || strings.Contains(reply.body, "private failure") || strings.HasPrefix(reply.header.Get("Content-Type"), "text/html") {
+			reply := host.request(t, "GET", "/assets/app.js")
+			switch {
+			case reply.status != 200, strings.Contains(reply.body, "Arc static shell</"), strings.Contains(reply.body, "private failure"), strings.HasPrefix(reply.header.Get("Content-Type"), "text/html"):
 				t.Fatal(reply)
 			}
 			if readFailure && !errors.Is(reply.readErr, io.ErrUnexpectedEOF) {
@@ -402,7 +448,8 @@ func TestStaticSiteReadAndCloseFailureNeverAppendShellOrRetractPublication(t *te
 				t.Fatal(reply.readErr)
 			}
 			names, closes := tracked.snapshot()
-			if len(names) != 1 || closes != 1 {
+			switch {
+			case len(names) != 1, closes != 1:
 				t.Fatal(names, closes)
 			}
 		})
@@ -433,19 +480,21 @@ func TestStaticSiteAnonymousPublicContentTerminalCredentialsAndNoImplicitRawAuth
 				return siteMessage{}, errors.New("must not execute")
 			})
 	})
-	assertStaticSiteReply(t, host.request(t, "GET", "/assets/site.css", ""), 200)
+	assertStaticSiteReply(t, host.request(t, "GET", "/assets/site.css"), 200)
 	before := host.entered.Load()
 	namesBefore, _ := tracked.snapshot()
 	rescuesBefore := rescueCalls.Load()
-	reply := host.request(t, "GET", "/assets/site.css", "invalid test credentials")
-	if reply.status != 401 || reply.readErr != nil || reply.body != "" || reply.header.Get("Cache-Control") == "no-store" || host.entered.Load() != before || rescueCalls.Load() != rescuesBefore {
+	reply := host.request(t, "GET", "/assets/site.css", http.Header{"Authorization": {"invalid test credentials"}})
+	switch {
+	case reply.status != 401, reply.readErr != nil, reply.body != "", reply.header.Get("Cache-Control") == "no-store", host.entered.Load() != before, rescueCalls.Load() != rescuesBefore:
 		t.Fatal("terminal rejection reached site or rescue", reply)
 	}
 	if names, _ := tracked.snapshot(); !slices.Equal(names, namesBefore) {
 		t.Fatal("credential rejection touched FS", names)
 	}
-	reply = host.request(t, "GET", "/api/private", "")
-	if reply.status != 403 || reply.header.Get("Cache-Control") == "no-store" || host.entered.Load() != before {
+	reply = host.request(t, "GET", "/api/private")
+	switch {
+	case reply.status != 403, reply.header.Get("Cache-Control") == "no-store", host.entered.Load() != before:
 		t.Fatal("query authorization/cache isolation", reply)
 	}
 }
@@ -460,13 +509,14 @@ func TestStaticSiteStartupConcurrentRequestsAndJoinedShutdown(t *testing.T) {
 	var workers sync.WaitGroup
 	for range requests {
 		workers.Go(func() {
-			reply := host.request(t, "GET", "/assets/site.css", "")
+			reply := host.request(t, "GET", "/assets/site.css")
 			assertStaticSiteReply(t, reply, 200)
 		})
 	}
 	workers.Wait() // Every request is bounded; join before test cleanup stops hosts.
 	names, closes := tracked.snapshot()
-	if len(names) != requests || closes != requests {
+	switch {
+	case len(names) != requests, closes != requests:
 		t.Fatal("request resources not joined", names, closes)
 	}
 }
@@ -475,11 +525,12 @@ func TestStaticSiteServeContentRangeErrorsRetainSiteOnlyNoStore(t *testing.T) {
 	tracked := &staticWitnessFS{base: embeddedStaticSite(t)}
 	host := newStaticSiteHost(t, tracked, arc.Options{}, nil)
 	for _, method := range []string{"GET", "HEAD"} {
-		reply := host.request(t, method, "/assets/app.js", "", http.Header{"Range": {"bytes=999999-"}})
+		reply := host.request(t, method, "/assets/app.js", http.Header{"Range": {"bytes=999999-"}})
 		assertStaticSiteReply(t, reply, 416)
 	}
 	names, closes := tracked.snapshot()
-	if len(names) != 2 || closes != 2 {
+	switch {
+	case len(names) != 2, closes != 2:
 		t.Fatal(names, closes)
 	}
 }
@@ -493,13 +544,6 @@ func TestStaticSiteHostingExcerptsMatchCompiledExampleAndLocalLinks(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	normalize := func(text string) string {
-		lines := strings.Split(text, "\n")
-		for i := range lines {
-			lines[i] = strings.TrimSpace(lines[i])
-		}
-		return strings.Join(lines, "\n")
-	}
 	_, section, found := strings.Cut(string(document), "## Serve an embedded public site")
 	if !found {
 		t.Fatal("missing static-site section")
@@ -508,10 +552,24 @@ func TestStaticSiteHostingExcerptsMatchCompiledExampleAndLocalLinks(t *testing.T
 	if !found {
 		t.Fatal("missing following hosting section")
 	}
+	assertStaticHostingExcerpts(t, section, string(source))
+	assertStaticHostingLinks(t, section)
+}
+
+func assertStaticHostingExcerpts(t *testing.T, section, source string) {
+	t.Helper()
+	normalize := func(text string) string {
+		lines := strings.Split(text, "\n")
+		for i := range lines {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+		return strings.Join(lines, "\n")
+	}
 	count := 0
 	for _, piece := range strings.Split(section, "```go\n")[1:] {
 		block, _, found := strings.Cut(piece, "\n```")
-		if !found || !strings.Contains(normalize(string(source)), normalize(block)) {
+		switch {
+		case !found, !strings.Contains(normalize(source), normalize(block)):
 			t.Fatalf("unmatched Go excerpt: %s", block)
 		}
 		count++
@@ -519,6 +577,10 @@ func TestStaticSiteHostingExcerptsMatchCompiledExampleAndLocalLinks(t *testing.T
 	if count != 2 {
 		t.Fatalf("checked %d excerpts, want 2", count)
 	}
+}
+
+func assertStaticHostingLinks(t *testing.T, section string) {
+	t.Helper()
 	for _, piece := range strings.Split(section, "](")[1:] {
 		target, _, _ := strings.Cut(piece, ")")
 		if strings.Contains(target, ":") || strings.HasPrefix(target, "#") {
