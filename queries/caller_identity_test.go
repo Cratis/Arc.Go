@@ -273,6 +273,39 @@ func TestCallerIdentityUnsupportedDeclarationsFailRegistrationNamingTheParameter
 	}
 }
 
+func TestRegistrationRejectsRepeatedQueryTags(t *testing.T) {
+	type (
+		identitySecond struct {
+			Owner string `json:"owner" query:"" query:"callerIdentity=id"`
+		}
+		identityFirst struct {
+			Owner string `query:"callerIdentity=id" query:""`
+		}
+		noIdentity struct {
+			Owner string `query:"" query:"default=x"`
+		}
+		hiddenIdentity struct {
+			Hidden identitySecond `json:"-"`
+		}
+	)
+	for _, tc := range []struct {
+		name     string
+		register func(string) error
+	}{
+		{"caller identity in the second tag", registerIdentity[identitySecond]},
+		{"caller identity in the first tag", registerIdentity[identityFirst]},
+		{"no caller identity", registerIdentity[noIdentity]},
+		{"hidden nested field", registerIdentity[hiddenIdentity]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var declaration *queries.CallerIdentityError
+			if err := tc.register("Q"); !errors.As(err, &declaration) || declaration.Parameter != "Owner" {
+				t.Fatalf("expected a declaration error naming Owner, got %v", err)
+			}
+		})
+	}
+}
+
 func TestCallerIdentityConfiguredTenantQueryKeyIsReservedAtBuild(t *testing.T) {
 	type tenantKey struct {
 		Owner string `json:"TenantKey" query:"callerIdentity=id"`

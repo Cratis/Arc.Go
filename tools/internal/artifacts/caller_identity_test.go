@@ -66,6 +66,22 @@ func TestMisspelledOrMistypedCallerIdentityFailsGenerationInsteadOfBecomingOrdin
 	}
 }
 
+func TestGenerationRejectsRepeatedQueryTags(t *testing.T) {
+	for name, field := range map[string]string{
+		"caller identity in the second tag": "Owner string `json:\"owner\" query:\"\" query:\"callerIdentity=id\"`",
+		"caller identity in the first tag":  "Owner string `query:\"callerIdentity=id\" query:\"\"`",
+		"no caller identity":                "Owner string `query:\"\" query:\"default=x\"`",
+		"hidden nested field":               "Hidden struct{ Owner string `query:\"\" query:\"callerIdentity=id\"` } `json:\"-\"`",
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := strings.Replace(callerIdentitySource, "\tOwner string `query:\"callerIdentity=id\"`", "\t"+field, 1)
+			if _, err := contractGraph(t, source, contractProfile(), false); err == nil || !strings.Contains(strings.ToLower(err.Error()), "owner") {
+				t.Fatalf("generation must fail naming Owner, got %v", err)
+			}
+		})
+	}
+}
+
 func TestCallerIdentityGenerationRefusesCollisionsAndStrayMarkersNamingTheParameter(t *testing.T) {
 	const owner = "\tOwner string `query:\"callerIdentity=id\"`"
 	for name, tc := range map[string]struct{ replace, want string }{

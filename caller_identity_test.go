@@ -189,6 +189,33 @@ func TestCallerIdentityIgnoresSpoofedValuesCaseInsensitivelyOnEveryReader(t *tes
 	}
 }
 
+func TestCallerIdentityQueryStringDiscardsValuesBeforeParsing(t *testing.T) {
+	h := newCallerHarnessWith(t, arc.Options{HTTP: arc.HTTPOptions{MaxQueryBytes: 64}})
+	headers := callerHeaders("u1", "ada", "n")
+	for _, tc := range []struct {
+		name, query string
+		status      int
+	}{
+		{"wire name with malformed value", "owner=bad;value&search=x", http.StatusOK},
+		{"encoded declared name with malformed value", "%57HO=%ZZ&search=x", http.StatusOK},
+		{"ordinary value remains subject to parsing", "owner=bad;value&search=bad;value", http.StatusBadRequest},
+		{"raw size limit includes discarded keys", "owner=" + strings.Repeat("x", 64), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := h.do(t, http.MethodGet, "/mine?"+tc.query, "", headers)
+			if status != tc.status {
+				t.Fatalf("status = %d, want %d: %s", status, tc.status, body)
+			}
+			if status == http.StatusOK {
+				seen := h.seen.Load()
+				if got := dataName(t, body); got != "u1|ada" || seen == nil || seen.arguments.Search != "x" {
+					t.Fatalf("data name = %q, invocation = %+v", got, seen)
+				}
+			}
+		})
+	}
+}
+
 func TestCallerIdentityRefusesWith403BeforeAnyInputIsReadAndNeverInvokesTheQuery(t *testing.T) {
 	malformed := "/mine?page=not-a-number&pageSize=-1&sortDirection=sideways&waitForFirstResult=maybe&%zz"
 	for _, tc := range []struct {
