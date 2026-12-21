@@ -55,21 +55,21 @@ func TestGeneratedPreparationSeamWithDIFakeAndStageSuppression(t *testing.T) {
 	}
 	validated, err := p.Validate(t.Context(), Clear{})
 	must(t, err)
-	if !validated.IsSuccess() || preparations != 0 || handlings != 0 || resources.resolutions != 0 {
+	switch {
+	case !validated.IsSuccess(),
+		preparations != 0,
+		handlings != 0,
+		resources.resolutions != 0:
 		t.Fatal("Validate resolved stage dependencies")
 	}
 	result, err := commands.Execute[string](t.Context(), p, Clear{})
 	must(t, err)
-	if response, ok := result.Response(); !result.IsSuccess() || !ok || response != "valuevalue" || preparations != 1 || handlings != 1 || resources.resolutions != 2 {
+	response, ok := result.Response()
+	switch {
+	case !result.IsSuccess(), !ok, response != "valuevalue", preparations != 1, handlings != 1, resources.resolutions != 2:
 		t.Fatal(result.Details(), resources.resolutions)
 	}
-	foreign, err := execution.BorrowScope(t.Context(), &diResources{})
-	must(t, err)
-	_, err = p.ExecuteScoped(t.Context(), foreign, Clear{})
-	if !errors.Is(err, execution.ErrScopeOwner) {
-		t.Fatal("foreign provider accepted", err)
-	}
-	must(t, foreign.Close(t.Context()))
+	assertForeignDIProviderRefused(t, p)
 }
 func TestScopedAdapterPreservesSeparateProvideAndHandle(t *testing.T) {
 	var r commands.Registry
@@ -84,7 +84,22 @@ func TestScopedAdapterPreservesSeparateProvideAndHandle(t *testing.T) {
 	p := build(t, &r, commands.PipelineOptions{OpenResources: func(context.Context) (execution.Resources, error) { return &resource{}, nil }})
 	_, err := p.Execute(t.Context(), Clear{})
 	must(t, err)
-	if len(stages) != 3 || stages[0] != "factory" || stages[1] != "provide" || stages[2] != "handle" {
+	switch {
+	case len(stages) != 3,
+		stages[0] != "factory",
+		stages[1] != "provide",
+		stages[2] != "handle":
 		t.Fatal(stages)
 	}
+}
+
+func assertForeignDIProviderRefused(t *testing.T, p commands.Pipeline) {
+	t.Helper()
+	foreign, err := execution.BorrowScope(t.Context(), &diResources{})
+	must(t, err)
+	_, err = p.ExecuteScoped(t.Context(), foreign, Clear{})
+	if !errors.Is(err, execution.ErrScopeOwner) {
+		t.Fatal("foreign provider accepted", err)
+	}
+	must(t, foreign.Close(t.Context()))
 }
