@@ -26,6 +26,7 @@ import (
 	"github.com/cratis/arc.go/tenancy"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 // Deadlines below are failure bounds, never evidence that an event did not occur.
@@ -73,11 +74,27 @@ func newLiveAuthority() *liveAuthority {
 	return a
 }
 
-// Both names use the SAME registered renderer, release and interceptor. No
-// callback refetch and no provider-owned rendering scope exists in this fixture.
 func liveObservationPipeline[T any](t *testing.T, f *providerFixture, w *mongodb.Watcher, name string, ownership mongodb.Ownership, a *liveAuthority, release func(context.Context, []bson.Raw) ([]T, error), intercept queries.InterceptorFunc[T]) queries.ObservablePipeline {
 	t.Helper()
-	binding, err := mongodb.NewCollection[T](f.client, mongodb.CollectionOptions{Database: f.base, Name: name, Ownership: ownership, SortFields: []queries.SortField{"id", "name"}})
+	return makeLiveObservationPipeline(t, f, w, liveObservationConfig[T]{
+		name: name, ownership: ownership, authority: a, release: release, intercept: intercept,
+	})
+}
+
+// Both names use the SAME registered renderer, release and interceptor. No
+// callback refetch and no provider-owned rendering scope exists in this fixture.
+type liveObservationConfig[T any] struct {
+	name      string
+	ownership mongodb.Ownership
+	authority *liveAuthority
+	release   func(context.Context, []bson.Raw) ([]T, error)
+	intercept queries.InterceptorFunc[T]
+}
+
+func makeLiveObservationPipeline[T any](t *testing.T, f *providerFixture, w *mongodb.Watcher, config liveObservationConfig[T]) queries.ObservablePipeline {
+	t.Helper()
+	a := config.authority
+	binding, err := mongodb.NewCollection[T](f.client, mongodb.CollectionOptions{Database: f.base, Name: config.name, Ownership: config.ownership, SortFields: []queries.SortField{"id", "name"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,36 +105,24 @@ func liveObservationPipeline[T any](t *testing.T, f *providerFixture, w *mongodb
 			owner = q.Principal().ID()
 		}
 		return bson.D{{Key: "OwnerID", Value: owner}}, nil
-	}, Release: release})
+	}, Release: config.release})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var r queries.Registry
-	if err := queries.RegisterRenderer[mongodb.Find[T], []T](&r, func(context.Context, *execution.Scope) (queries.Renderer[mongodb.Find[T], []T], error) {
-		return renderer, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	declaration := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "live"}}}
-	if err := queries.Register[T](&r, "All", queries.Function(func(context.Context, queries.NoArguments) (mongodb.Find[T], error) {
-		return mongodb.Find[T]{Filter: activeFilter()}, nil
-	}), queries.WithAuthorization[queries.NoArguments](declaration)); err != nil {
-		t.Fatal(err)
-	}
-	if err := queries.RegisterObservable[T, queries.NoArguments, mongodb.Find[T]](&r, "Observe", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[mongodb.Find[T]], error) {
-		return mongodb.Observe(w, binding, mongodb.Find[T]{Filter: activeFilter()})
-	}), queries.WithAuthorization[queries.NoArguments](declaration), queries.WithCollectionIdentity[queries.NoArguments](func(row T) (any, error) {
-		return reflect.ValueOf(row).FieldByName("ID").Interface(), nil
-	})); err != nil {
-		t.Fatal(err)
-	}
-	if intercept != nil {
-		if err := queries.RegisterReadModelInterceptor[T](&r, "live interception", func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[T], error) {
-			return intercept, nil
-		}); err != nil {
-			t.Fatal(err)
+	r := registerLiveObservationQueries(t, w, liveObservationModels[T]{binding: binding, renderer: renderer, intercept: config.intercept})
+	pipeline := buildLiveObservationPipeline(t, f, r, a)
+	p := pipeline.(queries.ObservablePipeline)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		if err := p.CloseObservations(ctx); err != nil {
+			t.Error(err)
 		}
-	}
+	})
+	return p
+}
+func buildLiveObservationPipeline(t *testing.T, f *providerFixture, r *queries.Registry, a *liveAuthority) queries.Pipeline {
+	t.Helper()
 	var policies authorization.Registry
 	if err := policies.Register("live", authorization.PolicyFunc(func(context.Context, authorization.Context) (authorization.Decision, error) {
 		if a.policy.Load() {
@@ -137,16 +142,46 @@ func liveObservationPipeline[T any](t *testing.T, f *providerFixture, w *mongodb
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := pipeline.(queries.ObservablePipeline)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
-		defer cancel()
-		if err := p.CloseObservations(ctx); err != nil {
-			t.Error(err)
-		}
-	})
-	return p
+	return pipeline
 }
+
+type liveObservationModels[T any] struct {
+	binding   *mongodb.Collection[T]
+	renderer  *mongodb.Renderer[T]
+	intercept queries.InterceptorFunc[T]
+}
+
+func registerLiveObservationQueries[T any](t *testing.T, w *mongodb.Watcher, models liveObservationModels[T]) *queries.Registry {
+	t.Helper()
+	var r queries.Registry
+	if err := queries.RegisterRenderer[mongodb.Find[T], []T](&r, func(context.Context, *execution.Scope) (queries.Renderer[mongodb.Find[T], []T], error) {
+		return models.renderer, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	declaration := metadata.Authorization{Requirements: []metadata.AuthorizationRequirement{{Policy: "live"}}}
+	if err := queries.Register[T](&r, "All", queries.Function(func(context.Context, queries.NoArguments) (mongodb.Find[T], error) {
+		return mongodb.Find[T]{Filter: activeFilter()}, nil
+	}), queries.WithAuthorization[queries.NoArguments](declaration)); err != nil {
+		t.Fatal(err)
+	}
+	if err := queries.RegisterObservable[T, queries.NoArguments, mongodb.Find[T]](&r, "Observe", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[mongodb.Find[T]], error) {
+		return mongodb.Observe(w, models.binding, mongodb.Find[T]{Filter: activeFilter()})
+	}), queries.WithAuthorization[queries.NoArguments](declaration), queries.WithCollectionIdentity[queries.NoArguments](func(row T) (any, error) {
+		return reflect.ValueOf(row).FieldByName("ID").Interface(), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if models.intercept != nil {
+		if err := queries.RegisterReadModelInterceptor[T](&r, "live interception", func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[T], error) {
+			return models.intercept, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &r
+}
+
 func liveContext(t *testing.T, tenant tenancy.ID, principal string) context.Context {
 	t.Helper()
 	return tenancy.WithTenant(identity.WithPrincipal(t.Context(), identity.NewPrincipal(identity.PrincipalData{ID: principal, AuthenticationType: "live provider fixture"})), tenant)
@@ -166,15 +201,31 @@ type liveDelivery struct {
 
 func runLiveObservation[T any](t *testing.T, ctx context.Context, p queries.ObservablePipeline, params queries.Parameters, mode queries.TransferMode) *liveDelivery {
 	t.Helper()
+	return startLiveObservation(t, ctx, p, liveObservationRequest{
+		name:    liveName[T]("Observe"),
+		request: queries.RequestFor(queries.NoArguments{}, params),
+		mode:    mode,
+	})
+}
+
+type liveObservationRequest struct {
+	name    queries.FullyQualifiedQueryName
+	request queries.Request
+	mode    queries.TransferMode
+}
+
+func startLiveObservation(t *testing.T, ctx context.Context, p queries.ObservablePipeline, spec liveObservationRequest) *liveDelivery {
+	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
 	t.Cleanup(cancel)
-	o, admission, err := p.Open(ctx, liveName[T]("Observe"), queries.RequestFor(queries.NoArguments{}, params))
-	if err != nil || o == nil || !admission.IsSuccess() {
+	o, admission, err := p.Open(ctx, spec.name, spec.request)
+	switch {
+	case err != nil, o == nil, !admission.IsSuccess():
 		t.Fatal("live admission", admission.Details(), err)
 	}
 	d := &liveDelivery{make(chan queries.Result[any], 1), make(chan error), make(chan error, 1), o}
 	go func() {
-		d.done <- o.Run(ctx, queries.ObservationOptions{TransferMode: mode}, func(result queries.Result[any]) error {
+		d.done <- o.Run(ctx, queries.ObservationOptions{TransferMode: spec.mode}, func(result queries.Result[any]) error {
 			select {
 			case d.results <- result:
 			case <-ctx.Done():
@@ -208,7 +259,8 @@ func compareLiveUnary[T any](t *testing.T, ctx context.Context, p queries.Observ
 	unary, err := queries.Perform[[]T](ctx, p, liveName[T]("All"), queries.RequestFor(queries.NoArguments{}, params))
 	want, present := unary.Data()
 	got, delivered := result.Data()
-	if err != nil || !unary.IsSuccess() || !result.IsSuccess() || !present || !delivered || !reflect.DeepEqual(got, want) || result.Details().Paging != unary.Details().Paging {
+	switch {
+	case err != nil, !unary.IsSuccess(), !result.IsSuccess(), !present, !delivered, !reflect.DeepEqual(got, want), result.Details().Paging != unary.Details().Paging:
 		t.Fatalf("observable differs from equivalent authorized unary: got %+v (%v), want %+v (%v), err %v", got, result.Details(), want, unary.Details(), err)
 	}
 	return want
@@ -236,25 +288,35 @@ func assertLiveWatchProfile(t *testing.T, record *commandRecord, expected int) {
 		t.Fatalf("database watch aggregates %d want %d", len(commands), expected)
 	}
 	for _, command := range commands {
-		pipeline := command.Command.Lookup("pipeline").Array()
-		values, err := pipeline.Values()
-		if err != nil || len(values) != 2 || command.Command.Lookup("aggregate").AsInt64() != 1 || command.Command.Lookup("cursor").Document().Lookup("batchSize").AsInt64() != 64 {
-			t.Fatal("ordinary database watch profile", command.Command)
-		}
-		stage := values[0].Document().Lookup("$changeStream").Document()
-		fields, err := stage.Elements()
-		if err != nil || len(fields) != 0 {
-			t.Fatal("resume/fullDocument options must be absent", stage)
-		}
-		projection := values[1].Document().Lookup("$project").Document()
-		fields, err = projection.Elements()
-		if err != nil || len(fields) != 3 {
-			t.Fatal("metadata projection", projection)
-		}
-		for _, key := range []string{"operationType", "ns", "to"} {
-			if projection.Lookup(key).AsInt64() != 1 {
-				t.Fatal("marker metadata projection", projection)
-			}
+		assertLiveWatchCommand(t, command)
+	}
+}
+
+func assertLiveWatchCommand(t *testing.T, command event.CommandStartedEvent) {
+	t.Helper()
+	pipeline := command.Command.Lookup("pipeline").Array()
+	values, err := pipeline.Values()
+	switch {
+	case err != nil, len(values) != 2, command.Command.Lookup("aggregate").AsInt64() != 1, command.Command.Lookup("cursor").Document().Lookup("batchSize").AsInt64() != 64:
+		t.Fatal("ordinary database watch profile", command.Command)
+	}
+	stage := values[0].Document().Lookup("$changeStream").Document()
+	fields, err := stage.Elements()
+	if err != nil || len(fields) != 0 {
+		t.Fatal("resume/fullDocument options must be absent", stage)
+	}
+	assertLiveWatchProjection(t, values[1].Document().Lookup("$project").Document())
+}
+
+func assertLiveWatchProjection(t *testing.T, projection bson.Raw) {
+	t.Helper()
+	fields, err := projection.Elements()
+	if err != nil || len(fields) != 3 {
+		t.Fatal("metadata projection", projection)
+	}
+	for _, key := range []string{"operationType", "ns", "to"} {
+		if projection.Lookup(key).AsInt64() != 1 {
+			t.Fatal("marker metadata projection", projection)
 		}
 	}
 }
@@ -269,48 +331,18 @@ func TestLiveObservationInitialRenderAndBlockedDeliveryKeepInvalidations(t *test
 	insertRows(t, collection, []any{bson.D{{Key: "_id", Value: int32(1)}, {Key: "Name", Value: "A"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}})
 	w := liveWatcher(t, f, mongodb.WatcherOptions{})
 	a := newLiveAuthority()
-	p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ApplicationOwned, a, nil, queries.InterceptorFunc[providerTask](func(_ context.Context, row providerTask) (providerTask, error) {
+	p := makeLiveObservationPipeline(t, f, w, liveObservationConfig[providerTask]{name: name, ownership: mongodb.ApplicationOwned, authority: a, intercept: func(_ context.Context, row providerTask) (providerTask, error) {
 		row.Name += " intercepted"
 		return row, nil
-	}))
+	}})
 	ctx := liveContext(t, f.a, "reader")
 	params := paged(0, 3)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	f.record.mu.Lock()
-	f.record.started = func(ctx context.Context, command *event.CommandStartedEvent) {
-		if command.CommandName == "aggregate" && !isWatchCommand(command) && command.DatabaseName == collection.Database().Name() {
-			once.Do(func() {
-				close(entered)
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-			})
-		}
-	}
-	f.record.mu.Unlock()
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
+	entered, release := blockLiveInitialRender(t, f.record, collection.Database().Name())
 	f.record.reset()
 	d := runLiveObservation[providerTask](t, ctx, p, params, queries.Full)
 	liveReceive(t, entered)
 	assertLiveWatchProfile(t, f.record, 1)
-	commands := f.record.snapshot()
-	seenWatch := false
-	for _, command := range commands {
-		if isWatchCommand(&command) {
-			seenWatch = true
-		}
-		if command.CommandName == "aggregate" && !isWatchCommand(&command) && command.DatabaseName == collection.Database().Name() && !seenWatch {
-			t.Fatal("baseline read preceded cursor establishment")
-		}
-	}
+	assertLiveWatchPrecedesBaseline(t, f.record, collection.Database().Name())
 	insertRows(t, collection, []any{bson.D{{Key: "_id", Value: int32(2)}, {Key: "Name", Value: "B"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}})
 	close(release)
 	compareLiveUnary[providerTask](t, ctx, p, params, liveReceive(t, d.results))
@@ -322,7 +354,8 @@ func TestLiveObservationInitialRenderAndBlockedDeliveryKeepInvalidations(t *test
 	}
 	d.acknowledge(t, nil)
 	rows := compareLiveUnary[providerTask](t, ctx, p, params, liveReceive(t, d.results))
-	if len(rows) != 2 || rows[0].ID != 2 || a.rowCalls.Load() != 6 {
+	switch {
+	case len(rows) != 2, rows[0].ID != 2, a.rowCalls.Load() != 6:
 		t.Fatal("queued delivery/fresh RowFilter", rows, a.rowCalls.Load())
 	}
 	d.acknowledge(t, errLiveDeliveryDone)
@@ -340,6 +373,51 @@ func TestLiveObservationInitialRenderAndBlockedDeliveryKeepInvalidations(t *test
 	}
 }
 
+func assertLiveWatchPrecedesBaseline(t *testing.T, record *commandRecord, database string) {
+	t.Helper()
+	commands := record.snapshot()
+	seenWatch := false
+	for _, command := range commands {
+		if isWatchCommand(&command) {
+			seenWatch = true
+			continue
+		}
+		if seenWatch {
+			continue
+		}
+		if command.CommandName == "aggregate" && command.DatabaseName == database {
+			t.Fatal("baseline read preceded cursor establishment")
+		}
+	}
+}
+
+func blockLiveInitialRender(t *testing.T, record *commandRecord, database string) (<-chan struct{}, chan struct{}) {
+	t.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	record.mu.Lock()
+	record.started = func(ctx context.Context, command *event.CommandStartedEvent) {
+		if command.CommandName == "aggregate" && !isWatchCommand(command) && command.DatabaseName == database {
+			once.Do(func() {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+		}
+	}
+	record.mu.Unlock()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	return entered, release
+}
+
 func TestLiveObservationMutationsCompareEveryCandidateWithUnary(t *testing.T) {
 	f := liveProvider(t)
 	const name = "ObservedMutationTasks"
@@ -351,7 +429,7 @@ func TestLiveObservationMutationsCompareEveryCandidateWithUnary(t *testing.T) {
 	insertRows(t, collection, rows)
 	w := liveWatcher(t, f, mongodb.WatcherOptions{})
 	a := newLiveAuthority()
-	p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ApplicationOwned, a, nil, nil)
+	p := makeLiveObservationPipeline(t, f, w, liveObservationConfig[providerTask]{name: name, ownership: mongodb.ApplicationOwned, authority: a})
 	ctx := liveContext(t, f.a, "reader")
 	params := paged(0, 3)
 	d := runLiveObservation[providerTask](t, ctx, p, params, queries.Full)
@@ -367,44 +445,12 @@ func TestLiveObservationMutationsCompareEveryCandidateWithUnary(t *testing.T) {
 			t.Fatal("page/refill/count", got, result.Details().Paging)
 		}
 	}
-	update := func(id int32, fields bson.D) {
-		t.Helper()
-		if _, err := collection.UpdateOne(t.Context(), bson.D{{Key: "_id", Value: id}}, bson.D{{Key: "$set", Value: fields}}); err != nil {
-			t.Fatal(err)
-		}
-	}
+
 	check([]int32{1, 2, 3}, 4)
-	cases := []struct {
-		name   string
-		mutate func()
-		ids    []int32
-		total  int32
-	}{
-		{"insert", func() {
-			insertRows(t, collection, []any{bson.D{{Key: "_id", Value: int32(6)}, {Key: "Name", Value: "AA"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}})
-		}, []int32{1, 6, 2}, 5},
-		{"off page update", func() { update(4, bson.D{{Key: "Name", Value: "Z"}}) }, []int32{1, 6, 2}, 5},
-		{"reorder", func() { update(3, bson.D{{Key: "Name", Value: "0"}}) }, []int32{3, 1, 6}, 5},
-		{"filter exit", func() { update(1, bson.D{{Key: "Active", Value: false}}) }, []int32{3, 6, 2}, 4},
-		{"filter entry", func() { update(5, bson.D{{Key: "Active", Value: true}}) }, []int32{3, 5, 6}, 5},
-		{"delete refill", func() {
-			if _, err := collection.DeleteOne(t.Context(), bson.D{{Key: "_id", Value: int32(6)}}); err != nil {
-				t.Fatal(err)
-			}
-		}, []int32{3, 5, 2}, 4},
-		{"row authorization exit", func() { update(2, bson.D{{Key: "OwnerID", Value: "other"}}) }, []int32{3, 5, 4}, 3},
-		{"replace", func() {
-			if _, err := collection.ReplaceOne(t.Context(), bson.D{{Key: "_id", Value: int32(4)}}, bson.D{{Key: "_id", Value: int32(4)}, {Key: "Name", Value: "-1"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}); err != nil {
-				t.Fatal(err)
-			}
-		}, []int32{4, 3, 5}, 3},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) { tc.mutate(); d.acknowledge(t, nil); check(tc.ids, tc.total) })
-	}
+	exerciseLiveObservationMutations(t, collection, d, check)
 	// Re-evaluate a changed RowFilter on the next marker, not a cached predicate.
 	a.owner.Store("other")
-	update(4, bson.D{{Key: "Name", Value: "changed"}})
+	updateLiveObservationTask(t, collection, 4, bson.D{{Key: "Name", Value: "changed"}})
 	d.acknowledge(t, nil)
 	check([]int32{2}, 1)
 	d.acknowledge(t, errLiveDeliveryDone)
@@ -417,6 +463,45 @@ func TestLiveObservationMutationsCompareEveryCandidateWithUnary(t *testing.T) {
 	assertLiveWatchProfile(t, f.record, 1)
 }
 
+func exerciseLiveObservationMutations(t *testing.T, collection *mongo.Collection, delivery *liveDelivery, check func([]int32, int32)) {
+	t.Helper()
+	cases := []struct {
+		name   string
+		mutate func()
+		ids    []int32
+		total  int32
+	}{
+		{"insert", func() {
+			insertRows(t, collection, []any{bson.D{{Key: "_id", Value: int32(6)}, {Key: "Name", Value: "AA"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}})
+		}, []int32{1, 6, 2}, 5},
+		{"off page update", func() { updateLiveObservationTask(t, collection, 4, bson.D{{Key: "Name", Value: "Z"}}) }, []int32{1, 6, 2}, 5},
+		{"reorder", func() { updateLiveObservationTask(t, collection, 3, bson.D{{Key: "Name", Value: "0"}}) }, []int32{3, 1, 6}, 5},
+		{"filter exit", func() { updateLiveObservationTask(t, collection, 1, bson.D{{Key: "Active", Value: false}}) }, []int32{3, 6, 2}, 4},
+		{"filter entry", func() { updateLiveObservationTask(t, collection, 5, bson.D{{Key: "Active", Value: true}}) }, []int32{3, 5, 6}, 5},
+		{"delete refill", func() {
+			if _, err := collection.DeleteOne(t.Context(), bson.D{{Key: "_id", Value: int32(6)}}); err != nil {
+				t.Fatal(err)
+			}
+		}, []int32{3, 5, 2}, 4},
+		{"row authorization exit", func() { updateLiveObservationTask(t, collection, 2, bson.D{{Key: "OwnerID", Value: "other"}}) }, []int32{3, 5, 4}, 3},
+		{"replace", func() {
+			if _, err := collection.ReplaceOne(t.Context(), bson.D{{Key: "_id", Value: int32(4)}}, bson.D{{Key: "_id", Value: int32(4)}, {Key: "Name", Value: "-1"}, {Key: "Active", Value: true}, {Key: "OwnerID", Value: "reader"}}); err != nil {
+				t.Fatal(err)
+			}
+		}, []int32{4, 3, 5}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { tc.mutate(); delivery.acknowledge(t, nil); check(tc.ids, tc.total) })
+	}
+}
+
+func updateLiveObservationTask(t *testing.T, collection *mongo.Collection, id int32, fields bson.D) {
+	t.Helper()
+	if _, err := collection.UpdateOne(t.Context(), bson.D{{Key: "_id", Value: id}}, bson.D{{Key: "$set", Value: fields}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLiveObservationRevocationBeforeCandidatePreventsRenderIO(t *testing.T) {
 	for _, kind := range []string{"membership", "policy"} {
 		t.Run(kind, func(t *testing.T) {
@@ -426,7 +511,7 @@ func TestLiveObservationRevocationBeforeCandidatePreventsRenderIO(t *testing.T) 
 			insertRows(t, collection, authorRows(1, 2))
 			w := liveWatcher(t, f, mongodb.WatcherOptions{})
 			a := newLiveAuthority()
-			p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ApplicationOwned, a, nil, nil)
+			p := makeLiveObservationPipeline(t, f, w, liveObservationConfig[providerTask]{name: name, ownership: mongodb.ApplicationOwned, authority: a})
 			ctx := liveContext(t, f.a, "reader")
 			params := paged(0, 2)
 			d := runLiveObservation[providerTask](t, ctx, p, params, queries.Full)
@@ -442,18 +527,7 @@ func TestLiveObservationRevocationBeforeCandidatePreventsRenderIO(t *testing.T) 
 				t.Fatal(err)
 			}
 			d.acknowledge(t, nil)
-			denied := liveReceive(t, d.results)
-			if denied.IsSuccess() || denied.Details().Authorized || denied.Details().Paging != (queries.PagingInfo{}) || denied.Details().ChangeSet != nil {
-				t.Fatal("denial leaked result", denied.Details())
-			}
-			if _, ok := denied.Data(); ok {
-				t.Fatal("denial published data")
-			}
-			for _, command := range f.record.snapshot() {
-				if command.CommandName == "find" || command.CommandName == "aggregate" {
-					t.Fatal("revoked candidate performed render I/O", command.Command)
-				}
-			}
+			assertLiveRevocation(t, liveReceive(t, d.results), f.record)
 			if a.rowCalls.Load() != before {
 				t.Fatal("revoked candidate reached RowFilter")
 			}
@@ -462,6 +536,22 @@ func TestLiveObservationRevocationBeforeCandidatePreventsRenderIO(t *testing.T) 
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func assertLiveRevocation(t *testing.T, denied queries.Result[any], record *commandRecord) {
+	t.Helper()
+	switch {
+	case denied.IsSuccess(), denied.Details().Authorized, denied.Details().Paging != (queries.PagingInfo{}), denied.Details().ChangeSet != nil:
+		t.Fatal("denial leaked result", denied.Details())
+	}
+	if _, ok := denied.Data(); ok {
+		t.Fatal("denial published data")
+	}
+	for _, command := range record.snapshot() {
+		if command.CommandName == "find" || command.CommandName == "aggregate" {
+			t.Fatal("revoked candidate performed render I/O", command.Command)
+		}
 	}
 }
 
@@ -475,25 +565,15 @@ func TestLiveObservationSyntheticReleaseAndInterceptionMatchUnary(t *testing.T) 
 	w := liveWatcher(t, f, mongodb.WatcherOptions{})
 	a := newLiveAuthority()
 	var releases, interceptions atomic.Int32
-	release := func(_ context.Context, raw []bson.Raw) ([]providerTask, error) {
-		releases.Add(1)
-		var rows []providerTask
-		for _, document := range raw {
-			if document.Lookup("Name").Type != bson.TypeBinary || document.Lookup("Lineage").StringValue() != "synthetic" {
-				return nil, fmt.Errorf("missing complete synthetic protected BSON")
-			}
-			rows = append(rows, providerTask{ID: document.Lookup("_id").Int32(), Name: "released", Active: true})
-		}
-		return rows, nil
-	}
-	p := liveObservationPipeline[providerTask](t, f, w, name, mongodb.ChronicleOwned, a, release, queries.InterceptorFunc[providerTask](func(_ context.Context, row providerTask) (providerTask, error) {
+	release := releaseLiveSyntheticRows(&releases)
+	p := makeLiveObservationPipeline(t, f, w, liveObservationConfig[providerTask]{name: name, ownership: mongodb.ChronicleOwned, authority: a, release: release, intercept: func(_ context.Context, row providerTask) (providerTask, error) {
 		interceptions.Add(1)
 		if row.Name != "released" {
 			return row, errors.New("interception before release")
 		}
 		row.Name += " intercepted"
 		return row, nil
-	}))
+	}})
 	ctx := liveContext(t, f.a, "reader")
 	params := paged(0, 2)
 	params.Sorting = queries.Sorting{}
@@ -513,10 +593,25 @@ func TestLiveObservationSyntheticReleaseAndInterceptionMatchUnary(t *testing.T) 
 	}
 }
 
+func releaseLiveSyntheticRows(releases *atomic.Int32) func(context.Context, []bson.Raw) ([]providerTask, error) {
+	return func(_ context.Context, raw []bson.Raw) ([]providerTask, error) {
+		releases.Add(1)
+		var rows []providerTask
+		for _, document := range raw {
+			if document.Lookup("Name").Type != bson.TypeBinary || document.Lookup("Lineage").StringValue() != "synthetic" {
+				return nil, fmt.Errorf("missing complete synthetic protected BSON")
+			}
+			rows = append(rows, providerTask{ID: document.Lookup("_id").Int32(), Name: "released", Active: true})
+		}
+		return rows, nil
+	}
+}
+
 func assertLiveTerminal(t *testing.T, result queries.Result[any]) {
 	t.Helper()
 	encoded := fmt.Sprint(result.Details())
-	if result.IsSuccess() || !result.HasExceptions() || result.Details().Paging != (queries.PagingInfo{}) || result.Details().ChangeSet != nil || strings.Contains(encoded, "Resnapshot") || strings.Contains(encoded, "ChangeStreamHistoryLost") {
+	switch {
+	case result.IsSuccess(), !result.HasExceptions(), result.Details().Paging != (queries.PagingInfo{}), result.Details().ChangeSet != nil, strings.Contains(encoded, "Resnapshot"), strings.Contains(encoded, "ChangeStreamHistoryLost"):
 		t.Fatal("unsafe terminal", result.Details())
 	}
 	if _, ok := result.Data(); ok {
