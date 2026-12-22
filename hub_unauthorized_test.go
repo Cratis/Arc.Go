@@ -188,7 +188,7 @@ func openUnauthorizedHubTransport(t *testing.T, transport string, server *httpte
 		client := openTestHub(t, server, nil)
 		return unauthorizedHubTest{
 			subscribe: func(revision any, request map[string]any, status int) {
-				client.control(t, "/subscribe", "q", revision, request, nil, status)
+				client.control(t, "/subscribe", hubTestControl{queryID: "q", revision: revision, request: request, status: status})
 			},
 			read:    func() map[string]any { return readSSEResult(t, client.reader) },
 			barrier: func() {}, // the POST response acknowledges the control

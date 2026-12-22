@@ -63,11 +63,27 @@ func pinnedProfile(t *testing.T) profile {
 	t.Helper()
 	var actual profile
 	loadJSON(t, "profile.json", &actual)
-	if actual.Runtime != "10.0.12" || actual.Arc != "1.0.0+7c1e78075b737df64f69fddfaae83374f75e3612" || actual.Fundamentals != "1.0.0+14037b1ff8346b7944ad48065b8f66feca80dab5" {
+	if [3]string{actual.Runtime, actual.Arc, actual.Fundamentals} != [3]string{"10.0.12", "1.0.0+7c1e78075b737df64f69fddfaae83374f75e3612", "1.0.0+14037b1ff8346b7944ad48065b8f66feca80dab5"} {
 		t.Fatal("unexpected reference profile")
 	}
+	assertReferenceProfileInventory(t, actual)
+	var corpus struct {
+		Reads  []readCase
+		Writes []writeCase
+	}
+	loadJSON(t, "corpus.json", &corpus)
+	if len(actual.Reads) != len(corpus.Reads) || len(actual.Writes) != len(corpus.Writes) {
+		t.Fatal("missing observations")
+	}
+	assertEnumReadObservations(t, actual.Reads, corpus.Reads)
+	assertEnumWriteObservations(t, actual.Writes, corpus.Writes)
+	return actual
+}
+
+func assertReferenceProfileInventory(t *testing.T, actual profile) {
+	t.Helper()
 	files := []string{"corpus.json", "reference/Program.cs", "reference/Reference.csproj", "reference/packages.lock.json"}
-	if len(actual.Inputs) != len(files) || len(actual.Reads) != 75 || len(actual.Writes) != 11 || len(actual.Members) != 5 {
+	if [4]int{len(actual.Inputs), len(actual.Reads), len(actual.Writes), len(actual.Members)} != [4]int{len(files), 75, 11, 5} {
 		t.Fatal("incomplete profile inventory")
 	}
 	for _, file := range files {
@@ -79,39 +95,58 @@ func pinnedProfile(t *testing.T) profile {
 			t.Fatalf("reference input drift: %s", file)
 		}
 	}
-	var corpus struct {
-		Reads  []readCase
-		Writes []writeCase
-	}
-	loadJSON(t, "corpus.json", &corpus)
-	if len(actual.Reads) != len(corpus.Reads) || len(actual.Writes) != len(corpus.Writes) {
-		t.Fatal("missing observations")
-	}
+}
+
+func assertEnumReadObservations(t *testing.T, rows, corpus []readCase) {
+	t.Helper()
 	seen := map[string]bool{}
-	for index, row := range actual.Reads {
-		input := corpus.Reads[index]
+	for index, row := range rows {
+		input := corpus[index]
 		key := row.Type + "/" + row.ID
-		if seen[key] || row.ID != input.ID || row.Type != input.Type || row.Input != input.Input || row.Nullable != input.Nullable {
+		if [3]string{row.ID, row.Type, row.Input} != [3]string{input.ID, input.Type, input.Input} {
+			t.Fatalf("changed or duplicate read %s", key)
+		}
+		if seen[key] || row.Nullable != input.Nullable {
 			t.Fatalf("changed or duplicate read %s", key)
 		}
 		seen[key] = true
-		if row.Accepted != (row.Error == nil) || row.Accepted != (row.Write != nil) || row.Accepted && (row.Value == nil) != (row.Nullable && row.Input == "null") {
+		assertEnumReadOutcome(t, key, row)
+	}
+}
+
+func assertEnumReadOutcome(t *testing.T, key string, row readCase) {
+	t.Helper()
+	if [2]bool{row.Error == nil, row.Write != nil} != [2]bool{row.Accepted, row.Accepted} {
+		t.Fatalf("invalid read outcome %s", key)
+	}
+	if row.Accepted {
+		wantNull := row.Nullable && row.Input == "null"
+		if (row.Value == nil) != wantNull {
 			t.Fatalf("invalid read outcome %s", key)
 		}
-		if row.Write != nil && (row.Write.Accepted != (row.Write.Error == nil) || row.Write.Accepted != (row.Write.Output != nil)) {
-			t.Fatalf("invalid reserialization outcome %s", key)
-		}
 	}
-	seen = map[string]bool{}
-	for index, row := range actual.Writes {
-		input := corpus.Writes[index]
+	if row.Write == nil {
+		return
+	}
+	if [2]bool{row.Write.Error == nil, row.Write.Output != nil} != [2]bool{row.Write.Accepted, row.Write.Accepted} {
+		t.Fatalf("invalid reserialization outcome %s", key)
+	}
+}
+
+func assertEnumWriteObservations(t *testing.T, rows, corpus []writeCase) {
+	t.Helper()
+	seen := map[string]bool{}
+	for index, row := range rows {
+		input := corpus[index]
 		key := row.Type + "/" + row.ID
-		if seen[key] || row.ID != input.ID || row.Type != input.Type || row.Value != input.Value || row.Accepted != (row.Error == nil) || row.Accepted != (row.Output != nil) {
+		if seen[key] || [3]string{row.ID, row.Type, row.Value} != [3]string{input.ID, input.Type, input.Value} {
+			t.Fatalf("invalid write observation %s", key)
+		}
+		if [2]bool{row.Error == nil, row.Output != nil} != [2]bool{row.Accepted, row.Accepted} {
 			t.Fatalf("invalid write observation %s", key)
 		}
 		seen[key] = true
 	}
-	return actual
 }
 
 func parsers(t *testing.T, fixture profile) map[string]*serialization.Int32Enum[int32] {
@@ -138,62 +173,110 @@ func parsers(t *testing.T, fixture profile) map[string]*serialization.Int32Enum[
 func TestInt32RuntimeMatchesActualArcReference(t *testing.T) {
 	fixture := pinnedProfile(t)
 	parsers := parsers(t, fixture)
-	count := 0
-	for _, row := range fixture.Reads {
+	assertInt32Reads(t, fixture.Reads, parsers)
+	assertInt32Writes(t, fixture.Writes, parsers)
+}
+
+func assertInt32Reads(t *testing.T, rows []readCase, parsers map[string]*serialization.Int32Enum[int32]) {
+	t.Helper()
+	cases := make([]int32ReferenceCase, 0, len(rows))
+	for _, row := range rows {
 		parser, supported := parsers[row.Type]
 		if !supported {
 			continue // Wide/Tiny/Unsigned are explicitly unimplemented controls.
 		}
-		count++
-		t.Run(row.Type+"/"+row.ID, func(t *testing.T) {
-			if row.Nullable && row.Input == "null" {
-				var nullable *int32
-				if err := serialization.Unmarshal([]byte(row.Input), &nullable); err != nil || nullable != nil || !row.Accepted {
-					t.Fatalf("nullable=%v error=%v", nullable, err)
-				}
-				return
-			}
-			value, err := parser.ParseJSON([]byte(row.Input))
-			if (err == nil) != row.Accepted {
-				t.Fatalf("accepted=%v, want %v; error=%v", err == nil, row.Accepted, err)
-			}
-			if err != nil {
-				if !errors.Is(err, serialization.ErrInvalidEnumValue) || value != 0 {
-					t.Fatalf("failure value=%d error=%v", value, err)
-				}
-				return
-			}
-			if row.Value == nil || strconv.FormatInt(int64(value), 10) != *row.Value {
-				t.Fatalf("value=%d want=%v", value, row.Value)
-			}
-			wire, err := serialization.Marshal(value)
-			if err != nil || !row.Write.Accepted || string(wire) != *row.Write.Output {
-				t.Fatalf("wire=%s error=%v", wire, err)
-			}
-		})
+		cases = append(cases, int32ReferenceCase{row.Type + "/" + row.ID, func(t *testing.T) {
+			assertInt32Read(t, parser, row)
+		}})
 	}
-	if count != 65 {
-		t.Fatalf("Int32 read inventory=%d", count)
+	runInt32ReferenceCases(t, cases)
+	if len(cases) != 65 {
+		t.Fatalf("Int32 read inventory=%d", len(cases))
 	}
-	count = 0
-	for _, row := range fixture.Writes {
+}
+
+func assertInt32Read(t *testing.T, parser *serialization.Int32Enum[int32], row readCase) {
+	t.Helper()
+	if row.Nullable && row.Input == "null" {
+		assertInt32NullableRead(t, row)
+		return
+	}
+	assertInt32Parse(t, parser, row)
+}
+
+func assertInt32Parse(t *testing.T, parser *serialization.Int32Enum[int32], row readCase) {
+	t.Helper()
+	value, err := parser.ParseJSON([]byte(row.Input))
+	if (err == nil) != row.Accepted {
+		t.Fatalf("accepted=%v, want %v; error=%v", err == nil, row.Accepted, err)
+	}
+	if err != nil {
+		if !errors.Is(err, serialization.ErrInvalidEnumValue) || value != 0 {
+			t.Fatalf("failure value=%d error=%v", value, err)
+		}
+		return
+	}
+	if row.Value == nil || strconv.FormatInt(int64(value), 10) != *row.Value {
+		t.Fatalf("value=%d want=%v", value, row.Value)
+	}
+	wire, err := serialization.Marshal(value)
+	assertInt32Wire(t, wire, err, *row.Write)
+}
+
+func assertInt32NullableRead(t *testing.T, row readCase) {
+	t.Helper()
+	var nullable *int32
+	err := serialization.Unmarshal([]byte(row.Input), &nullable)
+	switch {
+	case err != nil, nullable != nil, !row.Accepted:
+		t.Fatalf("nullable=%v error=%v", nullable, err)
+	}
+}
+
+func assertInt32Writes(t *testing.T, rows []writeCase, parsers map[string]*serialization.Int32Enum[int32]) {
+	t.Helper()
+	count := 0
+	for _, row := range rows {
 		if _, supported := parsers[row.Type]; !supported {
 			continue
 		}
 		count++
 		t.Run("write/"+row.Type+"/"+row.ID, func(t *testing.T) {
-			value, err := strconv.ParseInt(row.Value, 10, 32)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wire, err := serialization.Marshal(int32(value))
-			if err != nil || !row.Accepted || string(wire) != *row.Output {
-				t.Fatalf("wire=%s error=%v", wire, err)
-			}
+			assertInt32Write(t, row)
 		})
 	}
 	if count != 8 {
 		t.Fatalf("Int32 write inventory=%d", count)
+	}
+}
+
+type int32ReferenceCase struct {
+	label string
+	run   func(*testing.T)
+}
+
+func runInt32ReferenceCases(t *testing.T, cases []int32ReferenceCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.label, c.run)
+	}
+}
+
+func assertInt32Write(t *testing.T, row writeCase) {
+	t.Helper()
+	value, err := strconv.ParseInt(row.Value, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := serialization.Marshal(int32(value))
+	assertInt32Wire(t, wire, err, outcome{Accepted: row.Accepted, Output: row.Output})
+}
+
+func assertInt32Wire(t *testing.T, wire []byte, err error, want outcome) {
+	t.Helper()
+	switch {
+	case err != nil, !want.Accepted, string(wire) != *want.Output:
+		t.Fatalf("wire=%s error=%v", wire, err)
 	}
 }
 
@@ -208,7 +291,7 @@ func TestNormalizedFactsPreserveOpenOutputAndOriginalParseNames(t *testing.T) {
 		}
 	}
 	loadJSON(t, "normalized.json", &normalized)
-	if normalized.OrdinaryGoEnumDomain != "open-underlying-integer" || normalized.NumberInput != "declared-values-only" || normalized.StringInput != "original-names-or-name-combinations-or-any-int32-decimal" {
+	if [3]string{normalized.OrdinaryGoEnumDomain, normalized.NumberInput, normalized.StringInput} != [3]string{"open-underlying-integer", "declared-values-only", "original-names-or-name-combinations-or-any-int32-decimal"} {
 		t.Fatal("enum domains were conflated")
 	}
 	if !reflect.DeepEqual(normalized.OutputSchema, map[string]any{"type": "integer", "minimum": float64(math.MinInt32), "maximum": float64(math.MaxInt32)}) {
@@ -218,15 +301,20 @@ func TestNormalizedFactsPreserveOpenOutputAndOriginalParseNames(t *testing.T) {
 		t.Fatal("incomplete normalized inventory")
 	}
 	for _, enum := range normalized.Enums {
-		var members []member
-		for _, m := range enum.Members {
-			members = append(members, member{m.ParseName, m.Value})
-			if m.ParseName == "Read" && m.ExportName != "reader" {
-				t.Fatal("fixture must exercise a TypeScript-only rename")
-			}
+		assertNormalizedEnumMembers(t, enum.Name, enum.Members, fixture.Members[enum.Name])
+	}
+}
+
+func assertNormalizedEnumMembers(t *testing.T, name string, rows []struct{ ParseName, ExportName, Value string }, want []member) {
+	t.Helper()
+	var members []member
+	for _, m := range rows {
+		members = append(members, member{m.ParseName, m.Value})
+		if m.ParseName == "Read" && m.ExportName != "reader" {
+			t.Fatal("fixture must exercise a TypeScript-only rename")
 		}
-		if !reflect.DeepEqual(members, fixture.Members[enum.Name]) {
-			t.Fatalf("original names/aliases/unsigned member ordering lost for %s", enum.Name)
-		}
+	}
+	if !reflect.DeepEqual(members, want) {
+		t.Fatalf("original names/aliases/unsigned member ordering lost for %s", name)
 	}
 }

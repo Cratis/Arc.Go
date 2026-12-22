@@ -349,13 +349,13 @@ func TestCallerIdentityOnTheSSEHubRefusesBeforeArgumentsAreParsedAndFillsFromThe
 	anonymous := openTestHub(t, h.server, nil)
 	// Invalid paging is malformed input; an anonymous caller still gets the refusal, not a validation failure.
 	request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "page": -5, "pageSize": -1, "arguments": map[string]any{"owner": "a"}}
-	anonymous.control(t, "/subscribe", "q1", 1, request, nil, 403)
+	anonymous.control(t, "/subscribe", hubTestControl{queryID: "q1", revision: 1, request: request, status: 403})
 	if message := readSSEResult(t, anonymous.reader); message["type"] != "Unauthorized" || message["queryId"] != "q1" || message["payload"] != nil || h.calls.Load() != 0 {
 		t.Fatal(message, h.calls.Load())
 	}
 	headers := callerHeaders("u1", "ada", "n")
 	identified := openTestHub(t, h.server, headers)
-	identified.control(t, "/subscribe", "q2", 1, map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": map[string]any{"Owner": "evil"}}, headers, 200)
+	identified.control(t, "/subscribe", hubTestControl{queryID: "q2", revision: 1, request: map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": map[string]any{"Owner": "evil"}}, headers: headers, status: 200})
 	message := readSSEResult(t, identified.reader)
 	if message["type"] != "QueryResult" || !strings.Contains(toJSON(t, message), `"name":"u1|ada"`) {
 		t.Fatal(message)

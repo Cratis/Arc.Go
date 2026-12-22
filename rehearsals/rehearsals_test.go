@@ -34,6 +34,36 @@ func TestValidName(t *testing.T) {
 }
 
 func TestSetRefusesInvalidAndDuplicateNamesAndNormalizesPresets(t *testing.T) {
+	assertInvalidRehearsalDefinitions(t)
+	set, err := rehearsals.NewSet(
+		rehearsals.Definition{Name: "Trial", Grants: []string{" Preview ", "", "Preview"}, Suspends: []string{"/Payments/Settlement/", "Payments/Settlement", " "}},
+		rehearsals.Definition{Name: "Staging", Description: "Against partners' test systems"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial, ok := set.Lookup("TRIAL")
+	switch {
+	case !ok, !slices.Equal(trial.Grants, []string{"Preview"}), !slices.Equal(trial.Suspends, []string{"Payments/Settlement"}):
+		t.Fatal(trial)
+	}
+	all := set.All()
+	switch {
+	case len(all) != 2, all[0].Name != "Staging", all[1].Name != "Trial":
+		t.Fatal(all)
+	}
+	switch model := all[0].Model(rehearsals.AccessNotAvailable); {
+	case model.Name != "Staging", model.Grants == nil, model.Suspends == nil, model.Access != rehearsals.AccessNotAvailable:
+		t.Fatal(model)
+	}
+	var none *rehearsals.Set
+	if none.Len() != 0 || len(none.All()) != 0 {
+		t.Fatal("a nil set declares nothing")
+	}
+}
+
+func assertInvalidRehearsalDefinitions(t *testing.T) {
+	t.Helper()
 	if _, err := rehearsals.NewSet(rehearsals.Definition{Name: "Production"}); !errors.Is(err, rehearsals.ErrInvalidName) {
 		t.Fatal(err)
 	}
@@ -48,28 +78,6 @@ func TestSetRefusesInvalidAndDuplicateNamesAndNormalizesPresets(t *testing.T) {
 		if _, err := rehearsals.NewSet(invalid); !errors.Is(err, rehearsals.ErrInvalidDefinition) {
 			t.Fatal(invalid, err)
 		}
-	}
-	set, err := rehearsals.NewSet(
-		rehearsals.Definition{Name: "Trial", Grants: []string{" Preview ", "", "Preview"}, Suspends: []string{"/Payments/Settlement/", "Payments/Settlement", " "}},
-		rehearsals.Definition{Name: "Staging", Description: "Against partners' test systems"},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trial, ok := set.Lookup("TRIAL")
-	if !ok || !slices.Equal(trial.Grants, []string{"Preview"}) || !slices.Equal(trial.Suspends, []string{"Payments/Settlement"}) {
-		t.Fatal(trial)
-	}
-	all := set.All()
-	if len(all) != 2 || all[0].Name != "Staging" || all[1].Name != "Trial" {
-		t.Fatal(all)
-	}
-	if model := all[0].Model(rehearsals.AccessNotAvailable); model.Name != "Staging" || model.Grants == nil || model.Suspends == nil || model.Access != rehearsals.AccessNotAvailable {
-		t.Fatal(model)
-	}
-	var none *rehearsals.Set
-	if none.Len() != 0 || len(none.All()) != 0 {
-		t.Fatal("a nil set declares nothing")
 	}
 }
 
@@ -181,8 +189,8 @@ func TestResolveFollowsTheTrustRules(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := resolution.Context
-			if resolution.Refusal != c.refusal || got.Name() != c.rehearsal || got.AvailabilityOverrides != c.overrides || got.OverridePermission != c.permission ||
-				got.Trust != c.trust || resolution.OverridesDropped != c.dropped || got.IsNonDefault() != c.nonDefaults {
+			switch {
+			case resolution.Refusal != c.refusal, got.Name() != c.rehearsal, got.AvailabilityOverrides != c.overrides, got.OverridePermission != c.permission, got.Trust != c.trust, resolution.OverridesDropped != c.dropped, got.IsNonDefault() != c.nonDefaults:
 				t.Fatalf("%+v", resolution)
 			}
 		})
@@ -217,8 +225,29 @@ func TestSelectableModelsAndSwitchingStatus(t *testing.T) {
 	tester := principal("eve", "Testers")
 	audience := principal("bob", "Rehearsers")
 	resolver := rehearsals.Resolver{Rehearsals: set, Switching: rehearsals.SwitchingOptions{AllowRehearsalSwitching: true}, Policy: rehearsals.GatesPolicy{Availability: audiences{}, Authorizer: roles{}}}
-	selectable, err := resolver.Selectable(t.Context(), both, "staging")
-	if err != nil || !slices.Equal(selectable.Rehearsals, []string{"Open", "Staging"}) || selectable.OverridePermission != "narrow" || selectable.Refusal != "" {
+	assertSelectableRehearsals(t, resolver, rehearsalSelectionCallers{both: both, tester: tester, audience: audience})
+	models, err := resolver.Models(t.Context(), tester)
+	switch {
+	case err != nil, len(models) != 3, models[0].Access != rehearsals.AccessSelectable, models[1].Name != "Staging", models[1].Access != rehearsals.AccessNotAvailable, models[2].Access != rehearsals.AccessForbidden:
+		t.Fatal(models, err)
+	}
+	closed := rehearsals.Resolver{Rehearsals: set, Policy: rehearsals.GatesPolicy{Availability: audiences{}, Authorizer: roles{}}}
+	if models, _ = closed.Models(t.Context(), both); models[1].Access != rehearsals.AccessForbidden {
+		t.Fatal("a closed application lock is forbidden: the application owner opens it", models)
+	}
+
+	assertRehearsalSwitchingStatus(t, resolver, both, audience)
+}
+
+type rehearsalSelectionCallers struct {
+	both, tester, audience identity.Principal
+}
+
+func assertSelectableRehearsals(t *testing.T, resolver rehearsals.Resolver, callers rehearsalSelectionCallers) {
+	t.Helper()
+	selectable, err := resolver.Selectable(t.Context(), callers.both, "staging")
+	switch {
+	case err != nil, !slices.Equal(selectable.Rehearsals, []string{"Open", "Staging"}), selectable.OverridePermission != "narrow", selectable.Refusal != "":
 		t.Fatal(selectable, err)
 	}
 	for requested, want := range map[string]rehearsals.SelectableRehearsals{
@@ -228,26 +257,24 @@ func TestSelectableModelsAndSwitchingStatus(t *testing.T) {
 		"Elsewhere": {Rehearsals: []string{"Open"}, OverridePermission: "none", Refusal: "undeclared"},
 		"<forged>":  {Rehearsals: []string{"Open"}, OverridePermission: "none", Refusal: "undeclared"},
 	} {
-		if got, err := resolver.Selectable(t.Context(), tester, requested); err != nil || !slices.Equal(got.Rehearsals, want.Rehearsals) || got.OverridePermission != want.OverridePermission || got.Refusal != want.Refusal {
+		switch got, err := resolver.Selectable(t.Context(), callers.tester, requested); {
+		case err != nil, !slices.Equal(got.Rehearsals, want.Rehearsals), got.OverridePermission != want.OverridePermission, got.Refusal != want.Refusal:
 			t.Fatal(requested, got, err)
 		}
 	}
-	if got, _ := resolver.Selectable(t.Context(), audience, "Staging"); got.Refusal != "forbidden" || len(got.Rehearsals) != 0 || got.Rehearsals == nil {
+	switch got, _ := resolver.Selectable(t.Context(), callers.audience, "Staging"); {
+	case got.Refusal != "forbidden", len(got.Rehearsals) != 0, got.Rehearsals == nil:
 		t.Fatal(got)
 	}
-	closed := rehearsals.Resolver{Rehearsals: set, Policy: rehearsals.GatesPolicy{Availability: audiences{}, Authorizer: roles{}}}
-	if got, _ := closed.Selectable(t.Context(), both, "Staging"); got.Refusal != "switching-not-allowed" || len(got.Rehearsals) != 0 {
+	closed := rehearsals.Resolver{Rehearsals: resolver.Rehearsals, Policy: rehearsals.GatesPolicy{Availability: audiences{}, Authorizer: roles{}}}
+	if got, _ := closed.Selectable(t.Context(), callers.both, "Staging"); got.Refusal != "switching-not-allowed" || len(got.Rehearsals) != 0 {
 		t.Fatal(got)
 	}
-	models, err := resolver.Models(t.Context(), tester)
-	if err != nil || len(models) != 3 || models[0].Access != rehearsals.AccessSelectable || models[1].Name != "Staging" || models[1].Access != rehearsals.AccessNotAvailable || models[2].Access != rehearsals.AccessForbidden {
-		t.Fatal(models, err)
-	}
-	if models, _ = closed.Models(t.Context(), both); models[1].Access != rehearsals.AccessForbidden {
-		t.Fatal("a closed application lock is forbidden: the application owner opens it", models)
-	}
+}
 
-	staging, _ := set.Lookup("Staging")
+func assertRehearsalSwitchingStatus(t *testing.T, resolver rehearsals.Resolver, both, audience identity.Principal) {
+	t.Helper()
+	staging, _ := resolver.Rehearsals.Lookup("Staging")
 	status, _ := resolver.Describe(t.Context(), both, rehearsals.Context{Rehearsal: staging, OverridePermission: rehearsals.PermissionNarrow})
 	if status != (rehearsals.SwitchingStatus{Tenant: "fixed", Rehearsal: "selectable", User: "fixed", Overrides: "narrow"}) {
 		t.Fatal(status)
@@ -258,7 +285,7 @@ func TestSelectableModelsAndSwitchingStatus(t *testing.T) {
 	if status, _ = resolver.Describe(t.Context(), audience, rehearsals.Context{}); status.Rehearsal != "not-allowed" {
 		t.Fatal(status)
 	}
-	development := rehearsals.Resolver{Rehearsals: set, Development: true}
+	development := rehearsals.Resolver{Rehearsals: resolver.Rehearsals, Development: true}
 	if status, _ = development.Describe(t.Context(), identity.Principal{}, rehearsals.Context{}); status != (rehearsals.SwitchingStatus{Tenant: "selectable", Rehearsal: "selectable", User: "selectable", Overrides: "widen"}) {
 		t.Fatal(status)
 	}
@@ -282,7 +309,8 @@ func TestEnterRunsWorkInADeclaredRehearsal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current := rehearsals.FromContext(ctx); current.Name() != "Staging" || current.Trust != rehearsals.TrustScope || !slices.Equal(current.Rehearsal.Grants, []string{"Preview"}) {
+	switch current := rehearsals.FromContext(ctx); {
+	case current.Name() != "Staging", current.Trust != rehearsals.TrustScope, !slices.Equal(current.Rehearsal.Grants, []string{"Preview"}):
 		t.Fatal(current)
 	}
 	if _, err := set.Enter(t.Context(), "Trial"); !errors.Is(err, rehearsals.ErrUndeclared) {

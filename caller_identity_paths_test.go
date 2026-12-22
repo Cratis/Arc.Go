@@ -88,7 +88,7 @@ func TestCallerIdentityIsCheckedBeforeTenancyAndAvailabilityOnEveryEarlyPath(t *
 		h := suspendedHarness(t)
 		c := openTestHub(t, h.server, nil)
 		request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full"}
-		c.control(t, "/subscribe", "q", 1, request, nil, 403)
+		c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: request, status: 403})
 		if message := readSSEResult(t, c.reader); message["type"] != "Unauthorized" || h.calls.Load() != 0 {
 			t.Fatal(message)
 		}
@@ -119,7 +119,7 @@ func TestAnonymousSSEHubSubscribeIsUnauthorizedBeforeTenantAndRehearsalAndEchoes
 			h := suspendedHarness(t)
 			c := openTestHub(t, h.server, nil)
 			request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full"}
-			c.control(t, "/subscribe", "q", 7, request, tc.headers, 403)
+			c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 7, request: request, headers: tc.headers, status: 403})
 			if tc.name == "invalid tenant" {
 				return // no owner can be proven for an unresolvable tenant: refused 403, never 400
 			}
@@ -159,7 +159,7 @@ func TestHubSubscribeWithAmbiguousRequestKeysIsRejectedBeforeAnyHostEffect(t *te
 	body := hubSubscribeBody(c.id, "q", map[string]string{"request": h.identity("Watch"), "Request": h.identity("Mine")})
 	for _, headers := range []http.Header{nil, {"X-Cratis-Rehearsal": {"dev"}}, {"X-Cratis-Tenant-Id": {invalidTenant}}} {
 		for range 8 {
-			postHub(t, c.client, c.server, "/subscribe", body, headers, 400)
+			postHub(t, c.client, c.server.URL+sseHub+"/subscribe", hubTestPost{body: body, headers: headers, status: 400})
 		}
 	}
 	if h.calls.Load() != 0 {
@@ -171,7 +171,7 @@ func TestHubSubscribeWithADisallowedOriginIsRefusedBeforeTheBodyIsInspected(t *t
 	h := suspendedHarness(t)
 	c := openTestHub(t, h.server, nil)
 	ambiguous := hubSubscribeBody(c.id, "q", map[string]string{"request": h.identity("Watch"), "Request": h.identity("Mine")})
-	postHub(t, c.client, c.server, "/subscribe", ambiguous, http.Header{"Origin": {"https://evil.example"}}, 403)
+	postHub(t, c.client, c.server.URL+sseHub+"/subscribe", hubTestPost{body: ambiguous, headers: http.Header{"Origin": {"https://evil.example"}}, status: 403})
 }
 
 type failingBody struct{ io.Reader }

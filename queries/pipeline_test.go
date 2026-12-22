@@ -56,7 +56,8 @@ func TestAuthorizationSuppressesOrdinaryFactoriesAndDefaultNeverBypasses(t *test
 		return holder, nil
 	}})
 	result, err := p.Perform(context.Background(), "Item.Protected", queries.Request{})
-	if err != nil || result.IsAuthorized() || !result.IsReady() || holder.closes != 1 || !reflect.DeepEqual(events, []string{"open"}) {
+	switch {
+	case err != nil, result.IsAuthorized(), !result.IsReady(), holder.closes != 1, !reflect.DeepEqual(events, []string{"open"}):
 		t.Fatalf("result=%+v err=%v events=%v closes=%d", result.Details(), err, events, holder.closes)
 	}
 }
@@ -88,7 +89,8 @@ func TestAuthorizationFilterOrderAndAllFindingsBlock(t *testing.T) {
 			}))
 			p := build(t, &r, queries.PipelineOptions{})
 			result, err := p.Perform(context.Background(), "Item.Current", queries.Request{})
-			if err != nil || result.IsValid() || !reflect.DeepEqual(events, []string{"auth factory", "auth", "ordinary factory", "ordinary", "validate"}) {
+			switch {
+			case err != nil, result.IsValid(), !reflect.DeepEqual(events, []string{"auth factory", "auth", "ordinary factory", "ordinary", "validate"}):
 				t.Fatalf("events=%v result=%+v err=%v", events, result.Details(), err)
 			}
 		})
@@ -117,12 +119,14 @@ func TestModelMethodsTagsGraphAndExplicitOptOut(t *testing.T) {
 	p := build(t, &r, queries.PipelineOptions{})
 	for _, name := range []string{"", "deny"} {
 		result, err := p.Perform(context.Background(), "Item.Normal", queries.RequestFor(modelValidatedArgs{Name: name}, queries.Parameters{}))
-		if err != nil || result.IsValid() || calls != 0 {
+		switch {
+		case err != nil, result.IsValid(), calls != 0:
 			t.Fatalf("result=%+v err=%v", result.Details(), err)
 		}
 	}
 	result, err := p.Perform(context.Background(), "Item.OptOut", queries.RequestFor(modelValidatedArgs{}, queries.Parameters{}))
-	if err != nil || !result.IsSuccess() || calls != 1 {
+	switch {
+	case err != nil, !result.IsSuccess(), calls != 1:
 		t.Fatal("opt out did not apply", err)
 	}
 }
@@ -132,7 +136,8 @@ func TestMembershipRunsOnAnonymousQueryAndPolicyRecheck(t *testing.T) {
 	mustRegister(t, queries.Register[Item](&r, "Public", itemPerformer(), public[queries.NoArguments]()))
 	p := build(t, &r, queries.PipelineOptions{Membership: tenancy.MembershipFunc(func(context.Context, identity.Principal, tenancy.ID) (bool, error) { calls++; return false, nil })})
 	result, err := p.Perform(context.Background(), "Item.Public", queries.Request{})
-	if err != nil || result.IsAuthorized() || calls != 1 {
+	switch {
+	case err != nil, result.IsAuthorized(), calls != 1:
 		t.Fatal("public membership bypass", err)
 	}
 	var protected queries.Registry
@@ -150,7 +155,8 @@ func TestMembershipRunsOnAnonymousQueryAndPolicyRecheck(t *testing.T) {
 	mustRegister(t, err)
 	p = build(t, &protected, queries.PipelineOptions{Authorization: evaluator})
 	result, err = p.Perform(identity.WithPrincipal(context.Background(), identity.System()), "Item.Protected", queries.Request{})
-	if err != nil || result.IsAuthorized() || policyCalls != 2 {
+	switch {
+	case err != nil, result.IsAuthorized(), policyCalls != 2:
 		t.Fatal("policy verdict cached", err)
 	}
 }
@@ -160,16 +166,7 @@ func TestQueryContextBorrowedScopesExpireAndPreserveSecurityPresence(t *testing.
 	receipt := time.Date(2026, 1, 1, 2, 3, 4, 0, time.UTC)
 	id := correlation.FromContext(context.Background())
 	mustRegister(t, queries.Register[Item](&r, "Current", queries.Invoke(func(ctx context.Context, inv *queries.Invocation, _ queries.NoArguments) (Item, error) {
-		c, ok := queries.ContextFrom(ctx)
-		if !ok || c.Name() != "Item.Current" || c.ReceivedAt() != receipt || c.Parameters() != inv.QueryContext().Parameters() {
-			t.Fatal("missing query context")
-		}
-		if _, present := identity.PrincipalFrom(ctx); present {
-			t.Fatal("principal absence changed")
-		}
-		if _, present := tenancy.TenantFrom(ctx); present {
-			t.Fatal("tenant absence changed")
-		}
+		c := assertPerformQueryContext(t, ctx, inv, receipt)
 		id = c.CorrelationID()
 		retained = inv.Scope()
 		if err := retained.Close(ctx); !errors.Is(err, execution.ErrScopeView) {
@@ -182,7 +179,8 @@ func TestQueryContextBorrowedScopesExpireAndPreserveSecurityPresence(t *testing.
 	scope, err := execution.BorrowScope(context.Background(), holder)
 	mustRegister(t, err)
 	result, err := p.PerformScoped(context.Background(), scope, "Item.Current", queries.Request{})
-	if err != nil || !result.IsSuccess() || id.IsZero() || holder.closes != 0 {
+	switch {
+	case err != nil, !result.IsSuccess(), id.IsZero(), holder.closes != 0:
 		t.Fatalf("%+v %v", result.Details(), err)
 	}
 	if err := retained.CheckContext(context.Background()); err == nil {
@@ -198,6 +196,23 @@ func TestQueryContextBorrowedScopesExpireAndPreserveSecurityPresence(t *testing.
 		t.Fatal("borrowed resources closed")
 	}
 }
+
+func assertPerformQueryContext(t *testing.T, ctx context.Context, inv *queries.Invocation, receipt time.Time) queries.QueryContext {
+	t.Helper()
+	c, ok := queries.ContextFrom(ctx)
+	switch {
+	case !ok, c.Name() != "Item.Current", c.ReceivedAt() != receipt, c.Parameters() != inv.QueryContext().Parameters():
+		t.Fatal("missing query context")
+	}
+	if _, present := identity.PrincipalFrom(ctx); present {
+		t.Fatal("principal absence changed")
+	}
+	if _, present := tenancy.TenantFrom(ctx); present {
+		t.Fatal("tenant absence changed")
+	}
+	return c
+}
+
 func TestCleanupFailureAndCancellationRetractReadyDataAndPreserveErrors(t *testing.T) {
 	for _, cancelDuring := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cleanup", true: "cancellation"}[cancelDuring], func(t *testing.T) {
@@ -214,43 +229,58 @@ func TestCleanupFailureAndCancellationRetractReadyDataAndPreserveErrors(t *testi
 			}), public[queries.NoArguments]()))
 			p := build(t, &r, queries.PipelineOptions{OpenResources: func(context.Context) (execution.Resources, error) { return holder, nil }})
 			result, err := p.Perform(ctx, "Item.Current", queries.Request{})
-			if !errors.Is(err, cleanupFailure) || holder.closes != 1 || !result.IsReady() || result.IsSuccess() {
+			switch {
+			case !errors.Is(err, cleanupFailure), holder.closes != 1, !result.IsReady(), result.IsSuccess():
 				t.Fatalf("result=%+v err=%v closes=%d", result.Details(), err, holder.closes)
 			}
 			if cancelDuring && !errors.Is(err, context.Canceled) {
 				t.Fatal("lost cancellation")
 			}
-			if _, present := result.Data(); present {
-				t.Fatal("failed data present")
-			}
-			for _, message := range result.Details().ExceptionMessages {
-				if strings.Contains(message, "sensitive") || message != "An internal error occurred while processing the request. See server logs for details." {
-					t.Fatal(message)
-				}
-			}
+			assertFailedQueryDataAndDiagnostics(t, result)
 		})
 	}
 }
+
+func assertFailedQueryDataAndDiagnostics(t *testing.T, result queries.Result[any]) {
+	t.Helper()
+	if _, present := result.Data(); present {
+		t.Fatal("failed data present")
+	}
+	for _, message := range result.Details().ExceptionMessages {
+		if strings.Contains(message, "sensitive") || message != "An internal error occurred while processing the request. See server logs for details." {
+			t.Fatal(message)
+		}
+	}
+}
+
 func TestPanicSafeFragmentsAndUnexpectedValidatorFailure(t *testing.T) {
 	var r queries.Registry
 	mustRegister(t, queries.Register[Item](&r, "Panic", queries.Function(func(context.Context, queries.NoArguments) (Item, error) { panic("secret") }), public[queries.NoArguments]()))
 	p := build(t, &r, queries.PipelineOptions{})
 	result, err := p.Perform(context.Background(), "Item.Panic", queries.Request{})
 	var panicError *execution.PanicError
-	if !errors.As(err, &panicError) || !result.HasExceptions() || strings.Contains(result.Details().ExceptionMessages[0], "secret") {
+	switch {
+	case !errors.As(err, &panicError), !result.HasExceptions(), strings.Contains(result.Details().ExceptionMessages[0], "secret"):
 		t.Fatalf("%+v %v", result.Details(), err)
 	}
+	assertUnexpectedQueryValidatorFailure(t)
+}
+
+func assertUnexpectedQueryValidatorFailure(t *testing.T) {
+	t.Helper()
 	var validationRegistry queries.Registry
 	mustRegister(t, queries.Register[Item](&validationRegistry, "Validate", itemPerformer(), public[queries.NoArguments](), queries.WithValidator(validation.ValidatorFunc[queries.NoArguments](func(context.Context, queries.NoArguments) ([]validation.Result, error) {
 		return nil, errors.New("secret validator")
 	}))))
-	p = build(t, &validationRegistry, queries.PipelineOptions{})
-	result, err = p.Perform(context.Background(), "Item.Validate", queries.Request{})
+	p := build(t, &validationRegistry, queries.PipelineOptions{})
+	result, err := p.Perform(context.Background(), "Item.Validate", queries.Request{})
 	findings := result.Details().ValidationResults
-	if err == nil || len(findings) != 1 || findings[0].Reason != validation.ValidatorFailed || findings[0].Message != "The value could not be validated." || result.HasExceptions() {
+	switch {
+	case err == nil, len(findings) != 1, findings[0].Reason != validation.ValidatorFailed, findings[0].Message != "The value could not be validated.", result.HasExceptions():
 		t.Fatalf("%+v %v", result.Details(), err)
 	}
 }
+
 func TestFilterFragmentsCannotPublishDataOrChangesAndZeroDenies(t *testing.T) {
 	for _, fragment := range []queries.Result[any]{queries.Result[any]{}, queries.Success[any](correlation.FromContext(context.Background()), Item{}), queries.NewResult[any](queries.Details{Authorized: true, ExceptionMessages: []string{"secret fragment"}}, serialization.Optional[any]{})} {
 		var r queries.Registry
@@ -310,7 +340,8 @@ func TestDIManifestsValidateWithoutResolutionAndManualEquivalence(t *testing.T) 
 		t.Fatal(err)
 	}
 	data, _ := result.Data()
-	if data.Name != "dependency" || holder.resolves != 1 || holder.closes != 1 {
+	switch {
+	case data.Name != "dependency", holder.resolves != 1, holder.closes != 1:
 		t.Fatalf("data=%+v holder=%+v", data, holder)
 	}
 }

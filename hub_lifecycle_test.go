@@ -45,12 +45,12 @@ func TestSSEHubRetainsFailedOpeningAndCapacityUntilShutdownJoin(t *testing.T) {
 	}
 	a, server := startSSEServer(t, b, false)
 	c := openTestHub(t, server, nil)
-	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), nil, 200)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), status: 200})
 	if message := readSSEResult(t, c.reader); message["type"] != "Error" {
 		t.Fatal(message)
 	}
 	// Failed Open returned nil, but its timed-out stream cleanup is still owned.
-	c.control(t, "/subscribe", "q2", 1, hubQueryRequest(a), nil, 429)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q2", revision: 1, request: hubQueryRequest(a), status: 429})
 	assertHubLifecycleShutdownWaitsForJoin(t, a, &closes, &stops)
 	close(joined)
 	budget, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -105,7 +105,7 @@ func TestSSEHubPostScopeIsIndependentAndShutdownClosesTransport(t *testing.T) {
 	}
 	a, server := startSSEServer(t, b, false)
 	c := openTestHub(t, server, nil)
-	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), nil, 200)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), status: 200})
 	ctx := <-opened
 	switch {
 	case ctx.Value(borrowedKey{}) != nil, ctx.Err() != nil:
@@ -161,8 +161,8 @@ func TestSSEHubPhysicalConnectionAndIDLimitsRejectWithoutEviction(t *testing.T) 
 	if response.StatusCode != 429 {
 		t.Fatal(response.StatusCode)
 	}
-	c.control(t, "/unsubscribe", "q", 1, nil, nil, 200)
-	c.control(t, "/subscribe", "q2", 1, hubQueryRequest(a), nil, 429)
-	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), nil, 200)
-	c.control(t, "/subscribe", "q", 2, hubQueryRequest(a), nil, 200)
+	c.control(t, "/unsubscribe", hubTestControl{queryID: "q", revision: 1, status: 200})
+	c.control(t, "/subscribe", hubTestControl{queryID: "q2", revision: 1, request: hubQueryRequest(a), status: 429})
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), status: 200})
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 2, request: hubQueryRequest(a), status: 200})
 }

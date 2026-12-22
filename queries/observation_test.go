@@ -67,12 +67,10 @@ func TestObservableRegistrationAndPendingCurrentSnapshots(t *testing.T) {
 			}
 			mustRegister(t, err)
 			p := observationPipeline(t, observableRegistry(t, state), queries.PipelineOptions{})
-			registration, _ := p.Lookup("Item.Observe")
-			if !registration.Descriptor().Observable || registration.ReturnType() != reflect.TypeFor[observable.Source[*Item]]() || registration.DataType() != reflect.TypeFor[*Item]() {
-				t.Fatal("source/emission metadata conflated")
-			}
+			assertObservablePointerRegistration(t, p)
 			result, err := p.Perform(context.Background(), "Item.Observe", queries.Request{})
-			if err != nil || result.IsReady() != tc.ready || !result.IsAuthorized() || result.IsSuccess() != tc.ready {
+			switch {
+			case err != nil, result.IsReady() != tc.ready, !result.IsAuthorized(), result.IsSuccess() != tc.ready:
 				t.Fatalf("result = %+v, %v", result.Details(), err)
 			}
 			value, present := result.Data()
@@ -87,13 +85,23 @@ func TestObservableRegistrationAndPendingCurrentSnapshots(t *testing.T) {
 	}
 }
 
+func assertObservablePointerRegistration(t *testing.T, p queries.ObservablePipeline) {
+	t.Helper()
+	registration, _ := p.Lookup("Item.Observe")
+	switch {
+	case !registration.Descriptor().Observable, registration.ReturnType() != reflect.TypeFor[observable.Source[*Item]](), registration.DataType() != reflect.TypeFor[*Item]():
+		t.Fatal("source/emission metadata conflated")
+	}
+}
+
 func TestObservableDenialDoesNotActivateFactoryOrSource(t *testing.T) {
 	var r queries.Registry
 	calls := 0
 	mustRegister(t, queries.RegisterObservable[Item](&r, "Protected", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[Item], error) { calls++; return nil, nil }), queries.WithAuthorization[queries.NoArguments](metadata.Authorization{})))
 	p := observationPipeline(t, &r, queries.PipelineOptions{})
 	o, result, err := p.Open(context.Background(), "Item.Protected", queries.Request{})
-	if o != nil || result.IsAuthorized() || err != nil || calls != 0 {
+	switch {
+	case o != nil, result.IsAuthorized(), err != nil, calls != 0:
 		t.Fatalf("admission = %v, %+v, %v; calls %d", o, result.Details(), err, calls)
 	}
 }
@@ -128,7 +136,8 @@ func TestObservableWaitSuppressesUntilAllowedAndDoesNotRerunFilters(t *testing.T
 			defer close(done)
 			result, err := p.Perform(context.Background(), "Item.Observe", queries.Request{}.WithWait(queries.WaitOptions{ForFirstResult: true}))
 			value, present := result.Data()
-			if err != nil || !present || value.(Item).Name != "next" {
+			switch {
+			case err != nil, !present, value.(Item).Name != "next":
 				t.Errorf("wait = %#v, %v", value, err)
 			}
 		}()
@@ -157,21 +166,11 @@ func TestObservableWaitTimeoutAndCompletionApprovedDiagnostics(t *testing.T) {
 				}
 				p := observationPipeline(t, observableRegistry(t, state), queries.PipelineOptions{MaximumWait: 250 * time.Millisecond})
 				result, err := p.Perform(context.Background(), "Item.Observe", queries.Request{}.WithWait(queries.WaitOptions{ForFirstResult: true, Timeout: time.Hour}))
-				if !result.IsReady() || !result.HasExceptions() || result.IsSuccess() {
+				switch {
+				case !result.IsReady(), !result.HasExceptions(), result.IsSuccess():
 					t.Fatal(result.Details())
 				}
-				want := "Timed out waiting 0.25 seconds for the first observable query result."
-				if complete {
-					want = queries.ErrCompletedWithoutResult.Error()
-					if !errors.Is(err, queries.ErrCompletedWithoutResult) {
-						t.Fatal(err)
-					}
-				} else {
-					var timeout *queries.WaitTimeoutError
-					if !errors.As(err, &timeout) || timeout.Timeout != 250*time.Millisecond {
-						t.Fatal(err)
-					}
-				}
+				want := assertObservableWaitError(t, err, complete)
 				if !reflect.DeepEqual(result.Details().ExceptionMessages, []string{want}) {
 					t.Fatal(result.Details())
 				}
@@ -180,10 +179,26 @@ func TestObservableWaitTimeoutAndCompletionApprovedDiagnostics(t *testing.T) {
 	}
 }
 
+func assertObservableWaitError(t *testing.T, err error, complete bool) string {
+	t.Helper()
+	if complete {
+		if !errors.Is(err, queries.ErrCompletedWithoutResult) {
+			t.Fatal(err)
+		}
+		return queries.ErrCompletedWithoutResult.Error()
+	}
+	var timeout *queries.WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.Timeout != 250*time.Millisecond {
+		t.Fatal(err)
+	}
+	return "Timed out waiting 0.25 seconds for the first observable query result."
+}
+
 func TestWaitReaderGrammarAndQUERYSeparation(t *testing.T) {
 	for _, text := range []string{"1", "t", "yes", "false", ""} {
 		request, err := queries.ReadGET(url.Values{"WaitForFirstResult": {text}, "waitForFirstResultTimeout": {"NaN"}})
-		if err != nil || request.Wait().ForFirstResult || request.Wait().Timeout != 30*time.Second {
+		switch {
+		case err != nil, request.Wait().ForFirstResult, request.Wait().Timeout != 30*time.Second:
 			t.Fatalf("%s: %+v %v", text, request.Wait(), err)
 		}
 	}
@@ -194,10 +209,16 @@ func TestWaitReaderGrammarAndQUERYSeparation(t *testing.T) {
 		}
 	}
 	r, err := queries.ReadGET(url.Values{"WAITFORFIRSTRESULT": {" True "}, "waitForFirstResultTimeout": {"0.125"}})
-	if err != nil || !r.Wait().ForFirstResult || r.Wait().Timeout != 125*time.Millisecond {
+	switch {
+	case err != nil, !r.Wait().ForFirstResult, r.Wait().Timeout != 125*time.Millisecond:
 		t.Fatalf("wait = %+v %v", r.Wait(), err)
 	}
-	r, err = (queries.BodyRequestReader{}).Read(context.Background(), queries.ReaderInput{Query: url.Values{"waitForFirstResult": {"true"}}, Body: []byte(`{"arguments":{"waitForFirstResult":"application argument"}}`)})
+	assertQueryWaitControlsAreSeparate(t)
+}
+
+func assertQueryWaitControlsAreSeparate(t *testing.T) {
+	t.Helper()
+	r, err := (queries.BodyRequestReader{}).Read(context.Background(), queries.ReaderInput{Query: url.Values{"waitForFirstResult": {"true"}}, Body: []byte(`{"arguments":{"waitForFirstResult":"application argument"}}`)})
 	if err != nil || !r.Wait().ForFirstResult {
 		t.Fatal(r.Wait(), err)
 	}
@@ -238,7 +259,8 @@ func TestObservableGuardIsolationAndDenyWinsOverSuppression(t *testing.T) {
 	p := observationPipeline(t, &r, queries.PipelineOptions{})
 	input := args{Names: []string{"original"}}
 	result, err := p.Perform(context.Background(), "Item.Observe", queries.RequestFor(input, queries.Parameters{}))
-	if err != nil || result.IsAuthorized() || calls != 1 || input.Names[0] != "original" {
+	switch {
+	case err != nil, result.IsAuthorized(), calls != 1, input.Names[0] != "original":
 		t.Fatalf("denial %+v %v calls %d", result.Details(), err, calls)
 	}
 }
@@ -254,18 +276,13 @@ func TestGuardFailuresFailClosedAndNeverLeakRawErrors(t *testing.T) {
 					return nil, errors.New("secret")
 				}
 				return queries.EmissionGuardFunc(func(context.Context, queries.EmissionContext) (queries.EmissionVerdict, error) {
-					if mode == "error" {
-						return queries.Allow, errors.New("secret")
-					}
-					if mode == "panic" {
-						panic("secret")
-					}
-					return queries.EmissionVerdict(255), nil
+					return brokenObservableGuard(mode)
 				}), nil
 			}))
 			p := observationPipeline(t, r, queries.PipelineOptions{})
 			result, err := p.Perform(context.Background(), "Item.Observe", queries.Request{})
-			if err == nil || result.IsAuthorized() || !result.IsReady() {
+			switch {
+			case err == nil, result.IsAuthorized(), !result.IsReady():
 				t.Fatalf("result %+v %v", result.Details(), err)
 			}
 			if strings.Contains(strings.Join(result.Details().ExceptionMessages, " "), "secret") {
@@ -273,6 +290,16 @@ func TestGuardFailuresFailClosedAndNeverLeakRawErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func brokenObservableGuard(mode string) (queries.EmissionVerdict, error) {
+	if mode == "error" {
+		return queries.Allow, errors.New("secret")
+	}
+	if mode == "panic" {
+		panic("secret")
+	}
+	return queries.EmissionVerdict(255), nil
 }
 
 func TestObservableInterceptionDetachesSharedStateAndUsesSubscriberTenant(t *testing.T) {
@@ -294,7 +321,8 @@ func TestObservableInterceptionDetachesSharedStateAndUsesSubscriberTenant(t *tes
 		ctx := tenancy.WithTenant(context.Background(), tenant)
 		result, err := p.Perform(ctx, "Item.Observe", queries.Request{})
 		data, _ := result.Data()
-		if err != nil || data.(*Item).Name != name || item.Name != "private" {
+		switch {
+		case err != nil, data.(*Item).Name != name, item.Name != "private":
 			t.Fatalf("result %#v %v; shared %#v", data, err, item)
 		}
 	}
@@ -311,18 +339,7 @@ func TestRunAcknowledgesDeliveryAndDenialIsTerminal(t *testing.T) {
 	})
 	r := observableRegistry(t, source)
 	guards := 0
-	mustRegister(t, r.AddEmissionGuard("two only", func(context.Context, *execution.Scope) (queries.EmissionGuard, error) {
-		return queries.EmissionGuardFunc(func(_ context.Context, c queries.EmissionContext) (queries.EmissionVerdict, error) {
-			if c.FirstDelivered() != (guards == 0) {
-				t.Error("first delivery flag")
-			}
-			guards++
-			if guards == 2 {
-				return queries.DenyAndTerminate, nil
-			}
-			return queries.Allow, nil
-		}), nil
-	}))
+	registerTerminalObservationGuard(t, r, &guards)
 	p := observationPipeline(t, r, queries.PipelineOptions{})
 	o, _, err := p.Open(context.Background(), "Item.Observe", queries.Request{})
 	mustRegister(t, err)
@@ -344,27 +361,33 @@ func TestRunAcknowledgesDeliveryAndDenialIsTerminal(t *testing.T) {
 	}
 }
 
+func registerTerminalObservationGuard(t *testing.T, r *queries.Registry, guards *int) {
+	t.Helper()
+	mustRegister(t, r.AddEmissionGuard("two only", func(context.Context, *execution.Scope) (queries.EmissionGuard, error) {
+		return queries.EmissionGuardFunc(func(_ context.Context, c queries.EmissionContext) (queries.EmissionVerdict, error) {
+			if c.FirstDelivered() != (*guards == 0) {
+				t.Error("first delivery flag")
+			}
+			(*guards)++
+			if *guards == 2 {
+				return queries.DenyAndTerminate, nil
+			}
+			return queries.Allow, nil
+		}), nil
+	}))
+}
+
 func TestFailedOpeningRetainsTimedOutCleanupForLaterShutdownJoin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		joined := make(chan struct{})
 		closeCalls := 0
 		holder := &plainResources{}
-		source := sourceFunc[Item](func(context.Context) (observable.Stream[Item], error) {
-			cancel() // Admission fails its post-callback continuity check after activation.
-			return streamFuncs[Item]{next: func(context.Context) (Item, error) { return Item{}, io.EOF }, close: func(ctx context.Context) error {
-				closeCalls++
-				select {
-				case <-joined:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}}, nil
-		})
+		source := sourceCanceledOnObservationOpen(cancel, joined, &closeCalls)
 		p := observationPipeline(t, observableRegistry(t, source), queries.PipelineOptions{CleanupTimeout: time.Second, MaxObservations: 1, OpenResources: func(context.Context) (execution.Resources, error) { return holder, nil }})
 		o, result, err := p.Open(ctx, "Item.Observe", queries.Request{})
-		if o != nil || !errors.Is(err, context.DeadlineExceeded) || !result.HasExceptions() || closeCalls != 1 || holder.closes != 0 {
+		switch {
+		case o != nil, !errors.Is(err, context.DeadlineExceeded), !result.HasExceptions(), closeCalls != 1, holder.closes != 0:
 			t.Fatalf("failed admission %v %+v %v; close %d scope %d", o, result.Details(), err, closeCalls, holder.closes)
 		}
 		_, _, err = p.Open(context.Background(), "Item.Observe", queries.Request{})
@@ -389,6 +412,21 @@ func TestFailedOpeningRetainsTimedOutCleanupForLaterShutdownJoin(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func sourceCanceledOnObservationOpen(cancel context.CancelFunc, joined <-chan struct{}, closeCalls *int) sourceFunc[Item] {
+	return func(context.Context) (observable.Stream[Item], error) {
+		cancel() // Admission fails its post-callback continuity check after activation.
+		return streamFuncs[Item]{next: func(context.Context) (Item, error) { return Item{}, io.EOF }, close: func(ctx context.Context) error {
+			(*closeCalls)++
+			select {
+			case <-joined:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}, nil
+	}
 }
 
 func TestObservationCloseJoinsBlockedDeliveryBeforeDisposal(t *testing.T) {
@@ -432,7 +470,8 @@ func TestObservableCleanupFailureSuppressesUnpublishedSnapshot(t *testing.T) {
 	p := observationPipeline(t, observableRegistry(t, state), queries.PipelineOptions{OpenResources: func(context.Context) (execution.Resources, error) { return holder, nil }})
 	result, err := p.Perform(context.Background(), "Item.Observe", queries.Request{})
 	_, present := result.Data()
-	if err == nil || present || !result.HasExceptions() || strings.Contains(result.Details().ExceptionMessages[0], "private") {
+	switch {
+	case err == nil, present, !result.HasExceptions(), strings.Contains(result.Details().ExceptionMessages[0], "private"):
 		t.Fatalf("snapshot %+v %v", result.Details(), err)
 	}
 }

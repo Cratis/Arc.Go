@@ -83,9 +83,9 @@ func TestCallerIdentityHubSubscriptionsDoNotCountSpoofedKeysTowardTheArgumentLim
 
 	t.Run("SSE hub", func(t *testing.T) {
 		c := openTestHub(t, h.server, headers)
-		c.control(t, "/subscribe", "over", 1, map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": over}, headers, 400)
+		c.control(t, "/subscribe", hubTestControl{queryID: "over", revision: 1, request: map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": over}, headers: headers, status: 400})
 		small := spoofedArguments()
-		c.control(t, "/subscribe", "ok", 1, map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": small}, headers, 200)
+		c.control(t, "/subscribe", hubTestControl{queryID: "ok", revision: 1, request: map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": small}, headers: headers, status: 200})
 		message := readSSEResult(t, c.reader)
 		if message["type"] != "QueryResult" || !strings.Contains(toJSON(t, message), `"name":"u1|ada"`) {
 			t.Fatal(message)
@@ -113,7 +113,7 @@ func TestCallerIdentityHubRefusesBeforeTheArgumentLimitForAnUnidentifiedCaller(t
 	}
 	request := map[string]any{"queryName": h.identity("Watch"), "transferMode": "full", "arguments": over}
 	c := openTestHub(t, h.server, nil)
-	c.control(t, "/subscribe", "q", 1, request, nil, 403)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: request, status: 403})
 	if message := readSSEResult(t, c.reader); message["type"] != "Unauthorized" || h.calls.Load() != 0 {
 		t.Fatal(message, h.calls.Load())
 	}

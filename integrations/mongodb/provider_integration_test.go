@@ -92,7 +92,8 @@ func liveProvider(t *testing.T) *providerFixture {
 	t.Helper()
 	uri, owner := os.Getenv("ARC_MONGODB_TEST_URI"), os.Getenv("ARC_MONGODB_TEST_OWNER")
 	parsed, err := url.Parse(uri)
-	if err != nil || parsed.Scheme != "mongodb" || parsed.Hostname() != "127.0.0.1" || parsed.Port() == "" || parsed.User != nil || parsed.Query().Get("directConnection") != "true" || parsed.Query().Get("replicaSet") != "arc_provider" || !regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(owner) || os.Getenv("ARC_MONGODB_TEST_IMAGE") != providerImage || !strings.HasPrefix(os.Getenv("ARC_MONGODB_TEST_IMAGE_ID"), "sha256:") {
+	switch {
+	case err != nil, parsed.Scheme != "mongodb", parsed.Hostname() != "127.0.0.1", parsed.Port() == "", parsed.User != nil, parsed.Query().Get("directConnection") != "true", parsed.Query().Get("replicaSet") != "arc_provider", !regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(owner), os.Getenv("ARC_MONGODB_TEST_IMAGE") != providerImage, !strings.HasPrefix(os.Getenv("ARC_MONGODB_TEST_IMAGE_ID"), "sha256:"):
 		t.Fatal("required task-owned replica-set harness URI/ownership/image evidence is missing or invalid; run scripts/replica-set-tests.py (never skip this lane)")
 	}
 	record := &commandRecord{}
@@ -110,14 +111,16 @@ func liveProvider(t *testing.T) *providerFixture {
 	var build struct {
 		Version string `bson:"version"`
 	}
-	if err := client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "buildInfo", Value: 1}}).Decode(&build); err != nil || build.Version != "8.0.15" {
+	switch err := client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "buildInfo", Value: 1}}).Decode(&build); {
+	case err != nil, build.Version != "8.0.15":
 		t.Fatalf("required provider profile version: %+v, %v", build, err)
 	}
 	var hello struct {
 		Primary bool   `bson:"isWritablePrimary"`
 		Set     string `bson:"setName"`
 	}
-	if err := client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil || !hello.Primary || hello.Set != "arc_provider" {
+	switch err := client.Database("admin").RunCommand(t.Context(), bson.D{{Key: "hello", Value: 1}}).Decode(&hello); {
+	case err != nil, !hello.Primary, hello.Set != "arc_provider":
 		t.Fatalf("required single-member replica-set profile: %+v, %v", hello, err)
 	}
 	a, err := tenancy.ParseID("A")
@@ -181,6 +184,23 @@ func registeredProvider[T any](t *testing.T, f *providerFixture, name string, ow
 	if resources == nil {
 		resources = &providerResources{}
 	}
+	transport := providerFixtureTransport(t, httpOptions)
+	builder, err := arc.NewBuilder(arc.Options{HTTP: transport, Authentication: []authentication.Handler{providerAuthentication()}, RequireTenant: true, Membership: providerMembership(f.a, f.b), OpenResources: func(context.Context) (execution.Resources, error) { return resources, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerProviderQuery(t, builder, renderer, filter)
+	registerProviderInterceptor(t, builder, intercept)
+	app, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startProviderApp(t, app)
+	return app
+}
+
+func providerFixtureTransport(t *testing.T, httpOptions []arc.HTTPOptions) arc.HTTPOptions {
+	t.Helper()
 	var transport arc.HTTPOptions
 	if len(httpOptions) > 1 {
 		t.Fatal("at most one HTTP configuration is supported")
@@ -188,11 +208,12 @@ func registeredProvider[T any](t *testing.T, f *providerFixture, name string, ow
 	if len(httpOptions) == 1 {
 		transport = httpOptions[0]
 	}
-	builder, err := arc.NewBuilder(arc.Options{HTTP: transport, Authentication: []authentication.Handler{providerAuthentication()}, RequireTenant: true, Membership: providerMembership(f.a, f.b), OpenResources: func(context.Context) (execution.Resources, error) { return resources, nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = queries.RegisterRenderer[mongodb.Find[T], []T](builder.Queries(), func(context.Context, *execution.Scope) (queries.Renderer[mongodb.Find[T], []T], error) {
+	return transport
+}
+
+func registerProviderQuery[T any](t *testing.T, builder *arc.Builder, renderer *mongodb.Renderer[T], filter bson.D) {
+	t.Helper()
+	err := queries.RegisterRenderer[mongodb.Find[T], []T](builder.Queries(), func(context.Context, *execution.Scope) (queries.Renderer[mongodb.Find[T], []T], error) {
 		return renderer, nil
 	})
 	if err != nil {
@@ -204,21 +225,20 @@ func registeredProvider[T any](t *testing.T, f *providerFixture, name string, ow
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func registerProviderInterceptor[T any](t *testing.T, builder *arc.Builder, intercept queries.InterceptorFunc[T]) {
+	t.Helper()
 	if intercept != nil {
-		err = queries.RegisterReadModelInterceptor[T](builder.Queries(), "after publication boundary", func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[T], error) {
+		err := queries.RegisterReadModelInterceptor[T](builder.Queries(), "after publication boundary", func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[T], error) {
 			return intercept, nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	app, err := builder.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	startProviderApp(t, app)
-	return app
 }
+
 func startProviderApp(t *testing.T, app *arc.Application) {
 	t.Helper()
 	if err := app.Start(t.Context()); err != nil {
@@ -279,6 +299,25 @@ func TestLiveAuthorizedHTTPCountWindowTenantsAndCursorBatches(t *testing.T) {
 	resources := &providerResources{}
 	app := registeredProvider[snapshot.Author](t, f, "Authors", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, resources)
 	f.record.reset()
+	assertAuthorizedProviderWindow(t, app, f)
+	if resources.closes.Load() != 1 {
+		t.Fatal("operation holder not closed")
+	}
+	assertProviderTenantWindows(t, app, f)
+	f.record.reset()
+	denied := providerHTTP(t, app, f.a, "/rows?page=1&pageSize=70", false)
+	switch {
+	case denied.Code != 403, len(f.record.snapshot()) != 0:
+		t.Fatal("denied request performed DB operations", denied.Code, denied.Body.String())
+	}
+	assertProviderEnvelope(t, denied, false)
+	if err := f.client.Ping(t.Context(), nil); err != nil {
+		t.Fatal("borrowed client closed by scope", err)
+	}
+}
+
+func assertAuthorizedProviderWindow(t *testing.T, app *arc.Application, f *providerFixture) {
+	t.Helper()
 	response := providerHTTP(t, app, f.a, "/rows?page=1&pageSize=70&sortby=Name&sortDirection=asc", true)
 	if response.Code != 200 {
 		t.Fatal(response.Code, response.Body.String())
@@ -291,7 +330,8 @@ func TestLiveAuthorizedHTTPCountWindowTenantsAndCursorBatches(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	if !envelope.Success || len(envelope.Data) != 70 || envelope.Data[0].ID != 71 || envelope.Data[69].ID != 140 || envelope.Paging != (queries.PagingInfo{Page: 1, Size: 70, TotalItems: 150}) || envelope.Paging.TotalPages() != 3 {
+	switch {
+	case !envelope.Success, len(envelope.Data) != 70, envelope.Data[0].ID != 71, envelope.Data[69].ID != 140, envelope.Paging != (queries.PagingInfo{Page: 1, Size: 70, TotalItems: 150}), envelope.Paging.TotalPages() != 3:
 		t.Fatalf("window/count/ties/double paging: %+v", envelope)
 	}
 	assertProviderEnvelope(t, response, true)
@@ -301,36 +341,31 @@ func TestLiveAuthorizedHTTPCountWindowTenantsAndCursorBatches(t *testing.T) {
 		t.Fatal("required multiple cursor batches were not exercised")
 	}
 	for _, item := range envelope.Data {
-		if item.Name != "same" || !item.Active {
+		switch {
+		case item.Name != "same", !item.Active:
 			t.Fatal("forbidden/inactive row", item)
 		}
 	}
-	if resources.closes.Load() != 1 {
-		t.Fatal("operation holder not closed")
-	}
+}
+
+func assertProviderTenantWindows(t *testing.T, app *arc.Application, f *providerFixture) {
+	t.Helper()
 	other, err := typedSnapshot[snapshot.Author](t, app, f.b, paged(1, 70))
 	if err != nil {
 		t.Fatal(err)
 	}
 	data, ok := other.Data()
-	if !other.IsSuccess() || !ok || len(data) != 70 || data[0].ID != 1071 || other.Details().Paging.TotalItems != 150 {
+	switch {
+	case !other.IsSuccess(), !ok, len(data) != 70, data[0].ID != 1071, other.Details().Paging.TotalItems != 150:
 		t.Fatal("tenant isolation", other.Details(), data)
 	}
 	for _, tenant := range []tenancy.ID{f.a, f.b} {
 		empty, err := typedSnapshot[snapshot.Author](t, app, tenant, paged(99, 70))
 		items, present := empty.Data()
-		if err != nil || !empty.IsSuccess() || !present || items == nil || len(items) != 0 || empty.Details().Paging.TotalItems != 150 {
+		switch {
+		case err != nil, !empty.IsSuccess(), !present, items == nil, len(items) != 0, empty.Details().Paging.TotalItems != 150:
 			t.Fatal("out-of-range page", empty.Details(), err)
 		}
-	}
-	f.record.reset()
-	denied := providerHTTP(t, app, f.a, "/rows?page=1&pageSize=70", false)
-	if denied.Code != 403 || len(f.record.snapshot()) != 0 {
-		t.Fatal("denied request performed DB operations", denied.Code, denied.Body.String())
-	}
-	assertProviderEnvelope(t, denied, false)
-	if err := f.client.Ping(t.Context(), nil); err != nil {
-		t.Fatal("borrowed client closed by scope", err)
 	}
 }
 
@@ -354,27 +389,14 @@ func assertLivePushdown(t *testing.T, commands []event.CommandStartedEvent, data
 			find = &commands[i]
 		}
 	}
-	if count == nil || find == nil || countCommands(commands, "aggregate") != 1 || countCommands(commands, "find") != 1 {
+	switch {
+	case count == nil, find == nil, countCommands(commands, "aggregate") != 1, countCommands(commands, "find") != 1:
 		t.Fatal("missing/surplus provider operations", commands)
 	}
-	match := count.Command.Lookup("pipeline").Array().Index(0).Document().Lookup("$match").Document()
-	predicate := find.Command.Lookup("filter").Document()
-	want, err := bson.Marshal(bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "OwnerID", Value: "reader"}}, activeFilter()}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(match, predicate) || !bytes.Equal(predicate, want) {
-		t.Fatal("count and data did not share serialized frozen authorized predicate")
-	}
-	for _, command := range []*event.CommandStartedEvent{count, find} {
-		if command.DatabaseName != database || command.Command.Lookup("collation").Document().Lookup("locale").StringValue() != "simple" || command.Command.Lookup("readConcern").Document().Lookup("level").StringValue() != "majority" {
-			t.Fatal("provider coordinates/profile", command.Command)
-		}
-	}
-	if !bytes.Equal(count.Command.Lookup("collation").Document(), find.Command.Lookup("collation").Document()) || count.Command.Lookup("aggregate").StringValue() != collection || find.Command.Lookup("find").StringValue() != collection {
-		t.Fatal("count/find collection/collation mismatch")
-	}
-	if find.Command.Lookup("skip").AsInt64() != skip || find.Command.Lookup("limit").AsInt64() != limit || find.Command.Lookup("batchSize").AsInt64() != 64 {
+	assertProviderFrozenPredicate(t, count, find)
+	assertProviderCommandCoordinates(t, count, find, providerCommandCoordinates{database, collection})
+	switch {
+	case find.Command.Lookup("skip").AsInt64() != skip, find.Command.Lookup("limit").AsInt64() != limit, find.Command.Lookup("batchSize").AsInt64() != 64:
 		t.Fatal("window not pushed down", find.Command)
 	}
 	wantSort, err := bson.Marshal(bson.D{{Key: "Name", Value: int32(1)}, {Key: "_id", Value: int32(1)}})
@@ -385,6 +407,39 @@ func assertLivePushdown(t *testing.T, commands []event.CommandStartedEvent, data
 		t.Fatal("sort/tie breaker not pushed down", find.Command)
 	}
 }
+
+func assertProviderFrozenPredicate(t *testing.T, count, find *event.CommandStartedEvent) {
+	t.Helper()
+	match := count.Command.Lookup("pipeline").Array().Index(0).Document().Lookup("$match").Document()
+	predicate := find.Command.Lookup("filter").Document()
+	want, err := bson.Marshal(bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "OwnerID", Value: "reader"}}, activeFilter()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case !bytes.Equal(match, predicate), !bytes.Equal(predicate, want):
+		t.Fatal("count and data did not share serialized frozen authorized predicate")
+	}
+}
+
+type providerCommandCoordinates struct {
+	database, collection string
+}
+
+func assertProviderCommandCoordinates(t *testing.T, count, find *event.CommandStartedEvent, coordinates providerCommandCoordinates) {
+	t.Helper()
+	for _, command := range []*event.CommandStartedEvent{count, find} {
+		switch {
+		case command.DatabaseName != coordinates.database, command.Command.Lookup("collation").Document().Lookup("locale").StringValue() != "simple", command.Command.Lookup("readConcern").Document().Lookup("level").StringValue() != "majority":
+			t.Fatal("provider coordinates/profile", command.Command)
+		}
+	}
+	switch {
+	case !bytes.Equal(count.Command.Lookup("collation").Document(), find.Command.Lookup("collation").Document()), count.Command.Lookup("aggregate").StringValue() != coordinates.collection, find.Command.Lookup("find").StringValue() != coordinates.collection:
+		t.Fatal("count/find collection/collation mismatch")
+	}
+}
+
 func assertProviderEnvelope(t *testing.T, response *httptest.ResponseRecorder, success bool) {
 	t.Helper()
 	var envelope map[string]json.RawMessage
@@ -401,28 +456,41 @@ func assertProviderEnvelope(t *testing.T, response *httptest.ResponseRecorder, s
 	}
 	slices.Sort(keys)
 	slices.Sort(got)
-	if !slices.Equal(keys, got) || !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") {
+	switch {
+	case !slices.Equal(keys, got), !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json"):
 		t.Fatal("exact Arc envelope", response.Header(), got)
 	}
+	assertProviderPagingEnvelope(t, envelope["paging"], success)
+	if success {
+		assertProviderRowEnvelope(t, envelope["data"])
+	}
+}
+
+func assertProviderPagingEnvelope(t *testing.T, encoded json.RawMessage, success bool) {
+	t.Helper()
 	var paging map[string]json.RawMessage
-	if err := json.Unmarshal(envelope["paging"], &paging); err != nil {
+	if err := json.Unmarshal(encoded, &paging); err != nil {
 		t.Fatal(err)
 	}
-	if len(paging) != 4 || paging["page"] == nil || paging["size"] == nil || paging["totalItems"] == nil || paging["totalPages"] == nil {
+	switch {
+	case len(paging) != 4, paging["page"] == nil, paging["size"] == nil, paging["totalItems"] == nil, paging["totalPages"] == nil:
 		t.Fatal("paging wire names", paging)
 	}
-	if !success && string(envelope["paging"]) != `{"page":0,"size":0,"totalItems":0,"totalPages":0}` {
-		t.Fatal("failed request leaked paging", string(envelope["paging"]))
+	if !success && string(encoded) != `{"page":0,"size":0,"totalItems":0,"totalPages":0}` {
+		t.Fatal("failed request leaked paging", string(encoded))
 	}
-	if success {
-		var data []map[string]json.RawMessage
-		if err := json.Unmarshal(envelope["data"], &data); err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range data {
-			if len(row) != 3 || row["id"] == nil || row["name"] == nil || row["active"] == nil {
-				t.Fatal("storage names leaked instead of JSON names", row)
-			}
+}
+
+func assertProviderRowEnvelope(t *testing.T, encoded json.RawMessage) {
+	t.Helper()
+	var data []map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range data {
+		switch {
+		case len(row) != 3, row["id"] == nil, row["name"] == nil, row["active"] == nil:
+			t.Fatal("storage names leaked instead of JSON names", row)
 		}
 	}
 }
@@ -451,7 +519,8 @@ func TestLiveTaskRefetchInsertUpdateDeleteFilterEntryExitReorderAndRefill(t *tes
 		for i := range items {
 			ids[i] = items[i].ID
 		}
-		if err != nil || !present || !result.IsSuccess() || !slices.Equal(ids, want) || result.Details().Paging.TotalItems != total {
+		switch {
+		case err != nil, !present, !result.IsSuccess(), !slices.Equal(ids, want), result.Details().Paging.TotalItems != total:
 			t.Fatalf("refetch ids %v want %v total %d want %d err %v", ids, want, result.Details().Paging.TotalItems, total, err)
 		}
 	}
@@ -478,7 +547,8 @@ func TestLiveTaskRefetchInsertUpdateDeleteFilterEntryExitReorderAndRefill(t *tes
 	check([]int32{3, 5, 4}, 3)
 	other, err := typedSnapshot[providerTask](t, app, f.b, paged(0, 3))
 	data, present := other.Data()
-	if err != nil || !other.IsSuccess() || !present || len(data) != 2 || data[0].ID != 100 {
+	switch {
+	case err != nil, !other.IsSuccess(), !present, len(data) != 2, data[0].ID != 100:
 		t.Fatal("refetch affected other tenant", other.Details(), err)
 	}
 }
@@ -509,18 +579,19 @@ func TestLiveBoundsEmptyAndOuterScopeCleanupSuppressPublication(t *testing.T) {
 			}
 		})
 	}
-	empty := registeredProvider[snapshot.Author](t, f, "Empty", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
-	result, err := typedSnapshot[snapshot.Author](t, empty, f.a, paged(0, 2))
-	data, present := result.Data()
-	if err != nil || !result.IsSuccess() || !present || data == nil || len(data) != 0 || result.Details().Paging.TotalItems != 0 {
-		t.Fatal("empty page", result.Details(), err)
-	}
+	assertEmptyProviderWindow(t, f)
+	assertProviderOuterCleanupSuppressesPublication(t, f)
+}
+
+func assertProviderOuterCleanupSuppressesPublication(t *testing.T, f *providerFixture) {
+	t.Helper()
 	failure := errors.New("sensitive resource-close failure")
 	resources := &providerResources{failure: failure}
 	app := registeredProvider[snapshot.Author](t, f, "Bounds", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, resources)
 	f.record.reset()
-	result, err = typedSnapshot[snapshot.Author](t, app, f.a, paged(1, 2))
-	if !errors.Is(err, failure) || resources.closes.Load() != 1 || countCommands(f.record.snapshot(), "find") != 1 {
+	result, err := typedSnapshot[snapshot.Author](t, app, f.a, paged(1, 2))
+	switch {
+	case !errors.Is(err, failure), resources.closes.Load() != 1, countCommands(f.record.snapshot(), "find") != 1:
 		t.Fatal("required successful render then failing cleanup not exercised", err)
 	}
 	assertNoProviderPublication(t, result, err)
@@ -536,6 +607,18 @@ func TestLiveBoundsEmptyAndOuterScopeCleanupSuppressPublication(t *testing.T) {
 		t.Fatal("borrowed client was closed", err)
 	}
 }
+
+func assertEmptyProviderWindow(t *testing.T, f *providerFixture) {
+	t.Helper()
+	empty := registeredProvider[snapshot.Author](t, f, "Empty", mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, nil)
+	result, err := typedSnapshot[snapshot.Author](t, empty, f.a, paged(0, 2))
+	data, present := result.Data()
+	switch {
+	case err != nil, !result.IsSuccess(), !present, data == nil, len(data) != 0, result.Details().Paging.TotalItems != 0:
+		t.Fatal("empty page", result.Details(), err)
+	}
+}
+
 func TestLiveHTTPResponseSizeFailureClearsPaging(t *testing.T) {
 	f := liveProvider(t)
 	const collectionName = "HTTPResponseSize"
@@ -549,17 +632,7 @@ func TestLiveHTTPResponseSizeFailureClearsPaging(t *testing.T) {
 	resources := &providerResources{}
 	app := registeredProvider[snapshot.Author](t, f, collectionName, mongodb.ApplicationOwned, mongodb.RendererOptions[snapshot.Author]{RowFilter: ownerFilter}, activeFilter(), nil, resources, arc.HTTPOptions{MaxResponseBytes: maxResponseBytes})
 
-	// The provider succeeds with a nonzero authorized count and window. Only
-	// HTTP publication should fail: ordinary Author data exceeds its JSON budget.
-	result, err := typedSnapshot[snapshot.Author](t, app, f.a, paged(1, 2))
-	data, present := result.Data()
-	if err != nil || !result.IsSuccess() || !present || len(data) != 2 || data[0].ID != 3 || data[1].ID != 4 || data[0].Name != name || data[1].Name != name || result.Details().Paging != (queries.PagingInfo{Page: 1, Size: 2, TotalItems: 4}) {
-		t.Fatal("expected successful paged provider render", result.Details(), err)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil || len(encoded) <= maxResponseBytes {
-		t.Fatal("successful response must exceed HTTP publication budget", len(encoded), err)
-	}
+	assertOversizedSuccessfulProviderResponse(t, app, f.a, providerBudgetExpectation{name, maxResponseBytes})
 
 	server := httptest.NewServer(app)
 	t.Cleanup(server.Close)
@@ -585,20 +658,7 @@ func TestLiveHTTPResponseSizeFailureClearsPaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var envelope map[string]any
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		t.Fatalf("invalid fallback envelope: %v, body %s", err, body)
-	}
-	wantPaging := map[string]any{"page": float64(0), "size": float64(0), "totalItems": float64(0), "totalPages": float64(0)}
-	wantMessages := []any{"An internal error occurred while processing the request. See server logs for details."}
-	_, hasData := envelope["data"]
-	_, hasChanges := envelope["changeSet"]
-	if response.StatusCode != http.StatusInternalServerError || len(body) > maxResponseBytes || envelope["isSuccess"] != false || envelope["hasExceptions"] != true || envelope["exceptionStackTrace"] != "" || !reflect.DeepEqual(envelope["exceptionMessages"], wantMessages) || !reflect.DeepEqual(envelope["paging"], wantPaging) || hasData || hasChanges || strings.Contains(string(body), "private author name") {
-		t.Fatalf("unsafe publication fallback: status %d, body %s", response.StatusCode, body)
-	}
-	if response.Header.Get("X-Correlation-ID") != correlationID || envelope["correlationId"] != correlationID || response.Header.Get("Content-Type") != "application/json; charset=utf-8" {
-		t.Fatalf("fallback headers/correlation: %v, body %s", response.Header, body)
-	}
+	assertProviderHTTPBudgetFallback(t, response, body, providerFallbackExpectation{correlationID, maxResponseBytes})
 	assertLivePushdown(t, f.record.snapshot(), collection.Database().Name(), collectionName, 2, 2)
 	if resources.closes.Load() != 2 {
 		t.Fatal("provider scope did not finalize successfully before publication", resources.closes.Load())
@@ -608,12 +668,61 @@ func TestLiveHTTPResponseSizeFailureClearsPaging(t *testing.T) {
 	}
 }
 
+type providerBudgetExpectation struct {
+	authorName       string
+	maxResponseBytes int
+}
+
+func assertOversizedSuccessfulProviderResponse(t *testing.T, app *arc.Application, tenant tenancy.ID, want providerBudgetExpectation) {
+	t.Helper()
+	// The provider succeeds with a nonzero authorized count and window. Only
+	// HTTP publication should fail: ordinary Author data exceeds its JSON budget.
+	result, err := typedSnapshot[snapshot.Author](t, app, tenant, paged(1, 2))
+	data, present := result.Data()
+	switch {
+	case err != nil, !result.IsSuccess(), !present, len(data) != 2, data[0].ID != 3, data[1].ID != 4, data[0].Name != want.authorName, data[1].Name != want.authorName, result.Details().Paging != (queries.PagingInfo{Page: 1, Size: 2, TotalItems: 4}):
+		t.Fatal("expected successful paged provider render", result.Details(), err)
+	}
+	encoded, err := json.Marshal(result)
+	switch {
+	case err != nil, len(encoded) <= want.maxResponseBytes:
+		t.Fatal("successful response must exceed HTTP publication budget", len(encoded), err)
+	}
+}
+
+type providerFallbackExpectation struct {
+	correlationID    string
+	maxResponseBytes int
+}
+
+func assertProviderHTTPBudgetFallback(t *testing.T, response *http.Response, body []byte, want providerFallbackExpectation) {
+	t.Helper()
+	var envelope map[string]any
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("invalid fallback envelope: %v, body %s", err, body)
+	}
+	wantPaging := map[string]any{"page": float64(0), "size": float64(0), "totalItems": float64(0), "totalPages": float64(0)}
+	wantMessages := []any{"An internal error occurred while processing the request. See server logs for details."}
+	_, hasData := envelope["data"]
+	_, hasChanges := envelope["changeSet"]
+	switch {
+	case response.StatusCode != http.StatusInternalServerError, len(body) > want.maxResponseBytes, envelope["isSuccess"] != false, envelope["hasExceptions"] != true, envelope["exceptionStackTrace"] != "", !reflect.DeepEqual(envelope["exceptionMessages"], wantMessages), !reflect.DeepEqual(envelope["paging"], wantPaging), hasData, hasChanges, strings.Contains(string(body), "private author name"):
+		t.Fatalf("unsafe publication fallback: status %d, body %s", response.StatusCode, body)
+	}
+	switch {
+	case response.Header.Get("X-Correlation-ID") != want.correlationID, envelope["correlationId"] != want.correlationID, response.Header.Get("Content-Type") != "application/json; charset=utf-8":
+		t.Fatalf("fallback headers/correlation: %v, body %s", response.Header, body)
+	}
+}
+
 func assertNoProviderPublication[T any](t *testing.T, result queries.Result[[]T], err error) {
 	t.Helper()
-	if err == nil || result.IsSuccess() {
+	switch {
+	case err == nil, result.IsSuccess():
 		t.Fatal("provider failed open", result.Details(), err)
 	}
-	if _, present := result.Data(); present || result.Details().Paging != (queries.PagingInfo{}) || result.Details().ChangeSet != nil {
+	switch _, present := result.Data(); {
+	case present, result.Details().Paging != (queries.PagingInfo{}), result.Details().ChangeSet != nil:
 		t.Fatal("partial provider publication", result.Details())
 	}
 }

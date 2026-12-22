@@ -62,22 +62,40 @@ func openTestHub(t *testing.T, server *httptest.Server, headers http.Header) *hu
 		t.Fatal(response.StatusCode)
 	}
 	reader := bufio.NewReader(response.Body)
+	return &hubTestClient{client: &client, server: server, response: response, reader: reader, id: readTestHubConnectionID(t, reader)}
+}
+
+func readTestHubConnectionID(t *testing.T, reader *bufio.Reader) string {
+	t.Helper()
 	message := readSSEResult(t, reader)
 	id, ok := message["payload"].(string)
-	if !ok || id == "" || message["type"] != "Connected" || message["supportsSubscriptionRevisions"] != true || message["keepAliveIntervalMs"] != float64(30000) {
+	if !ok || id == "" {
 		t.Fatal(message)
 	}
-	return &hubTestClient{client: &client, server: server, response: response, reader: reader, id: id}
+	if message["type"] != "Connected" || message["supportsSubscriptionRevisions"] != true {
+		t.Fatal(message)
+	}
+	if message["keepAliveIntervalMs"] != float64(30000) {
+		t.Fatal(message)
+	}
+	return id
 }
-func postHub(t *testing.T, client *http.Client, server *httptest.Server, path, body string, headers http.Header, want int) {
+
+type hubTestPost struct {
+	body    string
+	headers http.Header
+	status  int
+}
+
+func postHub(t *testing.T, client *http.Client, url string, post hubTestPost) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, "POST", server.URL+sseHub+path, strings.NewReader(body))
+	r, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(post.body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Header = headers.Clone()
+	r.Header = post.headers.Clone()
 	if r.Header == nil {
 		r.Header = http.Header{}
 	}
@@ -92,29 +110,53 @@ func postHub(t *testing.T, client *http.Client, server *httptest.Server, path, b
 		}
 	}()
 	data, err := io.ReadAll(response.Body)
-	if err != nil || response.StatusCode != want || len(data) != 0 {
-		t.Fatalf("status/body = %d/%q, want %d/empty: %v", response.StatusCode, data, want, err)
+	switch {
+	case err != nil, response.StatusCode != post.status, len(data) != 0:
+		t.Fatalf("status/body = %d/%q, want %d/empty: %v", response.StatusCode, data, post.status, err)
 	}
 }
-func (c *hubTestClient) control(t *testing.T, path, queryID string, revision any, request any, headers http.Header, want int) {
+
+type hubTestControl struct {
+	queryID  string
+	revision any
+	request  any
+	headers  http.Header
+	status   int
+}
+
+func (c *hubTestClient) control(t *testing.T, path string, control hubTestControl) {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{"connectionId": c.id, "queryId": queryID, "revision": revision, "request": request})
+	body, err := json.Marshal(map[string]any{"connectionId": c.id, "queryId": control.queryID, "revision": control.revision, "request": control.request})
 	if err != nil {
 		t.Fatal(err)
 	}
-	postHub(t, c.client, c.server, path, string(body), headers, want)
+	postHub(t, c.client, c.server.URL+sseHub+path, hubTestPost{body: string(body), headers: control.headers, status: control.status})
 }
+
 func registerHubState(t *testing.T, b *arc.Builder, state observable.Source[builderModel], calls *atomic.Int32) {
 	t.Helper()
-	if err := queries.RegisterObservable[builderModel](b, "Observe", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[builderModel], error) {
-		if calls != nil {
-			calls.Add(1)
+	registerHubTestQuery(t, b, hubTestQuery{queryName: "Observe", state: state, calls: calls, option: queries.WithPath[queries.NoArguments]("/observe")})
+}
+
+type hubTestQuery struct {
+	queryName string
+	state     observable.Source[builderModel]
+	calls     *atomic.Int32
+	option    queries.Option[queries.NoArguments]
+}
+
+func registerHubTestQuery(t *testing.T, b *arc.Builder, q hubTestQuery) {
+	t.Helper()
+	if err := queries.RegisterObservable[builderModel](b, q.queryName, queries.Function(func(context.Context, queries.NoArguments) (observable.Source[builderModel], error) {
+		if q.calls != nil {
+			q.calls.Add(1)
 		}
-		return state, nil
-	}), queries.WithPath[queries.NoArguments]("/observe")); err != nil {
+		return q.state, nil
+	}), q.option); err != nil {
 		t.Fatal(err)
 	}
 }
+
 func hubQueryRequest(a *arc.Application) map[string]any {
 	return map[string]any{"queryName": a.Catalog().Queries[0].Identity(), "transferMode": "full"}
 }
@@ -134,40 +176,82 @@ func TestSSEHubConnectedControlsAndEqualRevisionUnsubscribe(t *testing.T) {
 			registerHubState(t, b, state, &calls)
 			a, server := startSSEServer(t, b, http2)
 			c := openTestHub(t, server, nil)
-			if c.response.Header.Get("Content-Length") != "" || c.response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || http2 && c.response.Header.Get("Connection") != "" {
-				t.Fatal(c.response.Header)
-			}
-			cookies := c.response.Cookies()
-			if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != sseHub || cookies[0].Secure != http2 || cookies[0].Value == c.id || cookies[0].MaxAge <= 0 {
-				t.Fatal(cookies)
-			}
-			request := hubQueryRequest(a)
-			c.control(t, "/subscribe", "q1", 1, request, nil, 200)
-			message := readSSEResult(t, c.reader)
-			if message["type"] != "QueryResult" || message["queryId"] != "q1" || message["revision"] != float64(1) || message["payload"].(map[string]any)["data"].(map[string]any)["name"] != "first" {
-				t.Fatal(message)
-			}
-			c.control(t, "/subscribe", "q1", 1, request, nil, 200)
-			c.control(t, "/unsubscribe", "q1", 1, nil, nil, 200)
-			c.control(t, "/subscribe", "q1", 1, request, nil, 200)
-			if calls.Load() != 1 {
-				t.Fatal("stale control activated", calls.Load())
-			}
-			c.control(t, "/subscribe", "q1", 2, request, nil, 200)
-			message = readSSEResult(t, c.reader)
-			if message["revision"] != float64(2) || calls.Load() != 2 {
-				t.Fatal(message, calls.Load())
-			}
-			// A separate physical connection has distinct anonymous evidence, even
-			// when first opened in parallel with an empty cookie jar.
-			other := openTestHub(t, server, nil)
-			body := `{"connectionId":"` + c.id + `","queryId":"q1","revision":2}`
-			postHub(t, other.client, server, "/unsubscribe", body, nil, 404)
-			postHub(t, server.Client(), server, "/unsubscribe", body, nil, 404)
-			c.control(t, "/unsubscribe", "q1", 2, nil, nil, 200)
+			assertAnonymousHubStream(t, c, http2)
+			assertHubRevisionControls(t, c, hubQueryRequest(a), &calls)
+			assertHubRejectsOtherConnection(t, server, c)
 		})
 	}
 }
+
+func assertAnonymousHubStream(t *testing.T, c *hubTestClient, http2 bool) {
+	t.Helper()
+	h := c.response.Header
+	if h.Get("Content-Length") != "" || h.Get("Content-Type") != "text/event-stream; charset=utf-8" {
+		t.Fatal(h)
+	}
+	if http2 && h.Get("Connection") != "" {
+		t.Fatal(h)
+	}
+	assertHubCookieSecurity(t, c, http2)
+}
+
+func assertHubCookieSecurity(t *testing.T, c *hubTestClient, http2 bool) {
+	t.Helper()
+	cookies := c.response.Cookies()
+	if len(cookies) != 1 {
+		t.Fatal(cookies)
+	}
+	cookie := cookies[0]
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatal(cookies)
+	}
+	if cookie.Path != sseHub || cookie.Secure != http2 {
+		t.Fatal(cookies)
+	}
+	if cookie.Value == c.id || cookie.MaxAge <= 0 {
+		t.Fatal(cookies)
+	}
+}
+
+func assertHubResultIdentity(t *testing.T, message map[string]any, kind, queryID string) {
+	t.Helper()
+	if message["type"] != kind || message["queryId"] != queryID {
+		t.Fatal(message)
+	}
+}
+
+func assertHubRevisionControls(t *testing.T, c *hubTestClient, request map[string]any, calls *atomic.Int32) {
+	t.Helper()
+	c.control(t, "/subscribe", hubTestControl{queryID: "q1", revision: 1, request: request, status: 200})
+	message := readSSEResult(t, c.reader)
+	assertHubResultIdentity(t, message, "QueryResult", "q1")
+	if message["revision"] != float64(1) || message["payload"].(map[string]any)["data"].(map[string]any)["name"] != "first" {
+		t.Fatal(message)
+	}
+	c.control(t, "/subscribe", hubTestControl{queryID: "q1", revision: 1, request: request, status: 200})
+	c.control(t, "/unsubscribe", hubTestControl{queryID: "q1", revision: 1, status: 200})
+	c.control(t, "/subscribe", hubTestControl{queryID: "q1", revision: 1, request: request, status: 200})
+	if calls.Load() != 1 {
+		t.Fatal("stale control activated", calls.Load())
+	}
+	c.control(t, "/subscribe", hubTestControl{queryID: "q1", revision: 2, request: request, status: 200})
+	message = readSSEResult(t, c.reader)
+	if message["revision"] != float64(2) || calls.Load() != 2 {
+		t.Fatal(message, calls.Load())
+	}
+}
+
+func assertHubRejectsOtherConnection(t *testing.T, server *httptest.Server, c *hubTestClient) {
+	t.Helper()
+	// A separate physical connection has distinct anonymous evidence, even
+	// when first opened in parallel with an empty cookie jar.
+	other := openTestHub(t, server, nil)
+	body := `{"connectionId":"` + c.id + `","queryId":"q1","revision":2}`
+	postHub(t, other.client, server.URL+sseHub+"/unsubscribe", hubTestPost{body: body, status: 404})
+	postHub(t, server.Client(), server.URL+sseHub+"/unsubscribe", hubTestPost{body: body, status: 404})
+	c.control(t, "/unsubscribe", hubTestControl{queryID: "q1", revision: 2, status: 200})
+}
+
 func TestSSEHubOwnershipIncludesVerifiedSubjectAuthStateAndTenant(t *testing.T) {
 	auth := authentication.HandlerFunc(func(_ context.Context, r *http.Request) (authentication.Result, error) {
 		if r.Header.Get("Test-User") == "" {
@@ -191,10 +275,11 @@ func TestSSEHubOwnershipIncludesVerifiedSubjectAuthStateAndTenant(t *testing.T) 
 		t.Fatal("authenticated owner needs no evidence cookie")
 	}
 	for _, h := range []http.Header{nil, {"Test-User": {"bob"}, "X-Cratis-Tenant-Id": {"tenant-a"}}, {"Test-User": {"alice"}, "X-Cratis-Tenant-Id": {"tenant-b"}}} {
-		c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), h, 404)
+		c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), headers: h, status: 404})
 	}
-	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), headers, 200)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), headers: headers, status: 200})
 }
+
 func TestSSEHubRejectsOriginsMalformedControlsAndOversizeWithoutBodies(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{HTTP: arc.HTTPOptions{MaxBodyBytes: 512}, Observable: arc.ObservableOptions{AllowedOrigins: []string{"https://allowed.example"}}})
 	if err != nil {
@@ -208,14 +293,19 @@ func TestSSEHubRejectsOriginsMalformedControlsAndOversizeWithoutBodies(t *testin
 	a, server := startSSEServer(t, b, false)
 	c := openTestHub(t, server, nil)
 	for _, origin := range []string{"null", "https://evil.example", server.URL + "/path", ""} {
-		c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), http.Header{"Origin": {origin}}, 403)
+		c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), headers: http.Header{"Origin": {origin}}, status: 403})
 	}
-	c.control(t, "/subscribe", "q", 1, hubQueryRequest(a), http.Header{"Origin": {server.URL}}, 200)
-	c.control(t, "/subscribe", "q2", 1, hubQueryRequest(a), http.Header{"Origin": {"https://allowed.example"}}, 200)
+	c.control(t, "/subscribe", hubTestControl{queryID: "q", revision: 1, request: hubQueryRequest(a), headers: http.Header{"Origin": {server.URL}}, status: 200})
+	c.control(t, "/subscribe", hubTestControl{queryID: "q2", revision: 1, request: hubQueryRequest(a), headers: http.Header{"Origin": {"https://allowed.example"}}, status: 200})
 	for _, body := range []string{`{`, `null`, `{}`, `{"connectionId":"` + c.id + `","queryId":"q","revision":1e0}`, `{"connectionId":"` + c.id + `","queryId":"q","revision":1,"Revision":null}`} {
-		postHub(t, c.client, server, "/unsubscribe", body, nil, 400)
+		postHub(t, c.client, server.URL+sseHub+"/unsubscribe", hubTestPost{body: body, status: 400})
 	}
-	postHub(t, c.client, server, "/subscribe", strings.Repeat("x", 513), nil, 413)
+	postHub(t, c.client, server.URL+sseHub+"/subscribe", hubTestPost{body: strings.Repeat("x", 513), status: 413})
+	assertHubHeadProbe(t, server)
+}
+
+func assertHubHeadProbe(t *testing.T, server *httptest.Server) {
+	t.Helper()
 	// HEAD probes never allocate a connection or ownership cookie.
 	r, err := http.NewRequestWithContext(t.Context(), "HEAD", server.URL+sseHub, nil)
 	if err != nil {
@@ -232,6 +322,7 @@ func TestSSEHubRejectsOriginsMalformedControlsAndOversizeWithoutBodies(t *testin
 		t.Fatal(response.StatusCode, response.Cookies())
 	}
 }
+
 func TestSSEHubCreationDenialIs401AndDoesNotKillOtherSubscription(t *testing.T) {
 	b, err := arc.NewBuilder(arc.Options{})
 	if err != nil {
@@ -243,12 +334,7 @@ func TestSSEHubCreationDenialIs401AndDoesNotKillOtherSubscription(t *testing.T) 
 	}
 	registerHubState(t, b, state, nil)
 	var deniedCalls atomic.Int32
-	if err := queries.RegisterObservable[builderModel](b, "Denied", queries.Function(func(context.Context, queries.NoArguments) (observable.Source[builderModel], error) {
-		deniedCalls.Add(1)
-		return state, nil
-	}), queries.WithAuthorization[queries.NoArguments](metadata.Authorization{})); err != nil {
-		t.Fatal(err)
-	}
+	registerDeniedHubState(t, b, state, &deniedCalls)
 	a, server := startSSEServer(t, b, false)
 	c := openTestHub(t, server, nil)
 	var allowed, denied string
@@ -259,19 +345,21 @@ func TestSSEHubCreationDenialIs401AndDoesNotKillOtherSubscription(t *testing.T) 
 			allowed = q.Identity()
 		}
 	}
-	c.control(t, "/subscribe", "deny", 1, map[string]any{"queryName": denied, "transferMode": "full"}, nil, 401)
+	c.control(t, "/subscribe", hubTestControl{queryID: "deny", revision: 1, request: map[string]any{"queryName": denied, "transferMode": "full"}, status: 401})
 	message := readSSEResult(t, c.reader)
-	if message["type"] != "Unauthorized" || message["queryId"] != "deny" || message["payload"] != nil || deniedCalls.Load() != 0 {
+	assertHubResultIdentity(t, message, "Unauthorized", "deny")
+	if message["payload"] != nil || deniedCalls.Load() != 0 {
 		t.Fatal(message, deniedCalls.Load())
 	}
-	c.control(t, "/subscribe", "allow", 1, map[string]any{"queryName": allowed, "transferMode": "full"}, nil, 200)
-	if message := readSSEResult(t, c.reader); message["type"] != "QueryResult" || message["queryId"] != "allow" {
-		t.Fatal(message)
-	}
-	c.control(t, "/subscribe", "unknown", 1, map[string]any{"queryName": "not.a.query", "transferMode": "full"}, nil, 200)
-	if message := readSSEResult(t, c.reader); message["type"] != "Error" || message["queryId"] != "unknown" {
-		t.Fatal(message)
-	}
+	c.control(t, "/subscribe", hubTestControl{queryID: "allow", revision: 1, request: map[string]any{"queryName": allowed, "transferMode": "full"}, status: 200})
+	assertHubResultIdentity(t, readSSEResult(t, c.reader), "QueryResult", "allow")
+	c.control(t, "/subscribe", hubTestControl{queryID: "unknown", revision: 1, request: map[string]any{"queryName": "not.a.query", "transferMode": "full"}, status: 200})
+	assertHubResultIdentity(t, readSSEResult(t, c.reader), "Error", "unknown")
+}
+
+func registerDeniedHubState(t *testing.T, b *arc.Builder, state observable.Source[builderModel], deniedCalls *atomic.Int32) {
+	t.Helper()
+	registerHubTestQuery(t, b, hubTestQuery{queryName: "Denied", state: state, calls: deniedCalls, option: queries.WithAuthorization[queries.NoArguments](metadata.Authorization{})})
 }
 
 func TestSSEHubRespondsNoStorePrivate(t *testing.T) {

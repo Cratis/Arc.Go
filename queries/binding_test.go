@@ -47,6 +47,11 @@ type boolArguments struct {
 	Flag bool `json:"flag"`
 }
 
+type booleanBindingCase struct {
+	text         string
+	valid, value bool
+}
+
 func TestBooleanBindingAcceptsOnlyTrimmedTrueFalseAcrossReaders(t *testing.T) {
 	var registry queries.Registry
 	var captured boolArguments
@@ -57,40 +62,68 @@ func TestBooleanBindingAcceptsOnlyTrimmedTrueFalseAcrossReaders(t *testing.T) {
 		return Item{}, nil
 	})))
 	p := build(t, &registry, queries.PipelineOptions{})
-	for _, tc := range []struct {
-		text         string
-		valid, value bool
-	}{
+	for _, tc := range []booleanBindingCase{
 		{"true", true, true}, {" TrUe ", true, true},
 		{"false", true, false}, {" FALSE ", true, false},
 		{"1", false, false}, {"0", false, false}, {"t", false, false}, {"F", false, false},
 	} {
 		for _, reader := range []string{"direct", "GET", "QUERY"} {
-			var request queries.Request
-			var err error
-			switch reader {
-			case "GET":
-				request, err = queries.ReadGET(url.Values{"flag": {tc.text}})
-			case "QUERY":
-				body, marshalErr := json.Marshal(map[string]any{"arguments": map[string]any{"flag": tc.text}})
-				mustRegister(t, marshalErr)
-				request, err = queries.ReadQUERY(body)
-			default:
-				arguments, argumentsErr := queries.NewArguments(map[string]any{"flag": tc.text})
-				mustRegister(t, argumentsErr)
-				request = queries.NewRequest(arguments, queries.Parameters{})
-			}
-			mustRegister(t, err)
+			request := readBooleanBinding(t, reader, tc.text)
 			before := calls
 			result, err := p.Perform(t.Context(), "Item.Boolean", request)
-			if tc.valid {
-				if err != nil || !result.IsSuccess() || calls != before+1 || captured.Flag != tc.value {
-					t.Fatal(reader, tc.text, result.Details(), err, captured)
-				}
-			} else if err == nil || result.IsValid() || calls != before || result.Details().ValidationResults[0].Reason != validation.MalformedRequest {
-				t.Fatal(reader, "accepted invalid boolean", tc.text, result.Details(), err)
-			}
+			assertBooleanBinding(t, result, err, booleanBindingObservation{reader: reader, test: tc, calls: calls - before, captured: captured})
 		}
+	}
+}
+
+func readBooleanBinding(t *testing.T, reader, text string) queries.Request {
+	t.Helper()
+	var request queries.Request
+	var err error
+	switch reader {
+	case "GET":
+		request, err = queries.ReadGET(url.Values{"flag": {text}})
+	case "QUERY":
+		body, marshalErr := json.Marshal(map[string]any{"arguments": map[string]any{"flag": text}})
+		mustRegister(t, marshalErr)
+		request, err = queries.ReadQUERY(body)
+	default:
+		arguments, argumentsErr := queries.NewArguments(map[string]any{"flag": text})
+		mustRegister(t, argumentsErr)
+		request = queries.NewRequest(arguments, queries.Parameters{})
+	}
+	mustRegister(t, err)
+	return request
+}
+
+type booleanBindingObservation struct {
+	reader   string
+	test     booleanBindingCase
+	calls    int
+	captured boolArguments
+}
+
+func assertBooleanBinding(t *testing.T, result queries.Result[any], err error, got booleanBindingObservation) {
+	t.Helper()
+	if got.test.valid {
+		assertValidBooleanBinding(t, result, err, got)
+		return
+	}
+	if err == nil || result.IsValid() {
+		t.Fatal(got.reader, "accepted invalid boolean", got.test.text, result.Details(), err)
+	}
+	if got.calls != 0 || result.Details().ValidationResults[0].Reason != validation.MalformedRequest {
+		t.Fatal(got.reader, "accepted invalid boolean", got.test.text, result.Details(), err)
+	}
+}
+
+func assertValidBooleanBinding(t *testing.T, result queries.Result[any], err error, got booleanBindingObservation) {
+	t.Helper()
+	if err != nil || !result.IsSuccess() {
+		t.Fatal(got.reader, got.test.text, result.Details(), err, got.captured)
+	}
+	if got.calls != 1 || got.captured.Flag != got.test.value {
+		t.Fatal(got.reader, got.test.text, result.Details(), err, got.captured)
 	}
 }
 
@@ -98,24 +131,40 @@ func TestDirectEmptyScalarInputUsesDefaultAndRequirednessRules(t *testing.T) {
 	var capture bindingCapture
 	p := bindingPipeline(t, &capture)
 	for _, empty := range []any{nil, ""} {
-		arguments, err := queries.NewArguments(map[string]any{"required": 0, "limit": empty, "name": "", "maybe": ""})
-		mustRegister(t, err)
-		result, err := p.Perform(t.Context(), "Item.Bind", queries.NewRequest(arguments, queries.Parameters{}))
-		mustRegister(t, err)
-		if !result.IsSuccess() || capture.Last.Limit != 10 || capture.Last.Name != "" || !capture.Last.Maybe.IsPresent() {
-			t.Fatal("direct empty numeric input did not use default", result.Details(), capture.Last)
-		}
-		before := capture.Calls
-		arguments, err = queries.NewArguments(map[string]any{"required": empty})
-		mustRegister(t, err)
-		result, err = p.Perform(t.Context(), "Item.Bind", queries.NewRequest(arguments, queries.Parameters{}))
-		var argumentError *queries.ArgumentError
-		if !errors.As(err, &argumentError) || !argumentError.Missing || result.IsValid() || capture.Calls != before {
-			t.Fatal("direct empty required input was not classified missing", result.Details(), err)
-		}
-		if findings := result.Details().ValidationResults; len(findings) != 1 || findings[0].Reason != validation.Rule {
-			t.Fatal(findings)
-		}
+		assertDirectEmptyOptionalBinding(t, p, &capture, empty)
+		assertDirectRequiredBindingMissing(t, p, &capture, empty)
+	}
+}
+
+func assertDirectEmptyOptionalBinding(t *testing.T, p queries.Pipeline, capture *bindingCapture, empty any) {
+	t.Helper()
+	arguments, err := queries.NewArguments(map[string]any{"required": 0, "limit": empty, "name": "", "maybe": ""})
+	mustRegister(t, err)
+	result, err := p.Perform(t.Context(), "Item.Bind", queries.NewRequest(arguments, queries.Parameters{}))
+	mustRegister(t, err)
+	if !result.IsSuccess() || capture.Last.Limit != 10 {
+		t.Fatal("direct empty numeric input did not use default", result.Details(), capture.Last)
+	}
+	if capture.Last.Name != "" || !capture.Last.Maybe.IsPresent() {
+		t.Fatal("direct empty numeric input did not use default", result.Details(), capture.Last)
+	}
+}
+
+func assertDirectRequiredBindingMissing(t *testing.T, p queries.Pipeline, capture *bindingCapture, empty any) {
+	t.Helper()
+	before := capture.Calls
+	arguments, err := queries.NewArguments(map[string]any{"required": empty})
+	mustRegister(t, err)
+	result, err := p.Perform(t.Context(), "Item.Bind", queries.NewRequest(arguments, queries.Parameters{}))
+	var argumentError *queries.ArgumentError
+	if !errors.As(err, &argumentError) || !argumentError.Missing {
+		t.Fatal("direct empty required input was not classified missing", result.Details(), err)
+	}
+	if result.IsValid() || capture.Calls != before {
+		t.Fatal("direct empty required input was not classified missing", result.Details(), err)
+	}
+	if findings := result.Details().ValidationResults; len(findings) != 1 || findings[0].Reason != validation.Rule {
+		t.Fatal(findings)
 	}
 }
 
@@ -146,51 +195,74 @@ func TestBindingPresenceDefaultsZeroAndAtomicFailure(t *testing.T) {
 				t.Fatalf("calls = %d", capture.Calls-before)
 			}
 			if tc.reason == "" {
-				if err != nil || !result.IsSuccess() || capture.Last.Limit != 10 {
-					t.Fatalf("%+v %v %+v", result.Details(), err, capture.Last)
-				}
-			} else {
-				findings := result.Details().ValidationResults
-				if len(findings) != 1 || findings[0].Reason != tc.reason || findings[0].Members[0] != "required" {
-					t.Fatalf("findings = %+v", findings)
-				}
-				if _, ok := result.Data(); ok {
-					t.Fatal("failed data published")
-				}
+				assertBindingSuccess(t, result, err, capture.Last)
+				return
 			}
+			assertBindingFailure(t, result, tc.reason)
 		})
 	}
 }
+
+func assertBindingSuccess(t *testing.T, result queries.Result[any], err error, bound bindArgs) {
+	t.Helper()
+	switch {
+	case err != nil, !result.IsSuccess(), bound.Limit != 10:
+		t.Fatalf("%+v %v %+v", result.Details(), err, bound)
+	}
+}
+
+func assertBindingFailure(t *testing.T, result queries.Result[any], reason validation.Reason) {
+	t.Helper()
+	findings := result.Details().ValidationResults
+	if len(findings) != 1 || findings[0].Reason != reason {
+		t.Fatalf("findings = %+v", findings)
+	}
+	if findings[0].Members[0] != "required" {
+		t.Fatalf("findings = %+v", findings)
+	}
+	if _, ok := result.Data(); ok {
+		t.Fatal("failed data published")
+	}
+}
+
 func TestBindingTransportRawNullEmptyAndTypedDistinctions(t *testing.T) {
 	var capture bindingCapture
 	p := bindingPipeline(t, &capture)
 	for _, node := range []string{`null`, `""`, `"supplied"`} {
-		request, err := queries.ReadQUERY([]byte(`{"arguments":{"required":1,"maybe":` + node + `}}`))
-		mustRegister(t, err)
-		raw, present := request.Arguments().Get("MAYBE")
-		if !present || string(raw.(json.RawMessage)) != node {
-			t.Fatalf("raw = %v, %v", raw, present)
-		}
-		result, err := p.Perform(context.Background(), "Item.Bind", request)
-		if err != nil || !result.IsSuccess() {
-			t.Fatalf("%+v %v", result.Details(), err)
-		}
-		if !capture.Last.Maybe.IsPresent() || capture.Last.Maybe.IsNull() != (node == "null") {
-			t.Fatal("Optional presence lost")
-		}
+		assertRawOptionalBinding(t, p, &capture, node)
 	}
 	typed := bindArgs{Limit: 0, Maybe: serialization.Some("")}
 	result, err := p.Perform(context.Background(), "Item.Bind", queries.RequestFor(typed, queries.Parameters{}))
-	if err != nil || !result.IsSuccess() || capture.Last.Limit != 0 {
+	switch {
+	case err != nil, !result.IsSuccess(), capture.Last.Limit != 0:
 		t.Fatal("typed request applied transport defaults", err)
 	}
 	raw, err := queries.NewArguments(map[string]any{"required": "", "limit": 0})
 	mustRegister(t, err)
 	result, err = p.Perform(context.Background(), "Item.Bind", queries.NewRequest(raw, queries.Parameters{}))
-	if err == nil || result.IsValid() || result.Details().ValidationResults[0].Reason != validation.Rule {
+	switch {
+	case err == nil, result.IsValid(), result.Details().ValidationResults[0].Reason != validation.Rule:
 		t.Fatal("direct empty required int was not classified missing")
 	}
 }
+
+func assertRawOptionalBinding(t *testing.T, p queries.Pipeline, capture *bindingCapture, node string) {
+	t.Helper()
+	request, err := queries.ReadQUERY([]byte(`{"arguments":{"required":1,"maybe":` + node + `}}`))
+	mustRegister(t, err)
+	raw, present := request.Arguments().Get("MAYBE")
+	if !present || string(raw.(json.RawMessage)) != node {
+		t.Fatalf("raw = %v, %v", raw, present)
+	}
+	result, err := p.Perform(context.Background(), "Item.Bind", request)
+	if err != nil || !result.IsSuccess() {
+		t.Fatalf("%+v %v", result.Details(), err)
+	}
+	if !capture.Last.Maybe.IsPresent() || capture.Last.Maybe.IsNull() != (node == "null") {
+		t.Fatal("Optional presence lost")
+	}
+}
+
 func TestBindingCSVVersusJSONArraysAndPrecision(t *testing.T) {
 	var capture bindingCapture
 	p := bindingPipeline(t, &capture)
@@ -203,10 +275,16 @@ func TestBindingCSVVersusJSONArraysAndPrecision(t *testing.T) {
 	if !reflect.DeepEqual(capture.Last.Numbers, []int64{1, 2, 9007199254740993}) || capture.Last.ID == nil {
 		t.Fatalf("arguments = %+v", capture.Last)
 	}
-	request, err = queries.ReadQUERY([]byte(`{"arguments":{"required":1,"numbers":[9223372036854775807,"-2"]}}`))
+	assertJSONNumberBinding(t, p, &capture)
+}
+
+func assertJSONNumberBinding(t *testing.T, p queries.Pipeline, capture *bindingCapture) {
+	t.Helper()
+	request, err := queries.ReadQUERY([]byte(`{"arguments":{"required":1,"numbers":[9223372036854775807,"-2"]}}`))
 	mustRegister(t, err)
-	result, err = p.Perform(context.Background(), "Item.Bind", request)
-	if err != nil || !result.IsSuccess() || !reflect.DeepEqual(capture.Last.Numbers, []int64{math.MaxInt64, -2}) {
+	result, err := p.Perform(context.Background(), "Item.Bind", request)
+	switch {
+	case err != nil, !result.IsSuccess(), !reflect.DeepEqual(capture.Last.Numbers, []int64{math.MaxInt64, -2}):
 		t.Fatalf("arguments = %+v, %v", capture.Last, err)
 	}
 	request, err = queries.ReadQUERY([]byte(`{"arguments":{"required":1,"numbers":[[1]]}}`))
@@ -237,7 +315,10 @@ func TestExplicitCodecsReplaceFieldsAndJSONNodeEscapeHatch(t *testing.T) {
 	request, err := queries.ReadQUERY([]byte(`{"arguments":{"token":"a","nodes":[{},[],null]}}`))
 	mustRegister(t, err)
 	result, err := p.Perform(context.Background(), "Item.Custom", request)
-	if err != nil || !result.IsSuccess() || captured.Token != "decoded:a" || len(captured.Nodes) != 3 {
+	if err != nil || !result.IsSuccess() {
+		t.Fatalf("%+v, %+v, %v", captured, result.Details(), err)
+	}
+	if captured.Token != "decoded:a" || len(captured.Nodes) != 3 {
 		t.Fatalf("%+v, %+v, %v", captured, result.Details(), err)
 	}
 }
@@ -273,6 +354,7 @@ func TestInvalidArgumentModelsFailBeforeActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestArgumentsCopyMembershipAndRawBytes(t *testing.T) {
 	bytes := json.RawMessage(`"original"`)
 	input := map[string]any{"value": bytes}
@@ -299,6 +381,7 @@ func (v *privateConcept) UnmarshalText(b []byte) error {
 	}
 	return err
 }
+
 func (v privateConcept) MarshalJSON() ([]byte, error) { return json.Marshal(v.value) }
 func (v *privateConcept) UnmarshalJSON(b []byte) error {
 	var n int
@@ -324,6 +407,23 @@ func TestPrivateConceptArgumentUsesTextCodecAndGraphValidator(t *testing.T) {
 		}
 		return Item{}, nil
 	}), public[conceptArgs]()))
+	p := build(t, &r, privateConceptBindingOptions(t))
+	for _, value := range []string{"42", "1"} {
+		request, err := queries.ReadGET(url.Values{"code": {value}})
+		mustRegister(t, err)
+		result, err := p.Perform(context.Background(), "Item.Concept", request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPrivateConceptBinding(t, result, value)
+	}
+	if calls != 1 {
+		t.Fatal("failed concept reached performer")
+	}
+}
+
+func privateConceptBindingOptions(t *testing.T) queries.PipelineOptions {
+	t.Helper()
 	var validators validation.Registry
 	mustRegister(t, validation.RegisterConcept(&validators, validation.ValidatorFunc[privateConcept](func(_ context.Context, v privateConcept) ([]validation.Result, error) {
 		if v.value == 42 {
@@ -333,26 +433,21 @@ func TestPrivateConceptArgumentUsesTextCodecAndGraphValidator(t *testing.T) {
 	})))
 	graph, err := validators.Build()
 	mustRegister(t, err)
-	p := build(t, &r, queries.PipelineOptions{Validation: graph})
-	for _, value := range []string{"42", "1"} {
-		request, err := queries.ReadGET(url.Values{"code": {value}})
-		mustRegister(t, err)
-		result, err := p.Perform(context.Background(), "Item.Concept", request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if value == "42" && !result.IsSuccess() {
+	return queries.PipelineOptions{Validation: graph}
+}
+
+func assertPrivateConceptBinding(t *testing.T, result queries.Result[any], value string) {
+	t.Helper()
+	switch value {
+	case "42":
+		if !result.IsSuccess() {
 			t.Fatalf("%+v", result.Details())
 		}
-		if value == "1" {
-			findings := result.Details().ValidationResults
-			if len(findings) != 1 || !reflect.DeepEqual(findings[0].Members, []string{"code"}) {
-				t.Fatalf("findings = %+v", findings)
-			}
+	case "1":
+		findings := result.Details().ValidationResults
+		if len(findings) != 1 || !reflect.DeepEqual(findings[0].Members, []string{"code"}) {
+			t.Fatalf("findings = %+v", findings)
 		}
-	}
-	if calls != 1 {
-		t.Fatal("failed concept reached performer")
 	}
 }
 

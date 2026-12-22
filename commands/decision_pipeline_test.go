@@ -104,7 +104,8 @@ func TestProtectedDecisionProfileIsAdmittedAtRegistration(t *testing.T) {
 			var r commands.Registry
 			err := commands.Register(&r, options...)
 			var registration *commands.RegistrationError
-			if !errors.Is(err, commands.ErrDecisionProfile) || !errors.Is(err, commands.ErrInvalidRegistration) || !errors.As(err, &registration) {
+			switch {
+			case !errors.Is(err, commands.ErrDecisionProfile), !errors.Is(err, commands.ErrInvalidRegistration), !errors.As(err, &registration):
 				t.Fatalf("Register = %v", err)
 			}
 			if r.ContainsCommandType(reflect.TypeFor[ReserveSeat]()) {
@@ -137,48 +138,53 @@ func TestProtectedDecisionProfileIsAdmittedAtRegistration(t *testing.T) {
 }
 
 func TestProtectedDecisionBuildRequiresCertifiedProviderAndOwner(t *testing.T) {
-	for _, name := range []string{"no-provider", "no-owner", "unprotected", "unmarked"} {
-		t.Run(name, func(t *testing.T) {
+	for _, scenario := range []struct {
+		label                      string
+		profile                    commands.Option[ReserveSeat]
+		provider, owner, protected bool
+	}{
+		{"no-provider", commands.WithProtectedDecisions[ReserveSeat](), false, true, true},
+		{"no-owner", commands.WithProtectedDecisions[ReserveSeat](), true, false, true},
+		{"unprotected", commands.WithUnprotectedDecisions[ReserveSeat](), false, false, false},
+		{"unmarked", nil, false, false, false},
+	} {
+		t.Run(scenario.label, func(t *testing.T) {
 			var r commands.Registry
-			profile := commands.WithProtectedDecisions[ReserveSeat]()
-			switch name {
-			case "unprotected":
-				profile = commands.WithUnprotectedDecisions[ReserveSeat]()
-			case "unmarked":
-				profile = commands.WithoutModelValidation[ReserveSeat]()
+			options := []commands.Option[ReserveSeat]{commands.Void(func(ReserveSeat, context.Context) error { return nil })}
+			if scenario.profile != nil {
+				options = append(options, scenario.profile)
 			}
-			options := []commands.Option[ReserveSeat]{commands.Void(func(ReserveSeat, context.Context) error { return nil }), profile}
-			if name != "unmarked" {
-				options = append(options, commands.WithoutModelValidation[ReserveSeat]())
-			}
+			options = append(options, commands.WithoutModelValidation[ReserveSeat]())
 			must(t, commands.Register(&r, options...))
-			if name != "no-provider" && name != "unprotected" && name != "unmarked" {
+			if scenario.provider {
 				must(t, r.AddDecisionProvider(commands.NewDecisionProvider()))
 			}
-			if name == "no-provider" {
+			if scenario.owner {
 				addOwner(t, &r)
 			}
 			_, err := r.Build(commands.PipelineOptions{})
-			switch name {
-			case "unprotected", "unmarked":
-				if err != nil {
-					t.Fatalf("advisory profile needs no provider: %v", err)
-				}
-			default:
-				if !errors.Is(err, commands.ErrDecisionProfile) {
-					t.Fatalf("Build = %v", err)
-				}
-				// A failed Build leaves the registry editable; completing the
-				// composition admits the profile.
-				if name == "no-provider" {
-					must(t, r.AddDecisionProvider(commands.NewDecisionProvider()))
-				} else {
-					addOwner(t, &r)
-				}
-				build(t, &r, commands.PipelineOptions{})
+			if scenario.protected {
+				assertDecisionBuildCanBeCompleted(t, &r, err, scenario.provider)
+			} else if err != nil {
+				t.Fatalf("advisory profile needs no provider: %v", err)
 			}
 		})
 	}
+}
+
+func assertDecisionBuildCanBeCompleted(t *testing.T, r *commands.Registry, err error, hasProvider bool) {
+	t.Helper()
+	if !errors.Is(err, commands.ErrDecisionProfile) {
+		t.Fatalf("Build = %v", err)
+	}
+	// A failed Build leaves the registry editable; completing the
+	// composition admits the profile.
+	if hasProvider {
+		addOwner(t, r)
+	} else {
+		must(t, r.AddDecisionProvider(commands.NewDecisionProvider()))
+	}
+	build(t, r, commands.PipelineOptions{})
 }
 
 func TestAddDecisionProviderRefusesNilZeroDuplicateAndFrozen(t *testing.T) {
@@ -221,12 +227,14 @@ func TestProtectedDecisionReadIsEnrolledAndVerifiedBeforeHandle(t *testing.T) {
 		return first, nil
 	}, commands.WithProtectedDecisions[ReserveSeat]())
 	result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
-	if err != nil || !result.IsSuccess() || handled.Load() != 1 {
+	switch {
+	case err != nil, !result.IsSuccess(), handled.Load() != 1:
 		t.Fatalf("Execute = %v, %v, handled %d", result, err, handled.Load())
 	}
 	// One fold, enrollment on each issue, and a provider check at each issue plus
 	// the pre-Handle verification of the provided read.
-	if source.acquired.Load() != 1 || source.enrolled.Load() != 2 || source.checked.Load() != 4 {
+	switch {
+	case source.acquired.Load() != 1, source.enrolled.Load() != 2, source.checked.Load() != 4:
 		t.Fatalf("acquired=%d enrolled=%d checked=%d", source.acquired.Load(), source.enrolled.Load(), source.checked.Load())
 	}
 }
@@ -234,57 +242,82 @@ func TestProtectedDecisionReadIsEnrolledAndVerifiedBeforeHandle(t *testing.T) {
 func TestProvidedDecisionReadsAreRefusedBeforeHandle(t *testing.T) {
 	for _, name := range []string{"foreign", "nil", "nil-interface-evidence", "zero", "empty-evidence", "expired", "uncertified-provider", "unmarked-foreign"} {
 		t.Run(name, func(t *testing.T) {
-			provider, source := commands.NewDecisionProvider(), &seatSource{}
-			var handled atomic.Int32
-			var retained *commands.DecisionRead
-			var calls atomic.Int32
-			profile := commands.WithProtectedDecisions[ReserveSeat]()
-			if name == "unmarked-foreign" {
-				profile = commands.WithName[ReserveSeat]("ReserveSeat")
-			}
-			p := seatPipeline(t, provider, &handled, func(ctx context.Context, inv *commands.Invocation, c ReserveSeat) (commands.DecisionEvidence, error) {
-				if calls.Add(1) == 1 && name != "unmarked-foreign" {
-					// The first, successful execution issues a read that later
-					// executions retain.
-					read, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
-					retained = read
-					return read, err
-				}
-				switch name {
-				case "nil":
-					return (*commands.DecisionRead)(nil), nil
-				case "nil-interface-evidence":
-					return nil, nil // Provided[DecisionEvidence](nil) in seatPipeline
-				case "zero":
-					return &commands.DecisionRead{}, nil
-				case "empty-evidence":
-					return emptyEvidence{}, nil
-				case "expired":
-					read, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
-					source.stale.Store(true) // the provider no longer accepts it
-					return read, err
-				case "uncertified-provider":
-					return commands.ReadDecision(ctx, inv, seatTarget(commands.NewDecisionProvider(), c.Seat), source)
-				}
-				return retained, nil
-			}, profile)
-			if name != "unmarked-foreign" {
-				if result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"}); err != nil || !result.IsSuccess() {
-					t.Fatalf("first execution = %v, %v", result, err)
-				}
-			} else {
-				retained = issuedElsewhere(t)
-			}
-			before := handled.Load()
-			result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
-			if result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) {
-				t.Fatalf("refused read = %v, %v", result, err)
-			}
-			if handled.Load() != before {
-				t.Fatal("Handle ran with a refused decision read")
-			}
+			assertProvidedDecisionReadRefused(t, name)
 		})
 	}
+}
+
+func assertProvidedDecisionReadRefused(t *testing.T, name string) {
+	t.Helper()
+	provider, source := commands.NewDecisionProvider(), &seatSource{}
+	var handled atomic.Int32
+	evidence := refusedDecisionEvidence{name: name, provider: provider, source: source}
+	p := seatPipeline(t, provider, &handled, evidence.provide, evidence.profile())
+	evidence.prime(t, p)
+	before := handled.Load()
+	result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
+	if result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) {
+		t.Fatalf("refused read = %v, %v", result, err)
+	}
+	if handled.Load() != before {
+		t.Fatal("Handle ran with a refused decision read")
+	}
+}
+
+type refusedDecisionEvidence struct {
+	name     string
+	provider *commands.DecisionProvider
+	source   *seatSource
+	retained *commands.DecisionRead
+	calls    atomic.Int32
+}
+
+func (e *refusedDecisionEvidence) profile() commands.Option[ReserveSeat] {
+	if e.name == "unmarked-foreign" {
+		return commands.WithName[ReserveSeat]("ReserveSeat")
+	}
+	return commands.WithProtectedDecisions[ReserveSeat]()
+}
+
+func (e *refusedDecisionEvidence) prime(t *testing.T, p commands.Pipeline) {
+	t.Helper()
+	if e.name == "unmarked-foreign" {
+		e.retained = issuedElsewhere(t)
+		return
+	}
+	if result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"}); err != nil || !result.IsSuccess() {
+		t.Fatalf("first execution = %v, %v", result, err)
+	}
+}
+
+func (e *refusedDecisionEvidence) provide(ctx context.Context, inv *commands.Invocation, c ReserveSeat) (commands.DecisionEvidence, error) {
+	if e.calls.Add(1) == 1 && e.name != "unmarked-foreign" {
+		// The first, successful execution issues a read that later executions retain.
+		read, err := commands.ReadDecision(ctx, inv, seatTarget(e.provider, c.Seat), e.source)
+		e.retained = read
+		return read, err
+	}
+	return e.refusedRead(ctx, inv, c.Seat)
+}
+
+func (e *refusedDecisionEvidence) refusedRead(ctx context.Context, inv *commands.Invocation, seat string) (commands.DecisionEvidence, error) {
+	switch e.name {
+	case "nil":
+		return (*commands.DecisionRead)(nil), nil
+	case "nil-interface-evidence":
+		return nil, nil // Provided[DecisionEvidence](nil) in seatPipeline
+	case "zero":
+		return &commands.DecisionRead{}, nil
+	case "empty-evidence":
+		return emptyEvidence{}, nil
+	case "expired":
+		read, err := commands.ReadDecision(ctx, inv, seatTarget(e.provider, seat), e.source)
+		e.source.stale.Store(true) // the provider no longer accepts it
+		return read, err
+	case "uncertified-provider":
+		return commands.ReadDecision(ctx, inv, seatTarget(commands.NewDecisionProvider(), seat), e.source)
+	}
+	return e.retained, nil
 }
 
 // issuedElsewhere returns a genuine read issued by another protected pipeline.
@@ -298,7 +331,8 @@ func issuedElsewhere(t *testing.T) *commands.DecisionRead {
 		read, err = commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
 		return read, err
 	}, commands.WithProtectedDecisions[ReserveSeat]())
-	if result, err := p.Execute(t.Context(), ReserveSeat{Seat: "B2"}); err != nil || !result.IsSuccess() || read == nil {
+	switch result, err := p.Execute(t.Context(), ReserveSeat{Seat: "B2"}); {
+	case err != nil, !result.IsSuccess(), read == nil:
 		t.Fatalf("issuing execution = %v, %v", result, err)
 	}
 	return read
@@ -317,12 +351,14 @@ func TestUnmarkedAndUnprotectedCommandsCannotReadDecisions(t *testing.T) {
 				t.Errorf("profile = %v, %v; want %v", got, err, want)
 			}
 			read, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
-			if read != nil || !errors.Is(err, commands.ErrDecisionRead) || !errors.Is(err, commands.ErrDecisionProfile) {
+			switch {
+			case read != nil, !errors.Is(err, commands.ErrDecisionRead), !errors.Is(err, commands.ErrDecisionProfile):
 				t.Errorf("read = %v, %v", read, err)
 			}
 			return nil, nil
 		}, profile)
-		if result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"}); err != nil || !result.IsSuccess() || handled.Load() != 1 {
+		switch result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"}); {
+		case err != nil, !result.IsSuccess(), handled.Load() != 1:
 			t.Fatalf("advisory command = %v, %v", result, err)
 		}
 		if source.acquired.Load() != 0 {
@@ -339,7 +375,8 @@ func TestDecisionRefusalCannotBeAllowedBySeverity(t *testing.T) {
 	}, commands.WithProtectedDecisions[ReserveSeat]())
 	allowed := validation.Error
 	result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"}, commands.ExecuteOptions{AllowedSeverity: &allowed})
-	if result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) || handled.Load() != 0 {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, commands.ErrDecisionRead), handled.Load() != 0:
 		t.Fatalf("allowed severity admitted a refused read: %v, %v", result, err)
 	}
 }
@@ -364,10 +401,15 @@ func TestUnprotectedCommandMayReturnReadlessEvidenceButNotReads(t *testing.T) {
 					return tc.evidence(), nil
 				}, profile)
 				result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
-				if tc.want && (err != nil || !result.IsSuccess() || handled.Load() != 1) {
-					t.Fatalf("advisory evidence = %v, %v, handled %d", result, err, handled.Load())
+				if tc.want {
+					switch {
+					case err != nil, !result.IsSuccess(), handled.Load() != 1:
+						t.Fatalf("advisory evidence = %v, %v, handled %d", result, err, handled.Load())
+					}
+					return
 				}
-				if !tc.want && (result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) || handled.Load() != 0) {
+				switch {
+				case result.IsSuccess(), !errors.Is(err, commands.ErrDecisionRead), handled.Load() != 0:
 					t.Fatalf("refused evidence = %v, %v, handled %d", result, err, handled.Load())
 				}
 			})
@@ -395,7 +437,8 @@ func testNilPreparationPayload[P any](t *testing.T) {
 	must(t, r.AddDecisionProvider(commands.NewDecisionProvider()))
 	addOwner(t, &r)
 	result, err := build(t, &r, commands.PipelineOptions{}).Execute(t.Context(), ReserveSeat{Seat: "A1"})
-	if err != nil || !result.IsSuccess() || !handled {
+	switch {
+	case err != nil, !result.IsSuccess(), !handled:
 		t.Fatalf("nil %T payload = %v, %v, handled %v", payload, result, err, handled)
 	}
 }
@@ -403,33 +446,40 @@ func testNilPreparationPayload[P any](t *testing.T) {
 func TestCachedOverwrittenDecisionReadIsRefusedBeforeHandle(t *testing.T) {
 	for _, name := range []string{"foreign", "zero"} {
 		t.Run(name, func(t *testing.T) {
-			provider, source := commands.NewDecisionProvider(), &seatSource{}
-			foreign := issuedElsewhere(t)
-			var handled atomic.Int32
-			p := seatPipeline(t, provider, &handled, func(ctx context.Context, inv *commands.Invocation, c ReserveSeat) (commands.DecisionEvidence, error) {
-				current, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
-				if err != nil {
-					return nil, err
-				}
-				if name == "foreign" {
-					*current = *foreign
-				} else {
-					*current = commands.DecisionRead{}
-				}
-				read, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
-				if read != nil || !errors.Is(err, commands.ErrDecisionRead) {
-					t.Fatalf("cached overwritten read = %v, %v", read, err)
-				}
-				return read, err
-			}, commands.WithProtectedDecisions[ReserveSeat]())
-			result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
-			if result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) || handled.Load() != 0 {
-				t.Fatalf("overwritten reread = %v, %v, handled %d", result, err, handled.Load())
-			}
-			if source.acquired.Load() != 1 || source.enrolled.Load() != 1 {
-				t.Fatalf("overwritten reread acquired=%d enrolled=%d", source.acquired.Load(), source.enrolled.Load())
-			}
+			assertCachedOverwrittenDecisionReadRefused(t, name)
 		})
+	}
+}
+
+func assertCachedOverwrittenDecisionReadRefused(t *testing.T, name string) {
+	t.Helper()
+	provider, source := commands.NewDecisionProvider(), &seatSource{}
+	foreign := issuedElsewhere(t)
+	var handled atomic.Int32
+	p := seatPipeline(t, provider, &handled, func(ctx context.Context, inv *commands.Invocation, c ReserveSeat) (commands.DecisionEvidence, error) {
+		current, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
+		if err != nil {
+			return nil, err
+		}
+		if name == "foreign" {
+			*current = *foreign
+		} else {
+			*current = commands.DecisionRead{}
+		}
+		read, err := commands.ReadDecision(ctx, inv, seatTarget(provider, c.Seat), source)
+		if read != nil || !errors.Is(err, commands.ErrDecisionRead) {
+			t.Fatalf("cached overwritten read = %v, %v", read, err)
+		}
+		return read, err
+	}, commands.WithProtectedDecisions[ReserveSeat]())
+	result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
+	switch {
+	case result.IsSuccess(), !errors.Is(err, commands.ErrDecisionRead), handled.Load() != 0:
+		t.Fatalf("overwritten reread = %v, %v, handled %d", result, err, handled.Load())
+	}
+	switch {
+	case source.acquired.Load() != 1, source.enrolled.Load() != 1:
+		t.Fatalf("overwritten reread acquired=%d enrolled=%d", source.acquired.Load(), source.enrolled.Load())
 	}
 }
 
@@ -446,7 +496,8 @@ func TestOverwrittenDecisionReadIsRefusedBeforeHandle(t *testing.T) {
 		return current, nil
 	}, commands.WithProtectedDecisions[ReserveSeat]())
 	result, err := p.Execute(t.Context(), ReserveSeat{Seat: "A1"})
-	if result.IsSuccess() || !errors.Is(err, commands.ErrDecisionRead) || handled.Load() != 0 {
+	switch {
+	case result.IsSuccess(), !errors.Is(err, commands.ErrDecisionRead), handled.Load() != 0:
 		t.Fatalf("overwritten read = %v, %v, handled %d", result, err, handled.Load())
 	}
 }

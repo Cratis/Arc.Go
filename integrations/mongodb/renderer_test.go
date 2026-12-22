@@ -150,8 +150,18 @@ func noPublication(t *testing.T, result queries.Result[[]author], err error) {
 	if err == nil && result.IsSuccess() {
 		t.Fatal("expected failure")
 	}
-	if data, present := result.Data(); present || data != nil || result.Details().Paging.TotalItems != 0 {
+	switch data, present := result.Data(); {
+	case present, data != nil, result.Details().Paging.TotalItems != 0:
 		t.Fatalf("partial publication: %+v", result.Details())
+	}
+}
+
+func assertInvalidRendererOptions(t *testing.T, binding *Collection[author], row func(context.Context, queries.QueryContext) (bson.D, error)) {
+	t.Helper()
+	for _, invalid := range []RendererOptions[author]{{}, {RowFilter: row, MaxItems: -1}, {RowFilter: row, MaxItems: math.MaxInt32}, {RowFilter: row, MaxBSONBytes: -1}, {RowFilter: row, Timeout: -1}, {RowFilter: row, Release: func(context.Context, []bson.Raw) ([]author, error) { return nil, nil }}} {
+		if _, err := NewRenderer(binding, invalid); !errors.Is(err, ErrConfiguration) {
+			t.Fatalf("error %v", err)
+		}
 	}
 }
 
@@ -170,14 +180,11 @@ func TestRendererConstructorIsInertAndCopiesOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	config.MaxItems = 1
-	if r.options.MaxItems != 1000 || r.options.MaxBSONBytes != 16<<20 || r.options.Timeout != 10*time.Second || r.collection.client != binding.client {
+	switch {
+	case r.options.MaxItems != 1000, r.options.MaxBSONBytes != 16<<20, r.options.Timeout != 10*time.Second, r.collection.client != binding.client:
 		t.Fatal("defaults/ownership/config snapshot")
 	}
-	for _, invalid := range []RendererOptions[author]{{}, {RowFilter: row, MaxItems: -1}, {RowFilter: row, MaxItems: math.MaxInt32}, {RowFilter: row, MaxBSONBytes: -1}, {RowFilter: row, Timeout: -1}, {RowFilter: row, Release: func(context.Context, []bson.Raw) ([]author, error) { return nil, nil }}} {
-		if _, err := NewRenderer(binding, invalid); !errors.Is(err, ErrConfiguration) {
-			t.Fatalf("error %v", err)
-		}
-	}
+	assertInvalidRendererOptions(t, binding, row)
 	binding.options.Ownership = ChronicleOwned
 	if _, err := NewRenderer(binding, RendererOptions[author]{RowFilter: row}); !errors.Is(err, ErrReleaseRequired) {
 		t.Fatal(err)
@@ -203,17 +210,20 @@ func TestAuthorizedFrozenFilterServerWindowAndRawCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, present := result.Data()
-	if !present || len(data) != 2 || data[0].ID != 2 || data[1].ID != 3 || result.Details().Paging.TotalItems != 7 {
+	switch {
+	case !present, len(data) != 2, data[0].ID != 2, data[1].ID != 3, result.Details().Paging.TotalItems != 7:
 		t.Fatalf("data %+v, details %+v", data, result.Details())
 	}
-	if calls != 1 || fake.counts != 1 || fake.finds != 1 || fake.cursor.closes != 1 || !bytes.Equal(fake.countFilter, fake.findFilter) {
+	switch {
+	case calls != 1, fake.counts != 1, fake.finds != 1, fake.cursor.closes != 1, !bytes.Equal(fake.countFilter, fake.findFilter):
 		t.Fatal("filter/call/cleanup mismatch")
 	}
 	want := rawDocument(t, bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "Owner", Value: "allowed"}}, bson.D{{Key: "Owner", Value: "denied"}, {Key: "$or", Value: bson.A{bson.D{}}}}}}})
 	if !bytes.Equal(fake.countFilter, want) {
 		t.Fatal("authorization overwritten or borrowed filter retained")
 	}
-	if fake.window.skip != 4 || fake.window.limit != 2 || !reflect.DeepEqual(fake.window.sort, bson.D{{Key: "Name", Value: int32(-1)}, {Key: "_id", Value: int32(1)}}) {
+	switch {
+	case fake.window.skip != 4, fake.window.limit != 2, !reflect.DeepEqual(fake.window.sort, bson.D{{Key: "Name", Value: int32(-1)}, {Key: "_id", Value: int32(1)}}):
 		t.Fatalf("window %+v", fake.window)
 	}
 }
@@ -239,7 +249,8 @@ func TestUnauthorizedRowsNeverContributeToCount(t *testing.T) {
 	}
 	r := fakeRenderer(t, ApplicationOwned, RendererOptions[author]{RowFilter: func(context.Context, queries.QueryContext) (bson.D, error) { return row, nil }}, fake)
 	result, err := runSnapshot(t, t.Context(), r, bson.D{}, queries.Parameters{Paging: queries.Paging{IsPaged: true, Size: 1}})
-	if err != nil || result.Details().Paging.TotalItems != 1 {
+	switch {
+	case err != nil, result.Details().Paging.TotalItems != 1:
 		t.Fatalf("authorized total %+v, %v", result.Details(), err)
 	}
 }
@@ -251,7 +262,8 @@ func TestOperationBudgetIncludesCount(t *testing.T) {
 		r := fakeRenderer(t, ApplicationOwned, RendererOptions[author]{}, fake)
 		started := time.Now()
 		result, err := r.Execute(t.Context(), Find[author]{}, queries.QueryContext{})
-		if !errors.Is(err, context.DeadlineExceeded) || result.Data != nil || result.TotalItems != 0 || fake.finds != 0 || time.Since(started) != 10*time.Second {
+		switch {
+		case !errors.Is(err, context.DeadlineExceeded), result.Data != nil, result.TotalItems != 0, fake.finds != 0, time.Since(started) != 10*time.Second:
 			t.Fatalf("budget elapsed %v, error %v", time.Since(started), err)
 		}
 	})
@@ -276,7 +288,8 @@ func TestNilRowFilterDeniesAndExplicitEmptyAllows(t *testing.T) {
 				return
 			}
 			data, present := result.Data()
-			if err != nil || !present || data == nil || len(data) != 0 || fake.cursor.closes != 1 {
+			switch {
+			case err != nil, !present, data == nil, len(data) != 0, fake.cursor.closes != 1:
 				t.Fatalf("empty %+v, %v", data, err)
 			}
 		})
@@ -307,19 +320,29 @@ func TestRendererControlsAndSafeSorts(t *testing.T) {
 			result, err := runSnapshot(t, t.Context(), r, nil, tc.parameters)
 			if tc.invalid {
 				noPublication(t, result, err)
-				if fake.counts != 0 {
-					t.Fatal("invalid controls issued commands")
-				}
-				if err != nil && tc.parameters.Sorting.Field != "" && strings.Contains(err.Error(), string(tc.parameters.Sorting.Field)) {
-					t.Fatal("unsafe sort error")
-				}
+				assertRejectedRendererControls(t, fake, tc.parameters.Sorting.Field, err)
 				return
 			}
-			if err != nil || fake.window.skip != tc.skip || fake.window.limit != tc.limit || !reflect.DeepEqual(fake.window.sort, tc.wantSort) {
+			switch {
+			case err != nil, fake.window.skip != tc.skip, fake.window.limit != tc.limit, !reflect.DeepEqual(fake.window.sort, tc.wantSort):
 				t.Fatalf("window %+v, error %v", fake.window, err)
 			}
 		})
 	}
+}
+
+func assertRejectedRendererControls(t *testing.T, fake *recordingCollection, field queries.SortField, err error) {
+	t.Helper()
+	if fake.counts != 0 {
+		t.Fatal("invalid controls issued commands")
+	}
+	if rendererErrorNamesSortField(err, field) {
+		t.Fatal("unsafe sort error")
+	}
+}
+
+func rendererErrorNamesSortField(err error, field queries.SortField) bool {
+	return err != nil && field != "" && strings.Contains(err.Error(), string(field))
 }
 
 func TestRendererBoundsAndCountConversion(t *testing.T) {
@@ -351,7 +374,8 @@ func TestRendererBoundsAndCountConversion(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.Details().Paging.TotalItems != tc.total || result.Details().Paging.TotalPages() != math.MaxInt32 {
+			switch {
+			case err != nil, result.Details().Paging.TotalItems != tc.total, result.Details().Paging.TotalPages() != math.MaxInt32:
 				t.Fatalf("details %+v, %v", result.Details(), err)
 			}
 		})
@@ -365,67 +389,100 @@ func TestFailuresSuppressAllPublicationAndCloseAcquiredCursor(t *testing.T) {
 			defer cancel()
 			cursor := &recordingCursor{documents: []bson.Raw{rawAuthor(t, 1, "A"), rawAuthor(t, 2, "B")}}
 			fake := &recordingCollection{total: 2, cursor: cursor}
-			ownership := ApplicationOwned
-			config := RendererOptions[author]{}
-			switch stage {
-			case "count":
-				fake.countErr = errBoundary
-			case "find":
-				fake.findErr = errBoundary
-			case "getMore":
-				cursor.iterationErr = errBoundary
-			case "decode":
-				cursor.documents[1] = rawDocument(t, bson.D{{Key: "_id", Value: int32(2)}, {Key: "Name", Value: bson.D{}}})
-			case "close":
-				cursor.closeErr = errBoundary
-			case "next panic":
-				cursor.panicNext = true
-			case "close panic":
-				cursor.panicClose = true
-			case "release panic":
-				ownership = ChronicleOwned
-				config.Release = func(context.Context, []bson.Raw) ([]author, error) { panic("secret release panic") }
-			case "cancel after count":
-				fake.afterCount = func(context.Context) { cancel() }
-			case "cancel during iteration":
-				cursor.beforeNext = func(_ context.Context, index int) {
-					if index == 1 {
-						cancel()
-					}
-				}
-			case "cancel in release":
-				ownership = ChronicleOwned
-				config.Release = func(context.Context, []bson.Raw) ([]author, error) { cancel(); return []author{{ID: 1}, {ID: 2}}, nil }
-			case "cancel in close":
-				cursor.closeCall = func(context.Context) { cancel() }
-			}
-			priorClose := cursor.closeCall
-			cursor.closeCall = func(cleanup context.Context) {
-				if cleanup.Err() != nil {
-					t.Error("cleanup inherited cancellation")
-				}
-				deadline, ok := cleanup.Deadline()
-				if !ok || time.Until(deadline) > 5*time.Second {
-					t.Error("unbounded cleanup")
-				}
-				if priorClose != nil {
-					priorClose(cleanup)
-				}
-			}
+			ownership, config := configureRendererFailure(t, stage, fake, cancel)
+			checkRendererFailureCleanup(t, cursor)
 			r := fakeRenderer(t, ownership, config, fake)
 			result, err := runSnapshot(t, ctx, r, nil, queries.Parameters{Paging: queries.Paging{IsPaged: true, Size: 2}})
 			noPublication(t, result, err)
-			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "sensitive") {
+			switch {
+			case strings.Contains(err.Error(), "secret"), strings.Contains(err.Error(), "sensitive"):
 				t.Fatal("unsafe error message")
 			}
-			if stage != "count" && stage != "cancel after count" && cursor.closes != 1 {
-				t.Fatalf("closes %d", cursor.closes)
-			}
-			if strings.HasPrefix(stage, "cancel") && !errors.Is(err, context.Canceled) {
-				t.Fatal(err)
-			}
+			assertRendererFailureStage(t, stage, cursor, err)
 		})
 	}
+}
+
+func configureRendererFailure(t *testing.T, stage string, fake *recordingCollection, cancel context.CancelFunc) (Ownership, RendererOptions[author]) {
+	t.Helper()
+	cursor := fake.cursor
+	ownership := ApplicationOwned
+	config := RendererOptions[author]{}
+	switch stage {
+	case "count":
+		fake.countErr = errBoundary
+	case "find":
+		fake.findErr = errBoundary
+	case "getMore":
+		cursor.iterationErr = errBoundary
+	case "decode":
+		cursor.documents[1] = rawDocument(t, bson.D{{Key: "_id", Value: int32(2)}, {Key: "Name", Value: bson.D{}}})
+	case "close":
+		cursor.closeErr = errBoundary
+	case "next panic":
+		cursor.panicNext = true
+	case "close panic":
+		cursor.panicClose = true
+	default:
+		return configureRendererCancellationOrReleaseFailure(stage, fake, cancel)
+	}
+	return ownership, config
+}
+
+func configureRendererCancellationOrReleaseFailure(stage string, fake *recordingCollection, cancel context.CancelFunc) (Ownership, RendererOptions[author]) {
+	cursor := fake.cursor
+	ownership := ApplicationOwned
+	config := RendererOptions[author]{}
+	switch stage {
+	case "release panic":
+		ownership = ChronicleOwned
+		config.Release = func(context.Context, []bson.Raw) ([]author, error) { panic("secret release panic") }
+	case "cancel after count":
+		fake.afterCount = func(context.Context) { cancel() }
+	case "cancel during iteration":
+		cursor.beforeNext = func(_ context.Context, index int) {
+			if index == 1 {
+				cancel()
+			}
+		}
+	case "cancel in release":
+		ownership = ChronicleOwned
+		config.Release = func(context.Context, []bson.Raw) ([]author, error) { cancel(); return []author{{ID: 1}, {ID: 2}}, nil }
+	case "cancel in close":
+		cursor.closeCall = func(context.Context) { cancel() }
+	}
+	return ownership, config
+}
+
+func checkRendererFailureCleanup(t *testing.T, cursor *recordingCursor) {
+	priorClose := cursor.closeCall
+	cursor.closeCall = func(cleanup context.Context) {
+		if cleanup.Err() != nil {
+			t.Error("cleanup inherited cancellation")
+		}
+		deadline, ok := cleanup.Deadline()
+		switch {
+		case !ok, time.Until(deadline) > 5*time.Second:
+			t.Error("unbounded cleanup")
+		}
+		if priorClose != nil {
+			priorClose(cleanup)
+		}
+	}
+}
+
+func assertRendererFailureStage(t *testing.T, stage string, cursor *recordingCursor, err error) {
+	t.Helper()
+	if stageAcquiresRendererCursor(stage) && cursor.closes != 1 {
+		t.Fatalf("closes %d", cursor.closes)
+	}
+	if strings.HasPrefix(stage, "cancel") && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func stageAcquiresRendererCursor(stage string) bool {
+	return stage != "count" && stage != "cancel after count"
 }
 
 func TestCleanupDeadlineAndFinalCancellationSuppressSuccess(t *testing.T) {
@@ -435,7 +492,8 @@ func TestCleanupDeadlineAndFinalCancellationSuppressSuccess(t *testing.T) {
 		r := fakeRenderer(t, ApplicationOwned, RendererOptions[author]{}, &recordingCollection{cursor: cursor})
 		started := time.Now()
 		result, err := r.Execute(t.Context(), Find[author]{}, queries.QueryContext{})
-		if !errors.Is(err, context.DeadlineExceeded) || result.Data != nil || result.TotalItems != 0 || time.Since(started) != 5*time.Second {
+		switch {
+		case !errors.Is(err, context.DeadlineExceeded), result.Data != nil, result.TotalItems != 0, time.Since(started) != 5*time.Second:
 			t.Fatalf("cleanup elapsed %v, result %+v, error %v", time.Since(started), result, err)
 		}
 	})
@@ -451,7 +509,8 @@ func TestAuthorizationErrorsAndPanicsIssueNoCommands(t *testing.T) {
 			return bson.D{}, errBoundary
 		}}, fake)
 		result, err := r.Execute(t.Context(), Find[author]{}, queries.QueryContext{})
-		if err == nil || result.Data != nil || result.TotalItems != 0 || fake.counts != 0 || strings.Contains(err.Error(), "secret") {
+		switch {
+		case err == nil, result.Data != nil, result.TotalItems != 0, fake.counts != 0, strings.Contains(err.Error(), "secret"):
 			t.Fatalf("result %+v, error %v", result, err)
 		}
 	}
@@ -461,7 +520,8 @@ func TestInvalidCursorDocumentAndAbsentCursorFailClosed(t *testing.T) {
 	for _, fake := range []*recordingCollection{{}, {cursor: &recordingCursor{documents: []bson.Raw{{1, 2, 3}}}}, {cursor: &recordingCursor{documents: []bson.Raw{rawDocument(t, bson.D{{Key: "Name", Value: "missing id"}})}}}} {
 		r := fakeRenderer(t, ApplicationOwned, RendererOptions[author]{}, fake)
 		result, err := r.Execute(t.Context(), Find[author]{}, queries.QueryContext{})
-		if !errors.Is(err, ErrValue) || result.Data != nil || result.TotalItems != 0 {
+		switch {
+		case !errors.Is(err, ErrValue), result.Data != nil, result.TotalItems != 0:
 			t.Fatalf("result %+v, error %v", result, err)
 		}
 		if fake.cursor != nil && fake.cursor.closes != 1 {
@@ -475,9 +535,33 @@ func TestPrimaryAndCleanupErrorsRemainInspectable(t *testing.T) {
 	fake := &recordingCollection{cursor: &recordingCursor{iterationErr: errBoundary, closeErr: cleanupError}}
 	r := fakeRenderer(t, ApplicationOwned, RendererOptions[author]{}, fake)
 	result, err := r.Execute(t.Context(), Find[author]{}, queries.QueryContext{})
-	if !errors.Is(err, errBoundary) || !errors.Is(err, cleanupError) || result.Data != nil || result.TotalItems != 0 {
+	switch {
+	case !errors.Is(err, errBoundary), !errors.Is(err, cleanupError), result.Data != nil, result.TotalItems != 0:
 		t.Fatalf("result %+v, error %v", result, err)
 	}
+}
+
+func releaseRendererFixtureData(t *testing.T, mode string, raw, documents []bson.Raw) ([]author, error) {
+	t.Helper()
+	switch {
+	case len(raw) != 2, !bytes.Equal(raw[0], documents[0]), !bytes.Equal(raw[1], documents[1]):
+		t.Fatal("incomplete or borrowed BSON")
+	}
+	data := []author{{ID: 1, Name: "released A"}, {ID: 2, Name: "released B"}}
+	switch mode {
+	case "error":
+		return data, errBoundary
+	case "partial":
+		return data[:1], nil
+	case "reordered":
+		return []author{data[1], data[0]}, nil
+	case "identity":
+		data[0].ID = 7
+	case "mutation":
+		raw[0] = rawAuthor(t, 7, "changed")
+		data[0].ID = 7
+	}
+	return data, nil
 }
 
 func TestChronicleReleaseRetainsCiphertextAndPrecedesInterception(t *testing.T) {
@@ -491,29 +575,13 @@ func TestChronicleReleaseRetainsCiphertextAndPrecedesInterception(t *testing.T) 
 			released, intercepted := false, 0
 			r := fakeRenderer(t, ChronicleOwned, RendererOptions[author]{Release: func(_ context.Context, raw []bson.Raw) ([]author, error) {
 				released = true
-				if len(raw) != 2 || !bytes.Equal(raw[0], documents[0]) || !bytes.Equal(raw[1], documents[1]) {
-					t.Fatal("incomplete or borrowed BSON")
-				}
-				data := []author{{ID: 1, Name: "released A"}, {ID: 2, Name: "released B"}}
-				switch mode {
-				case "error":
-					return data, errBoundary
-				case "partial":
-					return data[:1], nil
-				case "reordered":
-					return []author{data[1], data[0]}, nil
-				case "identity":
-					data[0].ID = 7
-				case "mutation":
-					raw[0] = rawAuthor(t, 7, "changed")
-					data[0].ID = 7
-				}
-				return data, nil
+				return releaseRendererFixtureData(t, mode, raw, documents)
 			}}, fake)
 			pipeline := snapshotPipeline(t, r, nil, func(registry *queries.Registry) {
 				err := queries.RegisterReadModelInterceptor[author](registry, "after release", func(context.Context, *execution.Scope) (queries.ReadModelInterceptor[author], error) {
 					return queries.InterceptorFunc[author](func(_ context.Context, a author) (author, error) {
-						if !released || !strings.HasPrefix(a.Name, "released") {
+						switch {
+						case !released, !strings.HasPrefix(a.Name, "released"):
 							t.Fatal("intercepted before release")
 						}
 						intercepted++
@@ -533,7 +601,8 @@ func TestChronicleReleaseRetainsCiphertextAndPrecedesInterception(t *testing.T) 
 				return
 			}
 			data, present := result.Data()
-			if err != nil || !present || len(data) != 2 || intercepted != 2 || fake.cursor.closes != 1 {
+			switch {
+			case err != nil, !present, len(data) != 2, intercepted != 2, fake.cursor.closes != 1:
 				t.Fatalf("data %+v, error %v", data, err)
 			}
 		})

@@ -164,7 +164,7 @@ func TestSSEHubUsesConnectionLanguageForSubscriptions(t *testing.T) {
 	if c.response.Header.Get("Content-Language") != "fr" {
 		t.Fatalf("SSE headers: %v", c.response.Header)
 	}
-	c.control(t, "/subscribe", "localized", 1, hubQueryRequest(a), http.Header{"Accept-Language": {"en"}}, http.StatusOK)
+	c.control(t, "/subscribe", hubTestControl{queryID: "localized", revision: 1, request: hubQueryRequest(a), headers: http.Header{"Accept-Language": {"en"}}, status: http.StatusOK})
 	message := readSSEResult(t, c.reader)
 	if message["type"] != "QueryResult" || message["payload"].(map[string]any)["data"].(map[string]any)["name"] != "fr" {
 		t.Fatalf("subscription result: %v", message)

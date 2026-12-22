@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,6 +53,7 @@ func (s *seatServices) record(step string) {
 	s.steps = append(s.steps, step)
 	s.mu.Unlock()
 }
+
 func (s *seatServices) recorded() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,6 +93,7 @@ func (o reserveSeatOperation) Execute(ctx context.Context, s *seatServices) erro
 	}
 	return nil
 }
+
 func (o reserveSeatOperation) Compensate(ctx context.Context, s *seatServices, failure commands.OperationFailure) error {
 	s.record("compensate")
 	if failure.Completion.Disposition != commands.NoPersistedWork && failure.Completion.Disposition != commands.NotCommitted {
@@ -154,19 +157,30 @@ func lossyClient(t *testing.T, register func(*chronicle.Registry)) (*chronicle.C
 	return client, lost
 }
 
-func seatApp(t *testing.T, ctx context.Context, client *chronicle.Client, store chronicle.StoreName, lost *atomic.Bool) (*arc.Application, *seatServices) {
+type seatKernelTarget struct {
+	client *chronicle.Client
+	store  chronicle.StoreName
+}
+
+func newSeatKernelBuilder(t *testing.T, ctx context.Context, target seatKernelTarget, lost *atomic.Bool) (*arc.Builder, *seatServices) {
 	t.Helper()
-	handle, err := client.EventStore(ctx, store)
+	handle, err := target.client.EventStore(ctx, target.store)
 	require(t, err)
 	services := &seatServices{store: handle, lost: lost}
 	builder, err := arc.NewBuilder(arc.Options{})
 	require(t, err)
-	adapter, err := sdk.New(client, sdk.Config{Store: store})
+	adapter, err := sdk.New(target.client, sdk.Config{Store: target.store})
 	require(t, err)
 	require(t, adapter.Install(builder))
 	require(t, commands.RegisterOperation[reserveSeatOperation, *seatServices](builder.Commands(), func(context.Context, *execution.Scope) (*seatServices, error) {
 		return services, nil
 	}))
+	return builder, services
+}
+
+func seatApp(t *testing.T, ctx context.Context, target seatKernelTarget, lost *atomic.Bool) (*arc.Application, *seatServices) {
+	t.Helper()
+	builder, services := newSeatKernelBuilder(t, ctx, target, lost)
 	require(t, commands.Register[BookSeat](builder, commands.Handle(func(command BookSeat, ctx context.Context) (commands.Outcome[commands.NoResponse], error) {
 		if command.HandlerImmediate != "" {
 			if command.HandlerLoseAck {
@@ -203,25 +217,27 @@ func names(t *testing.T, appended []events.Appended) []string {
 	return result
 }
 
+type seatRecoveryCase struct {
+	name        string
+	command     BookSeat
+	success     bool
+	disposition commands.CommitDisposition
+	recovery    commands.RecoveryStatus
+	steps       int
+	booked      []string // Expected history of the command's own source.
+	immediate   []string // Expected history of the operation's immediate source.
+	released    bool
+}
+
 func TestOperationsAgainstTheKernelFollowCommitAwareRecovery(t *testing.T) {
 	client, lost := lossyClient(t, seatRegistry(t))
 	_, store, ctx := clientFor(t, func(*chronicle.Registry) {})
-	app, services := seatApp(t, ctx, client, store, lost)
+	app, services := seatApp(t, ctx, seatKernelTarget{client: client, store: store}, lost)
 	seed, err := services.store.EventLog().Append(ctx, "seed", AuthorCreated{Name: "taken"})
 	require(t, err)
 	require(t, seed.Err())
 
-	for _, scenario := range []struct {
-		name        string
-		command     BookSeat
-		success     bool
-		disposition commands.CommitDisposition
-		recovery    commands.RecoveryStatus
-		steps       int
-		booked      []string // Expected history of the command's own source.
-		immediate   []string // Expected history of the operation's immediate source.
-		released    bool
-	}{
+	for _, scenario := range []seatRecoveryCase{
 		{name: "no persisted work", command: BookSeat{Seat: "s1", ID: "c1", Operation: reserveSeatOperation{Seat: "s1", Fail: true}},
 			disposition: commands.NoPersistedWork, recovery: commands.RecoveryCompleted, steps: 2, released: true},
 		{name: "deferred constraint rejection", command: BookSeat{Seat: "s2", ID: "c2", Name: "taken", Operation: reserveSeatOperation{Seat: "s2"}},
@@ -238,32 +254,14 @@ func TestOperationsAgainstTheKernelFollowCommitAwareRecovery(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			before := len(services.recorded())
 			result, err := app.Commands().Execute(ctx, scenario.command)
-			if result.IsSuccess() != scenario.success || (err == nil) != scenario.success {
-				t.Fatal(result.Details(), err)
-			}
-			if result.Completion().Disposition != scenario.disposition {
-				t.Fatalf("completion = %v, want %v (%v)", result.Completion().Disposition, scenario.disposition, err)
-			}
-			summary, present := result.Recovery()
-			if !present || summary.Status != scenario.recovery || summary.StartedCount != 1 {
-				t.Fatal(summary, result.OperationOutcomes())
-			}
+			assertSeatRecovery(t, result, err, scenario)
 			if steps := services.recorded()[before:]; len(steps) != scenario.steps {
 				t.Fatal("unexpected operation callbacks", steps)
 			}
 			if outcomes := result.OperationOutcomes(); len(outcomes) != 1 || outcomes[0].CompensationFailure != nil {
 				t.Fatal(outcomes)
 			}
-			if got := names(t, history(t, ctx, client, store, "Default", string(scenario.command.ID))); len(got) != len(scenario.booked) || (len(got) == 1 && got[0] != scenario.booked[0]) {
-				t.Fatal("command source history", got)
-			}
-			// Readback through the same client is unfaulted after a lost acknowledgement.
-			if got := names(t, history(t, ctx, client, store, "Default", scenario.command.Seat)); len(got) != len(scenario.immediate) || (len(got) == 1 && got[0] != scenario.immediate[0]) {
-				t.Fatal("immediate history", got)
-			}
-			if got := history(t, ctx, client, store, "Default", "released-"+scenario.command.Seat); (len(got) == 1) != scenario.released || len(got) > 1 {
-				t.Fatal("compensating write", names(t, got))
-			}
+			assertSeatHistory(t, ctx, seatKernelTarget{client: client, store: store}, scenario)
 		})
 	}
 	if lost.Load() {
@@ -271,6 +269,41 @@ func TestOperationsAgainstTheKernelFollowCommitAwareRecovery(t *testing.T) {
 	}
 	if findings := mustReject(t, ctx, app, BookSeat{Seat: "s7", ID: "c7", Name: "taken", Operation: reserveSeatOperation{Seat: "s7"}}); findings[0].Reason != validation.ConstraintViolation {
 		t.Fatal(findings)
+	}
+}
+
+func assertSeatRecovery(t *testing.T, result commands.Result[any], err error, scenario seatRecoveryCase) {
+	t.Helper()
+	if result.IsSuccess() != scenario.success || (err == nil) != scenario.success {
+		t.Fatal(result.Details(), err)
+	}
+	if result.Completion().Disposition != scenario.disposition {
+		t.Fatalf("completion = %v, want %v (%v)", result.Completion().Disposition, scenario.disposition, err)
+	}
+	summary, present := result.Recovery()
+	if !present {
+		t.Fatal(summary, result.OperationOutcomes())
+	}
+	if summary.Status != scenario.recovery || summary.StartedCount != 1 {
+		t.Fatal(summary, result.OperationOutcomes())
+	}
+}
+
+func assertSeatHistory(t *testing.T, ctx context.Context, target seatKernelTarget, scenario seatRecoveryCase) {
+	t.Helper()
+	if got := names(t, history(t, ctx, target.client, target.store, "Default", string(scenario.command.ID))); !slices.Equal(got, scenario.booked) {
+		t.Fatal("command source history", got)
+	}
+	// Readback through the same client is unfaulted after a lost acknowledgement.
+	if got := names(t, history(t, ctx, target.client, target.store, "Default", scenario.command.Seat)); !slices.Equal(got, scenario.immediate) {
+		t.Fatal("immediate history", got)
+	}
+	wantReleased := 0
+	if scenario.released {
+		wantReleased = 1
+	}
+	if got := history(t, ctx, target.client, target.store, "Default", "released-"+scenario.command.Seat); len(got) != wantReleased {
+		t.Fatal("compensating write", names(t, got))
 	}
 }
 
@@ -286,20 +319,18 @@ func TestHandlerImmediateAppendsRefuseOperationsBeforeEntryAgainstTheKernel(t *t
 		t.Run(scenario.name, func(t *testing.T) {
 			client, lost := lossyClient(t, seatRegistry(t))
 			_, store, ctx := clientFor(t, func(*chronicle.Registry) {})
-			app, services := seatApp(t, ctx, client, store, lost)
+			app, services := seatApp(t, ctx, seatKernelTarget{client: client, store: store}, lost)
 			result, err := app.Commands().Execute(ctx, BookSeat{Seat: "handler-seat", ID: "handler-command",
 				HandlerImmediate: "handler-booked", HandlerLoseAck: scenario.loseAck,
 				Operation: reserveSeatOperation{Seat: "handler-seat"}})
-			if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) || result.Completion().Disposition != scenario.disposition {
-				t.Fatal(result.Details(), result.Completion(), err)
-			}
+			assertKernelSeatRefusal(t, result, err, scenario.disposition)
 			if steps := services.recorded(); len(steps) != 0 {
 				t.Fatal("operation entered after handler persistence", steps)
 			}
 			if summary, present := result.Recovery(); !present || summary.StartedCount != 0 {
 				t.Fatal(summary, present)
 			}
-			if got := names(t, history(t, ctx, client, store, "Default", "handler-seat")); len(got) != 1 || got[0] != "handler-booked" {
+			if got := names(t, history(t, ctx, client, store, "Default", "handler-seat")); !slices.Equal(got, []string{"handler-booked"}) {
 				t.Fatal("handler immediate history", got)
 			}
 			if lost.Load() {
@@ -309,10 +340,23 @@ func TestHandlerImmediateAppendsRefuseOperationsBeforeEntryAgainstTheKernel(t *t
 	}
 }
 
+func assertKernelSeatRefusal(t *testing.T, result commands.Result[any], err error, disposition commands.CommitDisposition) {
+	t.Helper()
+	if result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) {
+		t.Fatal(result.Details(), result.Completion(), err)
+	}
+	if result.Completion().Disposition != disposition {
+		t.Fatal(result.Details(), result.Completion(), err)
+	}
+}
+
 func mustReject(t *testing.T, ctx context.Context, app *arc.Application, command BookSeat) []validation.Result {
 	t.Helper()
 	result, err := app.Commands().Execute(ctx, command)
-	if result.IsSuccess() || err == nil || len(result.Details().ValidationResults) == 0 {
+	if result.IsSuccess() || err == nil {
+		t.Fatal(result.Details(), err)
+	}
+	if len(result.Details().ValidationResults) == 0 {
 		t.Fatal(result.Details(), err)
 	}
 	return result.Details().ValidationResults
@@ -321,23 +365,37 @@ func mustReject(t *testing.T, ctx context.Context, app *arc.Application, command
 func TestOperationAttemptsAndTenantsAreIsolatedAgainstTheKernel(t *testing.T) {
 	client, lost := lossyClient(t, seatRegistry(t))
 	_, store, ctx := clientFor(t, func(*chronicle.Registry) {})
-	app, _ := seatApp(t, ctx, client, store, lost)
+	app, _ := seatApp(t, ctx, seatKernelTarget{client: client, store: store}, lost)
+	assertKernelAttemptIsolation(t, ctx, app)
+	tenant, err := tenancy.ParseID("other")
+	require(t, err)
+	booked, err := app.Commands().Execute(tenancy.WithTenant(ctx, tenant), BookSeat{Seat: "t1", ID: "tenant", Name: "tenant-booking", Operation: reserveSeatOperation{Seat: "t1"}})
+	require(t, err)
+	if !booked.IsSuccess() {
+		t.Fatal(booked.Details())
+	}
+	if len(history(t, ctx, client, store, "other", "tenant")) != 1 || len(history(t, ctx, client, store, "Default", "tenant")) != 0 {
+		t.Fatal(booked.Details())
+	}
+}
+
+func assertKernelAttemptIsolation(t *testing.T, ctx context.Context, app *arc.Application) {
+	t.Helper()
 	committed, err := app.Commands().Execute(ctx, BookSeat{Seat: "a1", ID: "attempt-1", Operation: reserveSeatOperation{Seat: "a1", Immediate: "attempt-1", Fail: true}})
-	if committed.IsSuccess() || err == nil || committed.Completion().Disposition != commands.Committed {
+	if committed.IsSuccess() || err == nil {
+		t.Fatal(committed.Details(), err)
+	}
+	if committed.Completion().Disposition != commands.Committed {
 		t.Fatal(committed.Details(), err)
 	}
 	// A fresh attempt has a fresh origin: earlier immediate facts never leak.
 	retried, err := app.Commands().Execute(ctx, BookSeat{Seat: "a2", ID: "attempt-2", Operation: reserveSeatOperation{Seat: "a2", Fail: true}})
 	summary, _ := retried.Recovery()
-	if retried.IsSuccess() || !errors.Is(err, errReservationFailed) || retried.Completion().Disposition != commands.NoPersistedWork || summary.Status != commands.RecoveryCompleted {
+	if retried.IsSuccess() || !errors.Is(err, errReservationFailed) {
 		t.Fatal(retried.Details(), retried.Completion(), summary, err)
 	}
-	tenant, err := tenancy.ParseID("other")
-	require(t, err)
-	booked, err := app.Commands().Execute(tenancy.WithTenant(ctx, tenant), BookSeat{Seat: "t1", ID: "tenant", Name: "tenant-booking", Operation: reserveSeatOperation{Seat: "t1"}})
-	require(t, err)
-	if !booked.IsSuccess() || len(history(t, ctx, client, store, "other", "tenant")) != 1 || len(history(t, ctx, client, store, "Default", "tenant")) != 0 {
-		t.Fatal(booked.Details())
+	if retried.Completion().Disposition != commands.NoPersistedWork || summary.Status != commands.RecoveryCompleted {
+		t.Fatal(retried.Details(), retried.Completion(), summary, err)
 	}
 }
 
@@ -348,17 +406,7 @@ type EarlyCommitSeat struct {
 func TestExplicitAggregateCommitIsRefusedForOperationsAgainstTheKernel(t *testing.T) {
 	client, lost := lossyClient(t, seatRegistry(t))
 	_, store, ctx := clientFor(t, func(*chronicle.Registry) {})
-	handle, err := client.EventStore(ctx, store)
-	require(t, err)
-	services := &seatServices{store: handle, lost: lost}
-	builder, err := arc.NewBuilder(arc.Options{})
-	require(t, err)
-	adapter, err := sdk.New(client, sdk.Config{Store: store})
-	require(t, err)
-	require(t, adapter.Install(builder))
-	require(t, commands.RegisterOperation[reserveSeatOperation, *seatServices](builder.Commands(), func(context.Context, *execution.Scope) (*seatServices, error) {
-		return services, nil
-	}))
+	builder, services := newSeatKernelBuilder(t, ctx, seatKernelTarget{client: client, store: store}, lost)
 	authors, err := integration.DefineAggregate(func(root *integration.AggregateRoot) *AuthorAggregate {
 		return &AuthorAggregate{AggregateRoot: root}
 	}, integration.OnAggregateEvent(func(a *AuthorAggregate, e AuthorCreated) error { a.Name = e.Name; return nil }))
@@ -380,10 +428,18 @@ func TestExplicitAggregateCommitIsRefusedForOperationsAgainstTheKernel(t *testin
 	require(t, app.Start(ctx))
 	t.Cleanup(func() { require(t, app.Shutdown(context.Background())) })
 	result, err := app.Commands().Execute(ctx, EarlyCommitSeat{ID: "early"})
-	if !errors.Is(refusal, commands.ErrInvalidOperation) || result.IsSuccess() || !errors.Is(err, commands.ErrInvalidOperation) {
-		t.Fatal(refusal, result.Details(), err)
-	}
-	if _, present := result.Response(); present || len(services.recorded()) != 0 || len(history(t, ctx, client, store, "Default", "early")) != 0 {
+	assertKernelEarlyCommitRefusal(t, result, err, refusal)
+	_, present := result.Response()
+	switch {
+	case present, len(services.recorded()) != 0, len(history(t, ctx, client, store, "Default", "early")) != 0:
 		t.Fatal("refused operation command persisted or entered operations", services.recorded())
+	}
+}
+
+func assertKernelEarlyCommitRefusal(t *testing.T, result commands.Result[any], err, refusal error) {
+	t.Helper()
+	switch {
+	case !errors.Is(refusal, commands.ErrInvalidOperation), result.IsSuccess(), !errors.Is(err, commands.ErrInvalidOperation):
+		t.Fatal(refusal, result.Details(), err)
 	}
 }

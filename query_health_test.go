@@ -263,7 +263,7 @@ func checkQueryHealthHubSubscription(t *testing.T, server *httptest.Server, role
 	if role == "diagnostics" {
 		want = 200
 	}
-	client.control(t, "/subscribe", "SECRET-control", 1, map[string]any{"queryName": string(arc.QueryHealthName), "transferMode": "full"}, headers, want)
+	client.control(t, "/subscribe", hubTestControl{queryID: "SECRET-control", revision: 1, request: map[string]any{"queryName": string(arc.QueryHealthName), "transferMode": "full"}, headers: headers, status: want})
 	message := readSSEResult(t, client.reader)
 	if role != "diagnostics" {
 		if message["type"] != "Unauthorized" {
@@ -271,7 +271,7 @@ func checkQueryHealthHubSubscription(t *testing.T, server *httptest.Server, role
 		}
 	} else {
 		assertQueryHealthHubAggregatePayload(t, message, client.id)
-		client.control(t, "/unsubscribe", "SECRET-control", 1, nil, headers, 200)
+		client.control(t, "/unsubscribe", hubTestControl{queryID: "SECRET-control", revision: 1, headers: headers, status: 200})
 	}
 	if err := client.response.Body.Close(); err != nil {
 		t.Fatal(err)
