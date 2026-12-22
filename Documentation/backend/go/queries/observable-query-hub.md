@@ -87,17 +87,20 @@ SSE controls return empty bodies, including failures:
 | Condition | Status |
 | --- | --- |
 | Accepted, duplicate, stale or compatible no-op | 200 |
-| Invalid required fields or malformed JSON | 400 |
+| Invalid required fields, malformed JSON or malformed revision | 400 |
 | Unknown/wrong-owner connection | 404 |
-| Initial subscription denial, also sending Unauthorized | 401 |
+| Initial query-pipeline denial, also sending Unauthorized | 401 |
+| Subscribe admitted with missing required caller identity, also sending Unauthorized | 403 |
 | Body too large | 413 |
 | Capacity admission rejected | 429 |
 | Application stopping | 503 |
 
 Unknown queries/source failures send safe hub Error messages. WebSocket malformed
 or binary controls close the physical connection rather than creating a command
-result. Go rejects case-insensitive duplicate JSON members, including Unicode
-simple-fold equivalents.
+result. A malformed revision on a Subscribe that requires missing caller identity
+produces no hub frame: SSE returns an empty 400 and leaves the stream open;
+WebSocket disconnects without sending a close frame. Go rejects case-insensitive
+duplicate JSON members, including Unicode simple-fold equivalents.
 
 ## Subscribe in the opening SSE request
 
@@ -136,9 +139,13 @@ needs to reach the instance that owns the stream.
 
 SSE controls must match the GET's verified subject, authentication state and tenant
 (including tenant presence). Wrong ownership returns 404 without exposing the
-connection. WebSocket subscriptions use the handshake identity/tenant; arbitrary
-socket data cannot refresh credentials. Subscription metadata/resources have their
-own lifetime and do not borrow the short-lived POST request scope.
+connection. WebSocket subscriptions use the handshake identity and tenant; arbitrary
+socket data cannot refresh credentials. On the shared WebSocket hub, connection-level
+tenant selection and rehearsal admission run during the handshake, before any query
+is known. Once the query is known, a subscription to a caller-identity query is
+refused with an `Unauthorized` frame if the caller cannot supply the required identity,
+before the per-query gates run. Subscription metadata and resources have their own
+lifetime and do not borrow the short-lived POST request scope.
 
 Anonymous SSE uses a different random HttpOnly cookie for each connection,
 SameSite=Strict, Secure on TLS, no Domain. It covers the hub and its controls and
@@ -198,6 +205,8 @@ allocations. There is no silent delta loss or drop-oldest queue policy.
 
 One writer serializes frames and keepalives. Queue admission is not delivery;
 only successful local write/flush advances the [collection baseline](change-stream.md).
+The writer drops a queued refusal if a newer revision owns that subscription
+before its write-time ownership check.
 An already-started write cannot be retracted by replacement; revision-aware clients
 must discard obsolete revisions. Legacy replacement fences earlier writes.
 

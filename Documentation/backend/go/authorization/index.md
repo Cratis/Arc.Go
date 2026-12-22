@@ -67,6 +67,10 @@ query. A role that an operation names without a declaration is in it with an emp
 that carries itself and one declared twice with different content fail `Build`. The route is a discovery route, exposed as
 described in [protect discovery endpoints](../introspection/index.md).
 
+## Caller-identity query parameters
+
+A query whose arguments tag a `string` field `query:"callerIdentity=id"` or `callerIdentity=userName` requires an authenticated caller with a non-blank `sub` (or `preferred_username`, falling back to the principal name). Otherwise it answers `403` before any request input is read, and the query does not run, even when it allows anonymous callers. See [parameters from the caller's identity](../queries/index.md#parameters-from-the-callers-identity).
+
 ## Upgrade notes
 
 When upgrading Arc.Go, use field names in struct literals of

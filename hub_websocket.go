@@ -5,10 +5,12 @@ package arc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/cratis/arc.go/identity"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
@@ -197,14 +199,41 @@ func (a *Application) readWebSocket(c *hubConnection, socket *websockettransport
 		if err != nil {
 			return err
 		}
-		control, err := streaming.ParseWSControl(body, hub)
-		if err != nil {
-			return err
-		}
-		if err := a.applyWebSocketControl(c, control); err != nil {
+		if err := a.handleWebSocketControl(c, body, hub); err != nil {
 			return err
 		}
 	}
+}
+
+func (a *Application) handleWebSocketControl(c *hubConnection, body []byte, hub bool) error {
+	if hub && isWebSocketSubscribe(body) {
+		if registration, requires := a.hubCallerIdentityQuery(body, "payload"); requires {
+			if !registration.CallerIdentityAvailable(c.ctx) {
+				return a.refuseWebSocketCallerIdentity(c, body)
+			}
+			body = registration.StripCallerIdentityJSON(body, "payload", "arguments")
+		}
+	}
+	control, err := streaming.ParseWSControl(body, hub)
+	if err != nil {
+		return err
+	}
+	return a.applyWebSocketControl(c, control)
+}
+
+func (a *Application) refuseWebSocketCallerIdentity(c *hubConnection, body []byte) error {
+	control, err := streaming.ParseSubscriptionTarget(body)
+	if err != nil {
+		return err
+	}
+	return a.subscribeWebSocket(c, control)
+}
+
+func isWebSocketSubscribe(body []byte) bool {
+	var peek struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(body, &peek) == nil && strings.EqualFold(peek.Type, "Subscribe")
 }
 
 func (a *Application) applyWebSocketControl(c *hubConnection, control streaming.WSControl) error {
@@ -215,7 +244,7 @@ func (a *Application) applyWebSocketControl(c *hubConnection, control streaming.
 	case "Unsubscribe":
 		return c.subscriptions.Unsubscribe(control.QueryID, control.Revision)
 	case "Subscribe":
-		return a.subscribeWebSocket(c, control)
+		return a.subscribeWebSocket(c, streaming.SSEControl{QueryID: control.QueryID, Revision: control.Revision, Request: control.Request})
 	}
 	return nil
 }
@@ -231,17 +260,10 @@ func (a *Application) replyToWebSocketPing(c *hubConnection, timestamp *int64) e
 	return a.sendHub(c, nil, streaming.Message{Type: "Pong", Timestamp: timestamp}, false)
 }
 
-func (a *Application) subscribeWebSocket(c *hubConnection, control streaming.WSControl) error {
-	operation, replaced, worker, err := a.reserveHub(c, streaming.SSEControl{QueryID: control.QueryID, Revision: control.Revision, Request: control.Request})
-	if err != nil {
+func (a *Application) subscribeWebSocket(c *hubConnection, control streaming.SSEControl) error {
+	// The reader never waits for a performer or source startup.
+	if _, err := a.startHubSubscription(c, control, c.ctx); err != nil {
 		return a.sendHub(c, nil, streaming.Message{Type: "Error", QueryID: control.QueryID, Revision: control.Revision, Payload: "Unable to admit observable query subscription."}, false)
 	}
-	if operation == nil {
-		return nil
-	}
-	ctx := hubSubscriptionContext(operation.Context(), c.ctx, UILanguage(c.ctx))
-	// The reader never waits for a performer or source startup. The shared
-	// reservation counts both opening and retired-but-unjoined workers.
-	go a.runHubSubscription(c, operation, replaced, worker, ctx, *control.Request, make(chan int, 1))
 	return nil
 }

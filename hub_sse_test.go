@@ -118,7 +118,7 @@ func postHub(t *testing.T, client *http.Client, url string, post hubTestPost) {
 
 type hubTestControl struct {
 	queryID  string
-	revision int
+	revision any
 	request  any
 	headers  http.Header
 	status   int

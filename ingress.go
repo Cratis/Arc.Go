@@ -20,7 +20,9 @@ import (
 	"github.com/cratis/arc.go/correlation"
 	"github.com/cratis/arc.go/execution"
 	"github.com/cratis/arc.go/identity"
+	"github.com/cratis/arc.go/internal/httptransport"
 	boundary "github.com/cratis/arc.go/internal/pipeline"
+	"github.com/cratis/arc.go/internal/streaming"
 	"github.com/cratis/arc.go/metadata"
 	"github.com/cratis/arc.go/queries"
 	"github.com/cratis/arc.go/tenancy"
@@ -151,7 +153,7 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		a.handler.ServeHTTP(w, r)
 		return
 	}
-	r, status := a.admitInitialSSESubscription(r)
+	r, initial, status := a.admitInitialSSESubscription(r)
 	if status != 0 {
 		w.WriteHeader(status)
 		return
@@ -167,7 +169,28 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		return
 	}
 	principal, _ := result.Principal()
-	ctx = identity.WithPrincipal(ctx, principal)
+	r, status = initial.admit(r.WithContext(identity.WithPrincipal(ctx, principal)))
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	if a.refuseDirectCallerIdentity(w, r, e) {
+		return
+	}
+	a.dispatchAuthenticated(w, r, e)
+}
+
+func (a *Application) dispatchAuthenticated(w http.ResponseWriter, r *http.Request, e metadata.Endpoint) {
+	ctx := r.Context()
+	if e.Path == hubSSEPath+"/subscribe" {
+		var handled bool
+		ctx, handled = a.admitHubSubscribeIngress(w, r)
+		if handled {
+			return
+		}
+	}
+	// On the shared WebSocket hub, tenant and rehearsal checks apply to the handshake.
+	// Caller identity is checked for each subscription once the query is known.
 	tenant, err := a.resolveIngressTenant(ctx, r)
 	if err != nil {
 		a.ingressFailure(w, r, e, err, ingressTenantStatus(err))
@@ -183,6 +206,20 @@ func (a *Application) authenticateAndDispatch(w http.ResponseWriter, r *http.Req
 		return
 	}
 	a.handler.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// Direct caller-identity queries refuse unidentified callers before tenant selection,
+// rehearsal admission, availability and authorization. Other endpoints are unaffected.
+func (a *Application) refuseDirectCallerIdentity(w http.ResponseWriter, r *http.Request, e metadata.Endpoint) bool {
+	if e.Method == http.MethodPost || strings.HasPrefix(e.Identity, "/.cratis/") {
+		return false
+	}
+	registration, ok := a.queries.Lookup(queries.FullyQualifiedQueryName(e.Identity))
+	if !ok || registration.CallerIdentityAvailable(r.Context()) {
+		return false
+	}
+	a.publish(w, r, http.StatusForbidden, queries.Unauthorized[any](correlation.FromContext(r.Context()), "caller identity required"))
+	return true
 }
 
 func (a *Application) ingressEndpoint(r *http.Request) (metadata.Endpoint, bool) {
@@ -386,4 +423,46 @@ func expireLegacyCookie(w http.ResponseWriter, r *http.Request) {
 	if _, err := r.Cookie(".cratis-identity"); err == nil {
 		http.SetCookie(w, &http.Cookie{Name: ".cratis-identity", Path: "/", Value: "", Expires: time.Now().Add(-24 * time.Hour), Secure: !plainHTTPLocalhost(r)})
 	}
+}
+
+// hubSubscribeGate runs for an SSE hub subscribe before tenant selection and rehearsal admission.
+// After the origin check it reads the body once through the shared reader, keeping its status, and
+// hands the bytes to the control handler in the returned context. It reports whether the control is
+// ambiguous (rejected 400) or names a caller-identity query the caller cannot be identified for.
+func (a *Application) admitHubSubscribeIngress(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	ctx, malformed, refused := a.hubSubscribeGate(w, r, r.Context())
+	if malformed {
+		w.WriteHeader(http.StatusBadRequest)
+		return ctx, true
+	}
+	if !refused {
+		return ctx, false
+	}
+	// Resolve the tenant for ownership only, not as an admission gate. If it cannot
+	// be resolved, no connection is owned and the unidentified caller still gets 403.
+	tenant, err := a.resolveIngressTenant(ctx, r)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return ctx, true
+	}
+	a.handler.ServeHTTP(w, r.WithContext(tenancy.WithTenant(ctx, tenant)))
+	return ctx, true
+}
+
+func (a *Application) hubSubscribeGate(w http.ResponseWriter, r *http.Request, ctx context.Context) (context.Context, bool, bool) {
+	if !a.hubOriginAllowed(r) {
+		return ctx, false, false // the control handler refuses it, before it reads anything
+	}
+	var read hubBody
+	read.data, read.status, read.err = httptransport.ReadBody(w, r, a.options.HTTP.MaxBodyBytes)
+	ctx = context.WithValue(ctx, hubBodyKey{}, read)
+	if read.err != nil {
+		return ctx, false, false // the control handler answers with the read status
+	}
+	routing, err := streaming.PeekSubscribeRouting(read.data)
+	if err != nil {
+		return ctx, true, false
+	}
+	registration, known := a.queries.Lookup(queries.FullyQualifiedQueryName(routing.QueryName))
+	return ctx, false, known && registration.RequiresCallerIdentity() && !registration.CallerIdentityAvailable(ctx)
 }

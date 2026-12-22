@@ -178,11 +178,29 @@ func selectQuery(request *http.Request, name string) (ID, error) {
 	if request.URL == nil {
 		return ID{}, nil
 	}
-	values, err := url.ParseQuery(request.URL.RawQuery)
+	values, err := queryValues(request.URL.RawQuery, name)
 	if err != nil {
 		return ID{}, ErrInvalidID
 	}
-	return selectValues(values[name])
+	return selectValues(values)
+}
+
+// queryValues decodes only the entries for name, so a malformed entry under another key (for
+// example a caller-identity key that the query endpoint discards) does not fail tenant resolution.
+func queryValues(raw, name string) ([]string, error) {
+	entries := strings.Split(raw, "&")
+	for i, entry := range entries {
+		key, _, _ := strings.Cut(entry, "=")
+		if decoded, err := url.QueryUnescape(key); err != nil || decoded != name {
+			entries[i] = ""
+		}
+	}
+	// Keep the original separators so ParseQuery enforces its parameter-count limit.
+	values, err := url.ParseQuery(strings.Join(entries, "&"))
+	if err != nil {
+		return nil, ErrInvalidID
+	}
+	return values[name], nil
 }
 
 func (s *selector) selectSubdomain(request *http.Request) (ID, error) {

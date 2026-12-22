@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/cratis/arc.go/internal/modelshape"
 	"github.com/cratis/arc.go/validation"
@@ -138,6 +139,34 @@ type QueryTags struct {
 	HasDefault bool
 	// PreservePresence retains missing/null/empty distinctions.
 	PreservePresence bool
+	// CallerIdentity is CallerIdentityID or CallerIdentityUserName when the field is filled from
+	// the authenticated principal instead of the request; empty for an ordinary argument.
+	CallerIdentity string
+}
+
+const (
+	// CallerIdentityID marks a field filled from the authenticated principal's sub claim.
+	CallerIdentityID = "id"
+	// CallerIdentityUserName marks a field filled from preferred_username, else the principal name.
+	CallerIdentityUserName = "userName"
+)
+
+// HasCallerIdentityMarker reports whether a query tag has an option named callerIdentity in any
+// capitalization. It is deliberately broader than ParseQueryTags so a misspelled marker is refused
+// at registration instead of being treated as an ordinary argument, but it matches the option name
+// only: a value such as default=callerIdentity is not a marker. A tag that cannot be parsed into
+// options and mentions the word is treated as a marker, so detection never fails open.
+func HasCallerIdentityMarker(text string) bool {
+	options, err := modelshape.Options(text)
+	if err != nil {
+		return strings.Contains(strings.ToLower(text), "calleridentity")
+	}
+	for _, option := range options {
+		if strings.EqualFold(option.Name, "callerIdentity") {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseQueryTags accepts required, default=value and preservePresence. Options
@@ -157,6 +186,9 @@ func ParseQueryTags(text string) (QueryTags, error) {
 	}
 	if tags.HasDefault && tags.Required {
 		return QueryTags{}, ErrInvalidModel
+	}
+	if tags.CallerIdentity != "" && (tags.HasDefault || tags.Required || tags.PreservePresence) {
+		return QueryTags{}, fmt.Errorf("%w: callerIdentity cannot be combined with other query options", ErrInvalidModel)
 	}
 	return tags, nil
 }
@@ -178,6 +210,11 @@ func applyQueryOption(tags *QueryTags, option modelshape.Option) error {
 			return ErrInvalidModel
 		}
 		tags.HasDefault, tags.Default = true, option.Value
+	case "callerIdentity":
+		if option.Value != CallerIdentityID && option.Value != CallerIdentityUserName {
+			return fmt.Errorf("%w: callerIdentity must be %q or %q", ErrInvalidModel, CallerIdentityID, CallerIdentityUserName)
+		}
+		tags.CallerIdentity = option.Value
 	default:
 		return fmt.Errorf("%w: unknown query option %q", ErrInvalidModel, option.Name)
 	}
