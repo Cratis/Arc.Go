@@ -276,6 +276,41 @@ func TestTimeOnlyRepresentations(t *testing.T) {
 	}
 }
 
+func TestTimeOnlyIdentityIsReadOnlyFromADate(t *testing.T) {
+	type row struct {
+		ID    concepts.TimeOnly `json:"id" bson:"_id"`
+		Value concepts.TimeOnly `json:"v"`
+	}
+	type conceptRow struct {
+		ID calendarConcept[concepts.TimeOnly] `json:"id" bson:"_id"`
+	}
+	type pointerRow struct {
+		ID *concepts.TimeOnly `json:"id" bson:"_id"`
+	}
+	const text = "23:59:59.1230000"
+	for _, target := range []any{&row{}, &conceptRow{}, &pointerRow{}} {
+		t.Run(reflect.TypeOf(target).String(), func(t *testing.T) {
+			r := registryFor(t, reflect.ValueOf(target).Elem().Interface())
+			for _, tc := range []struct {
+				id any
+				ok bool
+			}{{text, false}, {bson.DateTime(86399123), true}} {
+				wire, err := bson.Marshal(bson.D{{Key: "_id", Value: tc.id}, {Key: "v", Value: text}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = decode(r, wire, target)
+				if tc.ok && err != nil || !tc.ok && !errors.Is(err, mongodb.ErrValue) {
+					t.Fatalf("_id %v: error %v, want success %v", tc.id, err, tc.ok)
+				}
+			}
+			if decoded, ok := target.(*row); ok && (decoded.ID.String() != text || decoded.Value.String() != text) {
+				t.Fatalf("decoded %v", decoded)
+			}
+		})
+	}
+}
+
 func TestTemporalPrecisionAndPointers(t *testing.T) {
 	clock, err := concepts.ParseTimeOnly("12:34:56.7899999")
 	if err != nil {

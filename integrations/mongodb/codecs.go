@@ -104,10 +104,17 @@ func (c *codec) decode(r bson.ValueReader, v reflect.Value) error {
 	case c.typeOf.Kind() == reflect.Slice:
 		return c.decodeArray(r, v)
 	case len(c.fields) == 0:
-		return decodeScalar(r, v)
+		return c.decodeScalar(r, v)
 	default:
 		return c.decodeDocument(r, v)
 	}
+}
+
+func (c *codec) decodeScalar(r bson.ValueReader, v reflect.Value) error {
+	if c.identity && v.Type() == reflect.TypeFor[concepts.TimeOnly]() {
+		return decodeDateTime(r, v)
+	}
+	return decodeScalar(r, v)
 }
 
 func (c *codec) decodeNull(r bson.ValueReader, v reflect.Value) error {
@@ -167,7 +174,7 @@ func isConceptValueKey(key string) bool {
 
 func (c *codec) decodeConcept(r bson.ValueReader, v reflect.Value) error {
 	underlying := reflect.New(c.representation.Type).Elem()
-	if err := decodeScalar(r, underlying); err != nil {
+	if err := c.decodeScalar(r, underlying); err != nil {
 		return err
 	}
 	data, err := json.Marshal(underlying.Interface())

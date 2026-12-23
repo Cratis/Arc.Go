@@ -20,6 +20,11 @@ type releasedUUIDRow struct {
 	Name string        `json:"name" bson:"Name"`
 }
 
+type releasedClockRow struct {
+	ID   concepts.TimeOnly `json:"id" bson:"_id"`
+	Name string            `json:"name" bson:"Name"`
+}
+
 func collisionRelease[T any](t *testing.T, documents []bson.Raw, reversed []T) {
 	t.Helper()
 	binding, err := NewCollection[T](&mongo.Client{}, CollectionOptions{Database: "Library", Name: "Rows", Ownership: ChronicleOwned})
@@ -64,4 +69,35 @@ func TestReleaseRejectsDistinctBSONIDsCoercingToSameTypedIdentity(t *testing.T) 
 		}
 		collisionRelease(t, documents, []releasedUUIDRow{{ID: id, Name: "released second"}, {ID: id, Name: "released first"}})
 	})
+}
+
+func TestReleaseReadsATimeOnlyIdentityOnlyFromADate(t *testing.T) {
+	id, err := concepts.ParseTimeOnly("23:59:59.1230000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := NewCollection[releasedClockRow](&mongo.Client{}, CollectionOptions{Database: "Library", Name: "Rows", Ownership: ChronicleOwned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := []releasedClockRow{{ID: id, Name: "released"}}
+	renderer, err := NewRenderer(binding, RendererOptions[releasedClockRow]{
+		RowFilter: func(context.Context, queries.QueryContext) (bson.D, error) { return bson.D{}, nil },
+		Release:   func(context.Context, []bson.Raw) ([]releasedClockRow, error) { return released, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		id   any
+		want error
+	}{{"date", bson.DateTime(86399123), nil}, {"text", "23:59:59.1230000", ErrValue}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := renderer.materialize(t.Context(), []bson.Raw{rawDocument(t, bson.D{{Key: "_id", Value: tc.id}, {Key: "Name", Value: "x"}})})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+		})
+	}
 }
