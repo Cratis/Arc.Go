@@ -80,7 +80,7 @@ rejected by ordinary materialization.
 | float32/float64 | Double; nonfinite/overflow values fail |
 | Fundamentals UUID | Binary subtype 4, exactly 16 RFC/network-order bytes; dashed strings also read; subtype 3 fails |
 | Fundamentals DateOnly | UTC noon DateTime; reads the UTC calendar date |
-| Fundamentals TimeOnly | Epoch plus clock time, truncated to milliseconds; reads UTC time-of-day |
+| Fundamentals TimeOnly | Epoch plus clock time, truncated to milliseconds; reads UTC time-of-day, and text in exactly the form `HH:mm:ss.fffffff` |
 | time.Time | UTC Unix milliseconds; offset and sub-millisecond precision are lost; overflowing writes fail |
 | Fundamentals TimeSpan | Invariant text; TimeSpan-backed concepts are a Go extension |
 | Valid Fundamentals concept | Validated JSON underlying scalar; no reflective ConceptValue call or constructor |

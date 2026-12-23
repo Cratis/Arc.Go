@@ -225,6 +225,57 @@ func TestUUIDRepresentations(t *testing.T) {
 	}
 }
 
+func TestTimeOnlyRepresentations(t *testing.T) {
+	r := registryFor(t, valueBox[concepts.TimeOnly]{})
+	conceptRegistry := registryFor(t, valueBox[calendarConcept[concepts.TimeOnly]]{})
+	for _, tc := range []struct {
+		name  string
+		input any
+		want  string // empty means the read fails
+	}{
+		{"midnight date", bson.DateTime(0), "00:00:00.0000000"},
+		{"last millisecond date", bson.DateTime(86399123), "23:59:59.1230000"},
+		{"seven digits", "23:59:59.1234567", "23:59:59.1234567"},
+		{"midnight text", "00:00:00.0000000", "00:00:00.0000000"},
+		{"three digits", "23:59:59.123", ""},
+		{"six digits", "23:59:59.123456", ""},
+		{"eight digits", "23:59:59.12345678", ""},
+		{"no fraction", "23:59:59", ""},
+		{"hour 24", "24:00:00.0000000", ""},
+		{"leading space", " 23:59:59.1234567", ""},
+		{"leading space at full length", " 23:59:59.123456", ""},
+		{"empty", "", ""},
+		{"number", int64(0), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := bson.Marshal(bson.D{{Key: "v", Value: tc.input}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior, err := concepts.ParseTimeOnly("01:02:03.0000004")
+			if err != nil {
+				t.Fatal(err)
+			}
+			value := valueBox[concepts.TimeOnly]{Value: prior}
+			concept := valueBox[calendarConcept[concepts.TimeOnly]]{Value: calendarConcept[concepts.TimeOnly]{scalar: prior}}
+			valueErr := decode(r, wire, &value)
+			conceptErr := decode(conceptRegistry, wire, &concept)
+			want := tc.want
+			if want == "" {
+				want = prior.String()
+				if !errors.Is(valueErr, mongodb.ErrValue) || !errors.Is(conceptErr, mongodb.ErrValue) {
+					t.Fatalf("value error %v, concept error %v, want ErrValue", valueErr, conceptErr)
+				}
+			} else if valueErr != nil || conceptErr != nil {
+				t.Fatalf("value error %v, concept error %v", valueErr, conceptErr)
+			}
+			if value.Value.String() != want || concept.Value.scalar.String() != want {
+				t.Fatalf("value %v, concept %v, want %s", value.Value, concept.Value.scalar, want)
+			}
+		})
+	}
+}
+
 func TestTemporalPrecisionAndPointers(t *testing.T) {
 	clock, err := concepts.ParseTimeOnly("12:34:56.7899999")
 	if err != nil {
