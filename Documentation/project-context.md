@@ -48,7 +48,8 @@ recipes module described below: the runtime root,
 `tools/go.mod` (`github.com/cratis/arc.go/tools`),
 `integrations/chronicle/go.mod` (`github.com/cratis/arc.go/integrations/chronicle`), and
 `integrations/mongodb/go.mod` (`github.com/cratis/arc.go/integrations/mongodb`).
-Chronicle dependencies belong only in its integration module; MongoDB driver
+Chronicle dependencies belong only in its integration module and the unpublished
+recipes module; MongoDB driver
 v1/v2 dependencies belong only in the MongoDB module, never the root dependency graph. The `tools/cmd/arc-gen` executable
 uses `go/packages` and `go/types`; `golang.org/x/tools` must not become a root
 runtime dependency. Tools pin a fetchable runtime version, never a local replace
@@ -87,11 +88,14 @@ release workflow still publishes only root-module tags.
 The fifth module, `recipes/go.mod` (`github.com/cratis/arc.go/recipes`), is the
 single admitted exception: compiled, tested evidence for the
 [recipe documentation](backend/go/recipes/index.md) covering Chi, Gin, Echo,
-golang-jwt, standard-library CORS/CSRF, otelhttp and go-playground/validator.
+golang-jwt, standard-library CORS/CSRF, otelhttp, go-playground/validator and a
+Testcontainers fixture for the Chronicle development kernel.
 It is never tagged or published, nothing imports it, and its third-party
 dependencies must never enter another module's graph. It pins a fetchable root
-revision, has no `replace`, and runs the same Go gates in its own CI job.
-Databases, brokers and other experiments do not belong in it. No additional
+revision, has no `replace`, and runs the same Go gates in its own CI job without
+Docker. The kernel fixture is copied unchanged from Chronicle.Go; its one test is
+behind the `integration` build tag, requires Docker and has its own CI job. Other
+databases, brokers and experiments do not belong in the module. No additional
 module layout is admitted.
 
 After authorized dependency changes, run `go mod tidy` in the changed module and
