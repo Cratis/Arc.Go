@@ -10,7 +10,7 @@ The Go framework for [Cratis Arc](https://github.com/Cratis/Arc), bringing Arc's
 
 ## Status
 
-Arc.Go is **experimental v0** software. The root module has Git tags `v0.1.0`, `v0.1.1`, `v0.1.2` and `v0.1.3`. APIs may change between minor releases; while the version is v0.x, a breaking change is released as a minor version. See the [release policy](Documentation/releases.md).
+Arc.Go is **experimental v0** software. See [GitHub Releases](https://github.com/Cratis/Arc.Go/releases) for available root-module versions. APIs may change between minor releases; while the version is v0.x, a breaking change is released as a minor version. See the [release policy](Documentation/releases.md).
 
 Foundation packages provide artifact metadata, route resolution, UUID/temporal codecs, presence-aware JSON and result envelopes. Backend model-bound command/query pipelines add authorization, validation, preparation, nested execution, paging, rendering and interception through typed adapters, with optional guarded DI resources. HTTP hosting composes commands, snapshots, observable SSE/WebSocket queries, identity and protected discovery with explicit graceful lifecycle.
 
@@ -30,7 +30,7 @@ Requires Go **1.26 or later**. Install the root module:
 go get github.com/cratis/arc.go@latest
 ```
 
-To pin a tag, use for example `go get github.com/cratis/arc.go@v0.1.3`. Use the lowercase module path exactly as shown. CI checks Go 1.26 and 1.27 independently of local Go workspaces. The `tools`, `integrations/chronicle`, `integrations/mongodb` and `recipes` directories are separate Go modules in this repository; see the [release policy](Documentation/releases.md) for their current state.
+To pin a version, replace `latest` with a root-module tag from GitHub Releases. Use the lowercase module path exactly as shown. CI checks Go 1.26 and 1.27 independently of local Go workspaces. See the [release policy](Documentation/releases.md#nested-modules) for versioning of the separate modules in this repository.
 
 ## Documentation
 
