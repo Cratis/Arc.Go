@@ -81,8 +81,8 @@ cover bindings/codecs, snapshot boundaries and bounded observation, while a sepa
 lane covers task-owned MongoDB 8.0.15 replica-set/HTTP snapshot and change-stream contracts.
 These do not prove real Chronicle sink compatibility, transparent watch resume or gap-free delivery.
 Both integration modules pin released root `v0.6.0` and Fundamentals.Go `v0.3.3`. Tooling tags
-would use `tools/vX.Y.Z`, but publication remains deferred pending
-[Fundamentals.Go#16](https://github.com/Cratis/Fundamentals.Go/issues/16); the root
+would use `tools/vX.Y.Z`, but whether to publish them is undecided
+([#76](https://github.com/Cratis/Arc.Go/issues/76)); the root
 release workflow still publishes only root-module tags.
 
 The fifth module, `recipes/go.mod` (`github.com/cratis/arc.go/recipes`), is the

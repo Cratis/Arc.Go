@@ -91,8 +91,8 @@ GOWORK=off GOTOOLCHAIN=local go install ./cmd/arc-gen
 ```
 
 Keep the source revision you install pinned in your development tooling. Independent
-`tools/vX.Y.Z` releases are not published by the root release workflow; their
-publication waits for [Fundamentals.Go#16](https://github.com/Cratis/Fundamentals.Go/issues/16).
+`tools/vX.Y.Z` releases are not published by the root release workflow; whether to
+publish them is tracked in [#76](https://github.com/Cratis/Arc.Go/issues/76).
 The tools module pins a fetchable Arc runtime revision without a local replacement.
 `golang.org/x/tools` stays out of the runtime module.
 
