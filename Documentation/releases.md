@@ -32,7 +32,7 @@ These directories are separate Go modules in this repository, each with its own 
 | `integrations/mongodb/` | `github.com/cratis/arc.go/integrations/mongodb` |
 | `recipes/` | `github.com/cratis/arc.go/recipes` |
 
-`publish.yml` reads only the root `go.mod`, creates only root `vX.Y.Z` tags and indexes only the root module. No nested-module tags exist in this repository. A root tag does not release a nested module. This page does not describe how, or whether, the nested modules are published.
+The nested modules are not published as tagged releases. `publish.yml` reads only the root `go.mod`, creates only root `vX.Y.Z` tags and indexes only the root module. A root tag does not version a nested module. To depend on an untagged module, use a Go pseudo-version; the `recipes` module is intended for examples and tests, not as a dependency.
 
 ## Major versions
 
