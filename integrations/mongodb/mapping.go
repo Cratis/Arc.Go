@@ -27,7 +27,8 @@ type codec struct {
 	representation concepts.Representation
 	fields         []field
 	element        *codec
-	height         int // Longest downward path, independent of discovery order.
+	identity       bool // Decodes _id, where a TimeOnly must be a date.
+	height         int  // Longest downward path, independent of discovery order.
 }
 
 type discovery struct {
@@ -121,6 +122,9 @@ func (d *discovery) discoverFields(c *codec, depth int) (stop bool, err error) {
 		fc, err := d.discover(f.Type, depth+1)
 		if err != nil {
 			return true, err
+		}
+		if mapped.name == "_id" {
+			fc = fc.forIdentity()
 		}
 		mapped.codec = fc
 		c.fields = append(c.fields, mapped)
@@ -228,6 +232,18 @@ func hasCustomCodec(t reflect.Type) bool {
 		}
 	}
 	return false
+}
+
+// forIdentity copies a scalar codec, or a pointer to one, for an _id field.
+// Filters and keys encode a TimeOnly as a date, so a text _id would materialize
+// as an identity that no typed filter can find.
+func (c *codec) forIdentity() *codec {
+	identity := *c
+	identity.identity = true
+	if c.typeOf.Kind() == reflect.Pointer {
+		identity.element = c.element.forIdentity()
+	}
+	return &identity
 }
 
 func (c *codec) scalar() bool {
