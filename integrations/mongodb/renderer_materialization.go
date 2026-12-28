@@ -72,7 +72,7 @@ func (r *Renderer[T]) validateReleasedIdentities(ctx context.Context, identities
 		// Only after release, decode the identity with the declared codec.
 		// Protected fields never go through ordinary sink materialization.
 		id := reflect.New(r.collection.id.codec.typeOf).Elem()
-		if err := identities[i].UnmarshalWithRegistry(r.collection.registry, id.Addr().Interface()); err != nil {
+		if err := identities[i].UnmarshalWithRegistry(r.collection.identities, id.Addr().Interface()); err != nil {
 			return ErrValue
 		}
 		// Distinct BSON IDs can coerce to the same typed identity (for

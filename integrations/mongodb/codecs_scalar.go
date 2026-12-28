@@ -97,8 +97,10 @@ func decodeScalar(r bson.ValueReader, v reflect.Value) error {
 	switch v.Type() {
 	case reflect.TypeFor[concepts.UUID]():
 		return decodeUUID(r, v)
-	case reflect.TypeFor[time.Time](), reflect.TypeFor[concepts.DateOnly](), reflect.TypeFor[concepts.TimeOnly]():
+	case reflect.TypeFor[time.Time](), reflect.TypeFor[concepts.DateOnly]():
 		return decodeDateTime(r, v)
+	case reflect.TypeFor[concepts.TimeOnly]():
+		return decodeTimeOnly(r, v)
 	case reflect.TypeFor[concepts.TimeSpan]():
 		return decodeParsedString(r, v, concepts.ParseTimeSpan)
 	}
@@ -129,6 +131,22 @@ func readBinaryUUID(r bson.ValueReader) (concepts.UUID, error) {
 
 func validBinaryUUID(data []byte, subtype byte) bool {
 	return subtype == 4 && len(data) == 16
+}
+
+func decodeTimeOnly(r bson.ValueReader, v reflect.Value) error {
+	if r.Type() == bson.TypeString {
+		return decodeParsedString(r, v, parseStoredTimeOnly)
+	}
+	return decodeDateTime(r, v)
+}
+
+// parseStoredTimeOnly accepts only HH:mm:ss.fffffff. ParseTimeOnly also accepts
+// a shorter or missing fraction; the length rules those out.
+func parseStoredTimeOnly(text string) (concepts.TimeOnly, error) {
+	if len(text) != len("HH:mm:ss.fffffff") {
+		return concepts.TimeOnly{}, ErrValue
+	}
+	return concepts.ParseTimeOnly(text)
 }
 
 func decodeDateTime(r bson.ValueReader, v reflect.Value) error {

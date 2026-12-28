@@ -49,11 +49,13 @@ type CollectionOptions struct {
 // Construct it with NewCollection; the zero value is not a valid binding.
 // Constructed bindings are safe for concurrent use without config mutation.
 type Collection[T any] struct {
-	client    *mongo.Client
-	options   CollectionOptions
-	registry  *bson.Registry
-	sortNames map[queries.SortField]string
-	id        field
+	client   *mongo.Client
+	options  CollectionOptions
+	registry *bson.Registry
+	// identities decodes a bare _id value with the _id field's own codec.
+	identities *bson.Registry
+	sortNames  map[queries.SortField]string
+	id         field
 }
 
 // NewCollection borrows client and validates/copies options and T's storage
@@ -86,7 +88,9 @@ func NewCollection[T any](client *mongo.Client, config CollectionOptions) (*Coll
 		return nil, ErrConfiguration
 	}
 	config.SortFields = slices.Clone(config.SortFields)
-	return &Collection[T]{client: client, options: config, registry: registry, sortNames: sortNames, id: identity}, nil
+	identities := bson.NewRegistry()
+	identities.RegisterTypeDecoder(identity.codec.typeOf, identity.codec)
+	return &Collection[T]{client: client, options: config, registry: registry, identities: identities, sortNames: sortNames, id: identity}, nil
 }
 
 func validCollectionConfig(config CollectionOptions) bool {
